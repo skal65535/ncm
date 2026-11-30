@@ -1,0 +1,205 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{xcolor}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!60!black,
+    citecolor=blue!60!black,
+    urlcolor=blue!60!black
+}
+
+\title{\textbf{Classical Sparse Coding for Coarse-to-Fine Tokenization:\\
+An Empirical Study of ITAD Alignment and $s$-Sparse Cholesky-OMP\\
+in Next-Concept Modeling}}
+
+\author{
+    Pascal Massimino\\
+    \texttt{pascal.massimino@gmail.com}\\
+    \small Code \& Logs: \url{https://github.com/skal65535/ncm/tree/exp/itad-omp-tokenizer}
+}
+
+\date{November 2026}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Next-Concept Modeling (NCM) tokenizes text with a multiscale residual vector quantizer: at each of $K$ hierarchy levels, a residual is matched to its single nearest neighbor (1-NN) in a level-specific codebook, analogous to RVQ-VAE. We ask whether two classical sparse-coding refinements from image and video compression---\textbf{conditioning-dependent orthogonal dictionary alignment} (ITAD-style) and \textbf{$s$-sparse greedy Orthogonal Matching Pursuit (OMP)} in place of 1-NN---improve this tokenizer, and whether any resulting gains transfer into the Stage~2 coarse-to-fine Transformer generator that consumes it. Across frozen pretrained checkpoints and tokenizers trained from scratch, we show that both techniques \textbf{genuinely and robustly improve Stage~1 reconstruction and codebook utilization}, verified across seeds and cleanly decomposed against a training-dynamics confound (EMA vs.\ gradient-trained codebooks). However, across ten controlled Stage~2 generator variants, \textbf{none of these Stage~1 gains reliably produce better free-running (non-teacher-forced) text generation}. Attempts to adapt the generator for OMP's multi-atom representation degrade free-running quality; applying NCM's conditioning-corruption recipe induces a repetition-collapse mode that superficially improves raw perplexity and is only caught by tracking unigram entropy and $n$-gram repetition; and a zero-architecture-change control (ITAD alignment alone) yields neutral free-running transfer once an evaluation-time inverse-rotation bug is isolated and fixed. Our central finding is that \textbf{teacher-forced reconstruction fidelity and free-running generation quality measure distinct properties} at the scale studied here, and closing that gap requires addressing exposure bias directly rather than tightening Stage~1 quantization geometry alone.
+\end{abstract}
+
+\section{Introduction}
+
+Next-Concept Modeling (NCM)~\cite{kumbong2026ncm} generates text in parallel coarse-to-fine steps by first encoding token sequences into a discrete hierarchy via a \textbf{multiscale residual vector quantizer}. Across $K$ levels ordered from coarse to fine, each level quantizes the residual left by all coarser levels against a level-specific codebook using 1-nearest-neighbor (1-NN) lookup. A Stage~2 Transformer then predicts these $K$ levels sequentially, generating all positions within a level in parallel via block-diagonal attention.
+
+Architecturally, NCM's Stage~1 tokenizer is a multiscale Residual VQ-VAE (RVQ-VAE)~\cite{zeghidour2021soundstream,lee2022autoregressive}. In classical image and video compression, 1-NN residual quantization is a foundational baseline superseded by two classical refinements~\cite{zepeda2010itd,zepeda2011itad}:
+\begin{enumerate}
+    \item \textbf{Iteration-Tuned and Aligned Dictionaries (ITAD):} Rotating each level's dictionary (or equivalently the residual prior to lookup) via an orthogonal transform conditioned on the coarser signal decoded so far, accounting for residual orientation shifts across stages.
+    \item \textbf{$s$-Sparse Orthogonal Matching Pursuit (OMP):} Representing each residual as an optimal linear combination of $s > 1$ dictionary atoms chosen greedily, rather than projecting onto a single unscaled atom.
+\end{enumerate}
+
+\paragraph{Research Question.} Do these two classical sparse-coding mechanisms transfer to NCM's discrete text tokenizer, and---given that Stage~2 predicts a single discrete index per position---do Stage~1 reconstruction gains survive into free-running Stage~2 text generation? NCM's own ablations (Appendix~F.1.1 in~\cite{kumbong2026ncm}) already hint at an asymmetry between reconstruction and generation: reducing hierarchy depth $K$ barely affects tokenizer reconstruction accuracy ($\ge 99.95\%$) while monotonically degrading generative perplexity.
+
+\section{Method and Experimental Tracks}
+
+We organize our modifications around three modular tracks implemented on top of the official NCM codebase:
+
+\begin{itemize}
+    \item \textbf{Track A (ITAD Orthogonal Residual Alignment):} Prior to level-$k$ 1-NN lookup, we apply a conditioning-dependent orthogonal transformation $Q_k(\hat{z}^{(k-1)})$ parameterized via Householder reflections predicted from $\hat{z}^{(k-1)}$, using a fixed nonzero offset $v_0$ to avoid gradient singularities at initialization. Track~A preserves Stage~2's exact discrete interface (one index per position).
+    \item \textbf{Track B ($s$-Sparse Cholesky-OMP Quantizer):} We replace 1-NN lookup with batched greedy OMP maintaining incremental rank-1 Cholesky updates of the active Gram matrix $G_S = D_S^\top D_S + \epsilon I$ in FP32, solving for exact orthogonal projection weights $\alpha_S = (D_S^\top D_S + \epsilon I)^{-1} D_S^\top u_k$ in $O(s^2 d)$ time. During backpropagation, support $S$ is held fixed while analytical gradients flow through the closed-form ridge-stabilized projection into both encoder and dictionary parameters.
+    \item \textbf{Track C (Stage~2 Multi-Atom Generator Adaptation):} When $s > 1$, the Stage~2 Transformer predicts an ordered $s$-tuple of distinct dictionary indices per position via $s$ parallel classification heads aligned with OMP's canonical greedy selection order (avoiding Hungarian matching), paired with a lightweight MLP regressing continuous projection weights $\hat{\alpha}_S \in \mathbb{R}^s$.
+\end{itemize}
+
+\section{Experimental Setup}
+
+Because the public NCM repository ships evaluation and inference scripts without Stage~1 or Stage~2 training loops, we implement self-contained training harnesses for controlled ablations while keeping production quantizer modules strictly additive and covered by 58 unit tests.
+
+\begin{enumerate}
+    \item \textbf{Tier 1 (Frozen-Codebook Probe):} We load released pretrained NCM checkpoints unmodified, intercept per-level residuals on $N=300$ held-out samples from TinyStories~\cite{eldan2023tinystories} and WMT14 De--En~\cite{bojar2014wmt}, and compare 1-NN against 4-sparse Cholesky-OMP on the identical frozen codebooks using scale-invariant relative MSE ($\text{MSE} / \text{signal power}$) and codebook utilization ($\text{unique codes} / V$).
+    \item \textbf{Phase 1 (Trained Stage~1 Ablations):} We train from-scratch VQ-VAE tokenizers ($d=64$, $V=512$, 3,000 steps, batch size 32, AdamW) on 2,000 real TinyStories sequences and evaluate on 2,000 held-out stories across three primary variants: \texttt{baseline} (1-NN, EMA updates, $K=12$), \texttt{track\_a} (1-NN + Householder ITAD, EMA, $K=12$, 3 seeds), and \texttt{track\_b} (Cholesky-OMP, $s=4$, gradient-trained dictionary, $K=6$). To isolate dictionary-update dynamics from $s$-sparse projection, we also train a matched control \texttt{track\_b\_s1\_k12} ($s=1, K=12$, gradient-trained dictionary).
+    \item \textbf{Phase 2 (Stage~2 Generator \& Free-Running Evaluation):} Using a decoder-only Transformer (3 layers, $d_{\text{model}}=128$, 4 heads) with per-level block-diagonal attention and level-reset RoPE, we train 10 generator variants for 3,000 steps on TinyStories. Alongside teacher-forced code accuracy and latent relative MSE, we evaluate \textbf{free-running unconditional generation} (256 samples, temperature 1.0, no teacher forcing) scored with a reference GPT-2 (124M) model for generative perplexity (Gen.\ PPL), mean per-sample unigram entropy $H$, and consecutive word-repeat rate. We also test NCM's Appendix~F.3 conditioning-corruption schedule ($\text{linspace}(1.0, 0.0, K)$, mean rate $0.50$) and a coupled-head variant (\texttt{track\_c3\_gen}) where head~2 conditions on atom~1's embedding.
+\end{enumerate}
+
+\section{Results}
+
+\subsection{Stage 1 Tokenization: ITAD and Cholesky-OMP Improve Reconstruction}
+
+On unmodified pretrained checkpoints (Tier~1, $N=300$), 4-sparse OMP substantially reduces relative reconstruction MSE and raises utilization across both datasets (Table~\ref{tab:tier1}). Utilization gains are largest on WMT14 ($2.60\times$), where baseline utilization is lowest ($23.2\%$), whereas relative MSE reductions are largest on TinyStories ($-56.8\%$).
+
+\begin{table}[t]
+\centering
+\caption{Tier 1 frozen-dictionary comparison ($N=300$ held-out texts) on released NCM checkpoints.}
+\label{tab:tier1}
+\begin{tabular}{lrrrr}
+\toprule
+Method & TinyStories rel-MSE $\downarrow$ & WMT14 rel-MSE $\downarrow$ & TinyStories Util.\ $\uparrow$ & WMT14 Util.\ $\uparrow$ \\
+\midrule
+1-NN (baseline) & 0.603 & 0.788 & 0.517 & 0.232 \\
+OMP ($s=4$)     & 0.261 & 0.530 & 0.723 & 0.604 \\
+\midrule
+\textbf{Improvement} & \textbf{$-$56.8\%} & \textbf{$-$32.8\%} & \textbf{1.40$\times$} & \textbf{2.60$\times$} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+When trained from scratch (Phase~1, Table~\ref{tab:stage1}), \texttt{track\_a} (ITAD) achieves a consistent $+0.7$ to $+0.9$\,pp token accuracy gain over \texttt{baseline} across all three seeds ($88.0\%, 88.4\%, 88.4\%$ vs.\ $87.4\%, 87.6\%, 87.5\%$). \texttt{track\_b} ($K=6, s=4$) reaches $96.3\%$ token accuracy at half the hierarchy depth ($K=6$ vs.\ $12$). However, the \texttt{track\_b\_s1\_k12} control decomposes this $+8.9$\,pp margin into two distinct components: $+5.2$\,pp accuracy ($+9.5$\,pp utilization) comes from replacing EMA codebook updates with gradient-trained dictionary parameters, while $+3.7$\,pp accuracy ($+1.3$\,pp utilization) represents the isolated $s$-sparse OMP subspace advantage.
+
+\begin{table}[t]
+\centering
+\caption{Stage 1 trained tokenizer ablations on 2,000 held-out TinyStories sequences (3,000 training steps).}
+\label{tab:stage1}
+\begin{tabular}{llrrrr}
+\toprule
+Variant & Mechanism & $K$ & $s$ & Token Acc.\ $\uparrow$ & Utilization $\uparrow$ \\
+\midrule
+\texttt{baseline}          & 1-NN, EMA codebook             & 12 & 1 & 87.4\% & 75.9\% \\
+\texttt{track\_a}          & 1-NN + Householder ITAD (EMA)  & 12 & 1 & 88.0\% & 77.0\% \\
+\texttt{track\_b\_s1\_k12} & Cholesky-OMP, grad-trained dict & 12 & 1 & 92.6\% & 85.4\% \\
+\texttt{track\_b}          & Cholesky-OMP, grad-trained dict &  6 & 4 & \textbf{96.3\%} & \textbf{86.7\%} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Stage 2 Generation: Teacher-Forced Gains Do Not Transfer to Free-Running Rollouts}
+
+Table~\ref{tab:stage2} summarizes all ten Stage~2 generator variants. Decoupling sparsity from depth (\texttt{track\_c1\_gen}, $K=12, s=2$) reverses our initial $K=6$ negative result (\texttt{track\_c\_gen}) on teacher-forced rel-MSE ($0.668$ vs.\ $0.674$ baseline), and \texttt{track\_a\_gen} achieves the best teacher-forced rel-MSE of all variants ($0.611$).
+
+In \textbf{free-running generation}, however, the ranking inverts:
+\begin{itemize}
+    \item \textbf{Uncorrupted OMP / Gradient-Dictionary Variants:} Despite superior teacher-forced rel-MSE, \texttt{track\_d0\_gen}, \texttt{track\_c1\_gen}, and \texttt{track\_c3\_gen} degrade free-running Gen.\ PPL by $3.3$--$4.4\times$ ($3,750$--$4,960$ vs.\ $1,119$ for \texttt{baseline\_gen}). Denser Voronoi cells and continuous projection weights $\alpha$ widen the exposure-bias surface when early predictions err. Sequential head coupling (\texttt{track\_c3\_gen}) modestly improves free-running PPL over independent heads ($3,750$ vs.\ $3,940$) at equal entropy ($3.72$).
+    \item \textbf{Conditioning Corruption and Repetition Collapse:} Training with Appendix~F.3's $50\%$ mean corruption schedule superficially lowers raw Gen.\ PPL for \texttt{track\_d0\_gen\_corr} ($228$) and \texttt{track\_c3\_gen\_corr} ($455$), but unigram entropy collapses ($2.54$ and $2.74$) and consecutive word-repeat rates jump to $43$--$52\%$ (vs.\ $15$--$17\%$ for \texttt{baseline\_gen}), visibly separating from every other variant in Figure~\ref{fig:ppl-vs-mse}(b). Substituted mean weights $\bar{\alpha}_k$ collapse entropy further to $0.94$, confirming that position-varying continuous gains $\alpha$ are load-bearing.
+    \item \textbf{Zero-Interface ITAD Control (\texttt{track\_a\_gen}):} Auditing the autoregressive sampling loop revealed an initial bug where raw embedding lookup skipped \texttt{track\_a}'s conditioning-dependent inverse rotation ($7.8\%$ relative MSE discrepancy). Once fixed (verified via bit-identical regression on \texttt{baseline\_gen}), \texttt{track\_a\_gen} achieves $1,153$ Gen.\ PPL and $4.111$ entropy---statistically tied with \texttt{baseline\_gen} ($1,119$ PPL, $4.109$ entropy) despite its $0.611$ teacher-forced rel-MSE lead.
+\end{itemize}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{figure1.png}
+\caption{\textbf{(a)} Teacher-forced relative MSE vs.\ free-running Gen.\ PPL (log scale) for
+all 10 Stage~2 variants: the two metrics are not positively correlated, and the two
+lowest-PPL OMP points are the repetition-collapse artifacts, not genuine improvements.
+\textbf{(b)} Mean unigram entropy $H$ vs.\ consecutive word-repeat rate, the diagnostic that
+exposes those two artifacts (shaded region) and separates them from every non-degenerate
+variant, including \texttt{track\_a\_gen} after the inverse-rotation bug fix.}
+\label{fig:ppl-vs-mse}
+\end{figure}
+
+Table~\ref{tab:stage2} and Figure~\ref{fig:ppl-vs-mse}(a) summarize all ten Stage~2 generator
+variants.
+
+\begin{table}[t]
+\centering
+\caption{Stage 2 teacher-forced vs.\ free-running generation ($N=256$ samples, GPT-2 reference) across 10 variants.}
+\label{tab:stage2}
+\small
+\begin{tabular}{lccccrrr}
+\toprule
+Variant & Stage 1 Tokenizer & $K$ & $s$ & Corr. & TF rel-MSE $\downarrow$ & Gen.\ PPL $\downarrow$ & Entropy $H$ \\
+\midrule
+\texttt{baseline\_gen}       & EMA 1-NN               & 12 & 1 & No  & 0.674 & \textbf{1,119} & 4.11 \\
+\texttt{track\_a\_gen}       & EMA 1-NN + ITAD (fixed)& 12 & 1 & No  & \textbf{0.611} & 1,153 & 4.11 \\
+\texttt{baseline\_gen\_corr} & EMA 1-NN               & 12 & 1 & Yes & 0.776 & 1,776 & 4.32 \\
+\texttt{track\_d0\_gen}      & Grad-dict OMP          & 12 & 1 & No  & 0.661 & 4,960 & 4.06 \\
+\texttt{track\_c\_gen}       & Grad-dict OMP          &  6 & 2 & No  & 0.694 & 4,168 & 4.08 \\
+\texttt{track\_c1\_gen}      & Grad-dict OMP          & 12 & 2 & No  & 0.668 & 3,940 & 3.72 \\
+\texttt{track\_c3\_gen}      & Grad-dict OMP (coupled)& 12 & 2 & No  & 0.674 & 3,750 & 3.72 \\
+\texttt{track\_c1\_gen\_corr}& Grad-dict OMP          & 12 & 2 & Yes & 0.678 & 2,575 & 3.33 \\
+\texttt{track\_d0\_gen\_corr}& Grad-dict OMP          & 12 & 1 & Yes & 0.678 & \emph{228 (collapse)} & \emph{2.54} \\
+\texttt{track\_c3\_gen\_corr}& Grad-dict OMP (coupled)& 12 & 2 & Yes & 0.681 & \emph{455 (collapse)} & \emph{2.74} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Conclusion and Future Work}
+
+Classical sparse-coding refinements---Householder ITAD alignment and $s$-sparse Cholesky-OMP---deliver substantial, reproducible gains in NCM Stage~1 tokenization, cutting reconstruction error and enabling shallower hierarchies. Yet across ten controlled Stage~2 experiments, none of these Stage~1 gains translate into superior free-running generation at small scale: static, unit-norm EMA codebooks remain better-behaved attractors during unguided rollouts, and teacher-forced reconstruction metrics fail to predict free-running coherence.
+
+\paragraph{Future Directions.} Four targeted follow-ups emerge directly from our diagnostics: (1) \textbf{Scale validation:} re-evaluating \texttt{baseline\_gen} vs.\ \texttt{track\_a\_gen} and \texttt{track\_d0\_gen} at full model scale ($\sim$100M parameters, 50k+ steps) to separate capacity limits from intrinsic rollout sensitivity; (2) \textbf{Discrete gain quantization:} quantizing continuous OMP weights $\alpha$ into $4$--$8$ discrete bins to eliminate continuous regression variance without collapsing position-dependent scaling; (3) \textbf{Gentle corruption schedules:} testing lower corruption rates (e.g., $\text{linspace}(0.25, 0.0, K)$) alongside nucleus sampling to prevent repetition collapse; and (4) \textbf{Cross-domain evaluation and systems benchmarking:} extending trained runs to WMT14 De--En and profiling end-to-end wall-clock latency once free-running quality parity is achieved.
+
+\begin{thebibliography}{9}
+\bibitem{kumbong2026ncm}
+H.~Kumbong et al.
+\newblock Next-Concept Modeling: Fast, Parallel Coarse-to-Fine Text Generation.
+\newblock \emph{arXiv preprint arXiv:2610.14162}, 2026.
+
+\bibitem{zepeda2010itd}
+J.~Zepeda, C.~Guillemot, and E.~Kijak.
+\newblock The Iteration-Tuned Dictionary for Sparse Representations.
+\newblock In \emph{IEEE MMSP}, 2010.
+
+\bibitem{zepeda2011itad}
+J.~Zepeda, C.~Guillemot, and E.~Kijak.
+\newblock Image Compression Using Sparse Representations and the Iteration-Tuned and Aligned Dictionary.
+\newblock \emph{IEEE J.\ Sel.\ Topics Signal Process.}, 5(5):1061--1073, 2011.
+
+\bibitem{zeghidour2021soundstream}
+N.~Zeghidour et al.
+\newblock SoundStream: An End-to-End Neural Audio Codec.
+\newblock \emph{IEEE/ACM Trans.\ Audio Speech Lang.\ Process.}, 30:495--507, 2021.
+
+\bibitem{lee2022autoregressive}
+D.~Lee et al.
+\newblock Autoregressive Image Generation using Residual Quantization.
+\newblock In \emph{IEEE/CVF CVPR}, pages 11523--11532, 2022.
+
+\bibitem{eldan2023tinystories}
+R.~Eldan and Y.~Li.
+\newblock TinyStories: How Small Can Language Models Be and Still Speak Coherent English?
+\newblock \emph{arXiv preprint arXiv:2305.07759}, 2023.
+
+\bibitem{bojar2014wmt}
+O.~Bojar et al.
+\newblock Findings of the 2014 Workshop on Statistical Machine Translation.
+\newblock In \emph{Proc.\ WMT}, 2014.
+\end{thebibliography}
+
+\end{document}
