@@ -5,6 +5,7 @@ import torch.nn as nn
 import torch.distributed as dist
 from torch.nn import functional as F
 from utils.registry import level_schedulers
+from tokenization.cholesky_omp import BatchedCholeskyOMP
 
 
 # Phi (quant_resi): per-level residual conv after upsample, blending (1-r)*h + r*Conv1d(h).
@@ -93,6 +94,58 @@ class PhiNonShared(nn.ModuleList):
 
     def extra_repr(self):
         return f'ticks={self.ticks}'
+
+
+def _householder_reflect(x_BLC, v_BLC, eps=1e-8):
+    denom = (v_BLC * v_BLC).sum(-1, keepdim=True).clamp_min(eps)
+    coeff = 2.0 * (v_BLC * x_BLC).sum(-1, keepdim=True) / denom
+    return x_BLC - coeff * v_BLC
+
+
+class HouseholderAligner(nn.Module):
+    """
+    Conditioning-dependent orthogonal transform Q(cond) built from a product of
+    Householder reflections (plan.md Track A). Each reflection is self-inverse, so
+    applying them in reverse order inverts the whole transform exactly.
+
+    The reflection vector v=0 is a true singularity of the Householder map (its output
+    is invariant to the scale of v, so the map has no well-defined limit as v -> 0; it
+    depends on direction of approach), not merely a "small rotation" point, so zero-
+    initializing it the way other modules here zero-init a residual conv would start
+    training on a dead (zero-gradient) point. v0 offsets every reflection vector by a
+    fixed nonzero learned base direction so the conditioning net starts at an ordinary,
+    non-degenerate point instead.
+    """
+
+    def __init__(self, embed_dim, num_reflections=1, hidden_mult=2, v0_std=1.0):
+        super().__init__()
+        self.num_reflections = int(num_reflections)
+        hidden = embed_dim * hidden_mult
+        self.net = nn.Sequential(
+            nn.Linear(embed_dim, hidden),
+            nn.GELU(),
+            nn.Linear(hidden, embed_dim * self.num_reflections),
+        )
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+        self.v0 = nn.Parameter(torch.randn(self.num_reflections, embed_dim) * v0_std)
+
+    def _vectors(self, cond_BLC):
+        B, L, C = cond_BLC.shape
+        delta = self.net(cond_BLC).view(B, L, self.num_reflections, C)
+        return delta + self.v0.view(1, 1, self.num_reflections, C)
+
+    def forward(self, x_BLC, cond_BLC):
+        vs = self._vectors(cond_BLC)
+        for m in range(self.num_reflections):
+            x_BLC = _householder_reflect(x_BLC, vs[:, :, m, :])
+        return x_BLC
+
+    def inverse(self, x_BLC, cond_BLC):
+        vs = self._vectors(cond_BLC)
+        for m in reversed(range(self.num_reflections)):
+            x_BLC = _householder_reflect(x_BLC, vs[:, :, m, :])
+        return x_BLC
 
 
 def _cfg_get(cfg, key, default):
@@ -276,6 +329,14 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
         self.restart_threshold = float(restart_threshold)
         self.kmeans_init = bool(kmeans_init)
         self.kmeans_iters = int(kmeans_iters)
+        # ITAD-style conditioning-dependent orthogonal residual alignment (plan.md Track A).
+        _itad = _cfg_get(aux, 'itad', None)
+        self.itad_enabled = bool(_cfg_get(_itad, 'enabled', False))
+        self._itad_num_reflections = int(_cfg_get(_itad, 'num_reflections', 1))
+        self._itad_hidden_mult = int(_cfg_get(_itad, 'hidden_mult', 2))
+        assert not (self.kmeans_init and self.itad_enabled), \
+            "kmeans_init + itad_enabled together is not supported: kmeans samples are collected " \
+            "in unrotated space and would seed codebooks in the wrong frame"
         self._km_buf = [[] for _ in range(len(vqvae_vocab_size))] if self.kmeans_init else None
         if self.kmeans_init:
             self.register_buffer('_km_done',
@@ -304,6 +365,15 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
             self.register_buffer(f'ema_cluster_size_{i}', torch.ones(vs))
             self.register_buffer(f'ema_w_{i}', self.embeddings[i].weight.data.clone())
             self.register_buffer(f'codebook_hit_{i}', torch.zeros(vs, dtype=torch.long))
+
+        if self.itad_enabled:
+            self.aligners = nn.ModuleList([
+                HouseholderAligner(embed_dim, num_reflections=self._itad_num_reflections,
+                                    hidden_mult=self._itad_hidden_mult)
+                for _ in range(len(self.levels))
+            ])
+        else:
+            self.aligners = None
 
         self.quant_resi = _build_quant_resi(embed_dim, len(self.levels), quant_resi)
         self.quant_resi_enabled = self.quant_resi is not None
@@ -386,6 +456,25 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
         at = level_idx / max(self._qr_num_levels - 1, 1)
         h_BCL = self.quant_resi[at](h_BCL)
         return h_BCL.transpose(-1, -2).contiguous()
+
+    def _align_cond(self, z_hat, level_idx, level):
+        if not self.itad_enabled:
+            return None
+        if level == self.levels[-1]:
+            return z_hat
+        return F.interpolate(
+            z_hat.transpose(-1, -2), size=(level,), mode="area"
+        ).transpose(-1, -2).contiguous()
+
+    def _itad_forward(self, x_BLC, cond_BLC, level_idx):
+        if not self.itad_enabled:
+            return x_BLC
+        return self.aligners[level_idx](x_BLC, cond_BLC)
+
+    def _itad_inverse(self, x_BLC, cond_BLC, level_idx):
+        if not self.itad_enabled:
+            return x_BLC
+        return self.aligners[level_idx].inverse(x_BLC, cond_BLC)
 
     def _distances(self, flat_input, emb_w):
         return (
@@ -475,6 +564,8 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
                 flat_input_BLC = self._down_for_quant(z_rest, i, level)
             else:
                 flat_input_BLC = z_rest
+            cond_BLC = self._align_cond(z_hat, i, level)
+            flat_input_BLC = self._itad_forward(flat_input_BLC, cond_BLC, i)
             flat_input = flat_input_BLC.reshape(-1, C)
 
             distances = self._distances(flat_input, emb_i.weight)
@@ -505,6 +596,7 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
             # Straight-through estimator at level 0 only; at higher levels it diverges within ~100 steps.
             if i == 0 and self.learned_l1_sampling:
                 q_BLC = flat_input_BLC + (q_BLC - flat_input_BLC).detach()
+            q_BLC = self._itad_inverse(q_BLC, cond_BLC, i)
 
             if i != num_levels - 1:
                 quantized = self._up_to_full(q_BLC, i, L)
@@ -590,9 +682,12 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
             emb_i = self.embeddings[i]
 
             if i != num_levels - 1:
-                flat_input = self._down_for_quant(z_rest, i, level).reshape(-1, C)
+                flat_input_BLC = self._down_for_quant(z_rest, i, level)
             else:
-                flat_input = z_rest.reshape(-1, C)
+                flat_input_BLC = z_rest
+            cond_BLC = self._align_cond(z_hat, i, level)
+            flat_input_BLC = self._itad_forward(flat_input_BLC, cond_BLC, i)
+            flat_input = flat_input_BLC.reshape(-1, C)
 
             distances = self._distances(flat_input, emb_i.weight)
 
@@ -602,10 +697,11 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
                 indices = torch.argmin(distances, dim=1).view(B, level)
             idx.append(indices)
 
+            q_BLC = self._itad_inverse(emb_i(indices), cond_BLC, i)
             if i != num_levels - 1:
-                quantized = self._up_to_full(emb_i(indices), i, L)
+                quantized = self._up_to_full(q_BLC, i, L)
             else:
-                quantized = emb_i(indices)
+                quantized = q_BLC
             quantized = self._apply_quant_resi(quantized, i)
 
             z_hat = z_hat + quantized
@@ -644,7 +740,10 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
         level_accum = 0
         for level_idx in range(len(self.levels)):
             emb_i = self.embeddings[level_idx]
-            emb_at_level = emb_i(idx[:, level_accum : level_accum + self.levels[level_idx]])
+            level = self.levels[level_idx]
+            emb_at_level = emb_i(idx[:, level_accum : level_accum + level])
+            cond_BLC = self._align_cond(z_hat, level_idx, level)
+            emb_at_level = self._itad_inverse(emb_at_level, cond_BLC, level_idx)
             if level_idx != len(self.levels) - 1:
                 z_q_level = self._up_to_full(emb_at_level, level_idx, self.levels[-1])
             else:
@@ -681,7 +780,10 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
         level_accum = 0
         for level_idx in range(n_levels - 1):
             emb_i = self.embeddings[level_idx]
-            emb_at_level = emb_i(idx[:, level_accum : level_accum + self.levels[level_idx]])
+            level = self.levels[level_idx]
+            emb_at_level = emb_i(idx[:, level_accum : level_accum + level])
+            cond_BLC = self._align_cond(z_hat, level_idx, level)
+            emb_at_level = self._itad_inverse(emb_at_level, cond_BLC, level_idx)
             z_q_level = self._up_to_full(emb_at_level, level_idx, self.levels[-1])
             z_q_level = self._apply_quant_resi(z_q_level, level_idx)
             z_hat.add_(z_q_level)
@@ -699,6 +801,8 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
     @torch.no_grad()
     def get_next_autoregressive_input(self, level_idx, z_hat, z_q_level):
         n_levels = len(self.levels)
+        cond_BLC = self._align_cond(z_hat, level_idx, self.levels[level_idx])
+        z_q_level = self._itad_inverse(z_q_level, cond_BLC, level_idx)
         if level_idx != n_levels - 1:
             upsampled = self._up_to_full(z_q_level, level_idx, self.levels[-1])
             upsampled = self._apply_quant_resi(upsampled, level_idx)
@@ -718,14 +822,178 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
         level_accum = 0
         for level_idx in range(len(self.levels)):
             emb_i = self.embeddings[level_idx]
-            emb_at_level = emb_i(indices[:, level_accum : level_accum + self.levels[level_idx]])
+            level = self.levels[level_idx]
+            emb_at_level = emb_i(indices[:, level_accum : level_accum + level])
+            cond_BLC = self._align_cond(z_hat, level_idx, level)
+            emb_at_level = self._itad_inverse(emb_at_level, cond_BLC, level_idx)
             if level_idx != len(self.levels) - 1:
                 z_q_level = self._up_to_full(emb_at_level, level_idx, self.levels[-1])
             else:
                 z_q_level = emb_at_level
             z_q_level = self._apply_quant_resi(z_q_level, level_idx)
             z_hat.add_(z_q_level)
-            level_accum += self.levels[level_idx]
+            level_accum += level
+        return z_hat
+
+
+class MultiscaleCholeskyOMPQuantizer(VectorQuantizerBaseClass):
+    """
+    Stage-1 multiscale residual quantizer using s-sparse Cholesky-OMP (plan.md Track B)
+    in place of 1-nearest-neighbor VQ. Per-level dictionaries are nn.Parameters trained
+    by gradient descent through the closed-form projection (no EMA). encode/decode return
+    (support, alpha) pairs rather than one token id per position, so this is not yet wired
+    to Stage 2 (plan.md Track C); idx_to_ncm_input / get_next_autoregressive_input are not
+    implemented here.
+    """
+
+    def __init__(
+        self,
+        vqvae_vocab_size,
+        embed_dim,
+        levels,
+        sparsity=2,
+        commitment_cost=0.25,
+        omp_eps=1e-4,
+        coherence_thresh=0.98,
+        quant_resi=None,
+    ):
+        super().__init__()
+        self.embed_dim = embed_dim
+        self.commitment_cost = commitment_cost
+        self.sparsity = int(sparsity)
+
+        if levels.use_manual_levels:
+            self.levels = levels.manual_levels
+        else:
+            self.levels = level_schedulers[levels.scheduler](levels.start, levels.end, levels.num_levels)
+
+        assert len(vqvae_vocab_size) == len(self.levels), \
+            f"vqvae_vocab_size length {len(vqvae_vocab_size)} must match number of levels {len(self.levels)}"
+        self.vqvae_vocab_sizes = list(vqvae_vocab_size)
+
+        self.quantizers = nn.ModuleList([
+            BatchedCholeskyOMP(num_atoms=vs, dim=embed_dim, sparsity=self.sparsity,
+                               eps=omp_eps, coherence_thresh=coherence_thresh)
+            for vs in self.vqvae_vocab_sizes
+        ])
+        for i, vs in enumerate(self.vqvae_vocab_sizes):
+            self.register_buffer(f'codebook_hit_{i}', torch.zeros(vs, dtype=torch.long))
+
+        self.quant_resi = _build_quant_resi(embed_dim, len(self.levels), quant_resi)
+        self.quant_resi_enabled = self.quant_resi is not None
+        self._qr_num_levels = len(self.levels)
+
+    def _apply_quant_resi(self, h_BLC, level_idx):
+        if not self.quant_resi_enabled:
+            return h_BLC
+        h_BCL = h_BLC.transpose(-1, -2).contiguous()
+        at = level_idx / max(self._qr_num_levels - 1, 1)
+        h_BCL = self.quant_resi[at](h_BCL)
+        return h_BCL.transpose(-1, -2).contiguous()
+
+    def _downsample(self, z_BLC, target_len):
+        z_BCL = z_BLC.transpose(-1, -2)
+        zd_BCL = F.interpolate(z_BCL, size=(target_len,), mode="area")
+        return zd_BCL.transpose(-1, -2).contiguous()
+
+    def _upsample(self, q_BLC, target_len):
+        q_BCL = q_BLC.transpose(-1, -2)
+        qu_BCL = F.interpolate(q_BCL, size=(target_len,), mode="linear")
+        return qu_BCL.transpose(-1, -2).contiguous()
+
+    def forward(self, z):
+        z = z.float()
+        B, L, C = z.shape
+        num_levels = len(self.levels)
+
+        z_rest = z
+        z_hat = torch.zeros_like(z)
+        vq_loss = 0
+
+        for i, level in enumerate(self.levels):
+            omp_i = self.quantizers[i]
+            if i != num_levels - 1:
+                flat_input_BLC = self._downsample(z_rest, level)
+            else:
+                flat_input_BLC = z_rest
+
+            u_hat_BLC, support, _ = omp_i(flat_input_BLC)
+
+            with torch.no_grad():
+                getattr(self, f'codebook_hit_{i}')[support.reshape(-1)] = 1
+
+            if i != num_levels - 1:
+                quantized = self._upsample(u_hat_BLC, L)
+            else:
+                quantized = u_hat_BLC
+            quantized = self._apply_quant_resi(quantized, i)
+
+            z_hat = z_hat + quantized
+            z_rest = z_rest - quantized
+
+            vq_loss = vq_loss + self.commitment_cost * F.mse_loss(z_hat.detach(), z)
+            vq_loss = vq_loss + F.mse_loss(z_hat, z.detach())
+
+        vq_loss = vq_loss / num_levels
+
+        per_level_codebook_utilization = [
+            torch.sum(getattr(self, f'codebook_hit_{i}')).item() / self.vqvae_vocab_sizes[i]
+            for i in range(num_levels)
+        ]
+        total_slots = sum(self.vqvae_vocab_sizes)
+        used_slots = sum(
+            torch.sum(getattr(self, f'codebook_hit_{i}')).item() for i in range(num_levels)
+        )
+        global_codebook_utilization = used_slots / total_slots
+
+        return (
+            z_hat,
+            vq_loss,
+            per_level_codebook_utilization,
+            global_codebook_utilization,
+            0.1
+        )
+
+    @torch.no_grad()
+    def z_to_support_alpha(self, z):
+        z = z.float()
+        B, L, C = z.shape
+        num_levels = len(self.levels)
+
+        z_rest = z.clone()
+        supports, alphas = [], []
+
+        for i, level in enumerate(self.levels):
+            omp_i = self.quantizers[i]
+            flat_input_BLC = self._downsample(z_rest, level) if i != num_levels - 1 else z_rest
+            u_hat_BLC, support, alpha = omp_i(flat_input_BLC)
+            quantized = self._upsample(u_hat_BLC, L) if i != num_levels - 1 else u_hat_BLC
+            quantized = self._apply_quant_resi(quantized, i)
+            z_rest = z_rest - quantized
+            supports.append(support)
+            alphas.append(alpha)
+
+        return torch.cat(supports, dim=1), torch.cat(alphas, dim=1)
+
+    @torch.no_grad()
+    def support_alpha_to_z_hat(self, support, alpha):
+        B = support.shape[0]
+        L = self.levels[-1]
+        num_levels = len(self.levels)
+        z_hat = torch.zeros(B, L, self.embed_dim, device=support.device)
+
+        pos = 0
+        for i, level in enumerate(self.levels):
+            s_i = support[:, pos:pos + level]
+            a_i = alpha[:, pos:pos + level]
+            D = F.normalize(self.quantizers[i].dictionary, p=2, dim=-1)
+            D_S = D[s_i]
+            u_hat = (a_i.unsqueeze(-1) * D_S).sum(dim=2)
+            quantized = self._upsample(u_hat, L) if i != num_levels - 1 else u_hat
+            quantized = self._apply_quant_resi(quantized, i)
+            z_hat = z_hat + quantized
+            pos += level
+
         return z_hat
 
 

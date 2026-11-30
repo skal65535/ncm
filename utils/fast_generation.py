@@ -50,6 +50,8 @@ def enable_resize_matmuls(vq):
     def next_input(level, z, q):
         if level == last:
             return original_next(level, z, q)
+        cond = vq._align_cond(z, level, int(vq.levels[level]))
+        q = vq._itad_inverse(q, cond, level)
         z.add_(vq._apply_quant_resi(vq._up_to_full(q, level, length), level))
         # Preserve the interpolation input dtype even under BF16 autocast.
         with torch.autocast(device_type=z.device.type, enabled=False):
