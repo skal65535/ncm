@@ -1,3 +1,4 @@
+import pytest
 import torch
 import torch.nn.functional as F
 from omegaconf import OmegaConf
@@ -45,6 +46,25 @@ def test_forward_shapes_and_grad_flow_mixed_kinds():
     assert torch.isfinite(vq.units[2].dictionary.grad).all()
     assert not vq.units[0].embedding.weight.requires_grad
     assert not vq.units[1].embedding.weight.requires_grad
+
+
+def test_straight_through_estimator_reaches_z_through_ema_levels():
+    # z_hat's gradient w.r.t. z must be the identity (mirrors MultiscaleResidualVectorQuantizer's
+    # `z_hat = z + (z_hat - z).detach()`) -- without it, a downstream loss computed on z_hat
+    # (e.g. a decoder's reconstruction loss, not this quantizer's own commitment term) gets
+    # zero gradient back to z through any "ema" level, since embedding(argmin(...)) has no
+    # natural gradient path the way an "omp" level's project_given_support does.
+    torch.manual_seed(7)
+    B, embed_dim = 2, 8
+    levels = [2, 4]
+    vq = _make_hybrid(levels, ["ema", "ema"], [12, 12], embed_dim, sparsity=1)
+
+    z = torch.randn(B, levels[-1], embed_dim, requires_grad=True)
+    z_hat, _, _, _, _ = vq(z)
+    z_hat.sum().backward()
+
+    assert z.grad is not None
+    assert torch.allclose(z.grad, torch.ones_like(z.grad))
 
 
 def test_ema_level_updates_via_ema_not_gradient():
@@ -144,6 +164,19 @@ def test_all_ema_matches_pure_rvq_level_mechanism():
         assert torch.allclose(unit.embedding.weight.norm(dim=-1).mean(),
                                unit.embedding.weight.norm(dim=-1).mean())  # sanity, no NaNs
         assert torch.isfinite(unit.embedding.weight).all()
+
+
+def test_restart_threshold_forwarded_to_ema_units_too():
+    # HybridMultiscaleQuantizer's single restart_threshold constructor arg must enable
+    # revival on "ema" units as well as "omp" ones -- previously only the "omp" branch of
+    # the units list comprehension received it, so an "ema" unit's restart_threshold stayed
+    # at its class default of 0.0 (disabled) no matter what the caller passed.
+    torch.manual_seed(8)
+    embed_dim = 8
+    levels = [16]
+    vq = _make_hybrid(levels, ["ema"], [64], embed_dim, sparsity=1,
+                       restart_threshold=0.3, restart_decay=0.9)
+    assert vq.units[0].restart_threshold == pytest.approx(0.3 * levels[0])
 
 
 def test_registry_and_vqvae_integration():

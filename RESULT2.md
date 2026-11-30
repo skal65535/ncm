@@ -489,3 +489,81 @@ a ~1.1-1.5x-of-baseline band that further boundary-tuning hasn't moved -- real p
 over pure OMP's 3.3-4.4x gap, and `track_hybrid_gen` (4 OMP levels, no revival) remains the
 best all-around candidate found (best rel-MSE in the document, clean non-degenerate text),
 but not parity with pure EMA, and not yet a finished result.
+
+### 7.5 Correction: a code review found two gradient/revival bugs affecting every SS7.3/7.4
+    checkpoint except `baseline_gen`/`track_d0_gen` -- re-measured
+
+Per request, cross-checked the OMP/Hybrid code with an independent review and personally
+verified each finding before acting on it, rather than trusting the review's own "verified"
+claims. Two of ten findings changed training behavior:
+
+1. **`HybridMultiscaleQuantizer.forward()` never applied a straight-through estimator.**
+   `MultiscaleResidualVectorQuantizer` (`baseline`) has `z_hat = z + (z_hat - z).detach()` so
+   a downstream (decoder) loss can backprop through an `embedding(indices)` lookup, which has
+   zero gradient w.r.t. its own continuous input. `HybridMultiscaleQuantizer` omitted this
+   entirely. Confirmed directly: constructing an all-EMA `HybridMultiscaleQuantizer` and
+   calling `z_hat.sum().backward()` gave `z.grad is None` before the fix and `z.grad ==
+   torch.ones_like(z.grad)` after -- every "ema"-kind level in `track_hybrid`/
+   `track_hybrid_l11`/`track_hybrid_revive`'s Stage 1 training got zero gradient from the
+   reconstruction loss back to the encoder; only the (much weaker) commitment term trained
+   those levels at all.
+2. **Revival's "grace" reset value didn't scale with `restart_threshold`.** Both
+   `BatchedCholeskyOMP.revive_dead_atoms` and the new `_EmaCodebookLevel._restart_dead_codes`
+   reset a revived atom's usage counter to a hardcoded `1.0` -- but callers scale
+   `restart_threshold` by level size (`restart_threshold * level`), so for `level >= 52` the
+   effective threshold already exceeds `1.0`, and a revived atom decays straight back below
+   threshold on the very next quiet step: the exact RVQ thrash bug SS3.2 (`RESULT.md`)
+   documents, reproduced inside the fix meant to avoid it. Affects `track_hybrid_revive`
+   (OMP levels 76-128) and `track_d0_revive` directly.
+
+Both fixed (`max(1.0, 2.0 * restart_threshold)`; STE line added) with regression tests,
+each confirmed failing under the reverted old behavior before confirming it passes with the
+fix. A third finding -- `restart_threshold` never forwarded to `_EmaCodebookLevel`, making
+EMA-level revival a no-op regardless of config -- was fixed alongside #2. Full suite: 74/74
+passing. (Remaining findings: a missing `dist.all_reduce` in `_EmaCodebookLevel`, no effect
+on this CPU-only work; a coherence-masking edge case at `sparsity>=3` and a pre-existing
+ITAD stability concern, both real but out of this scope and not observed to trigger; two
+code-duplication/performance nits. None changed training behavior.)
+
+Retrained all four affected Stage 1 checkpoints, their Stage 2 generators, and re-ran
+Gen. PPL on all four. `baseline_gen`/`track_d0_gen` are untouched (plain RVQ; and
+`restart_threshold=0` makes `revive_dead_atoms` a no-op) -- confirmed their numbers are
+bit-for-bit identical to SS7.3/7.4's.
+
+| Variant | Stage 1 token acc. (old -> new) | Stage 2 code acc. (old -> new) | Stage 2 rel-MSE (old -> new) | Gen. PPL (old -> new) | word-repeat (old -> new) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `track_hybrid_gen` | 92.05% -> 89.61% | 28.4% -> 29.5% | 0.594 -> 0.733 | 1,613 -> 1,841 | 15.9% -> 17.0% |
+| `track_hybrid_l11_gen` | n/a* -> 88.41% | 38.2% -> 33.6% | 0.605 -> 0.777 | 1,687 -> 1,498 | 13.4% -> 15.3% |
+| `track_hybrid_revive_gen` | 85.2% -> 89.61% | 24.0% -> 26.8% | 0.683 -> 0.744 | 1,251** -> 1,378 | 23.1% -> 20.0% |
+| `track_d0_revive_gen` | 87.5% -> 91.55% | 16.0% -> 18.1% | 0.692 -> 0.651 | n/a*** -> 4,747 | n/a -> n/a |
+
+*Not separately recorded in SS7.4's text. **Flagged at the time as confounded with elevated
+repetition. ***SS7.2 reported Stage 1/2 teacher-forced numbers for `track_d0_revive` but
+never ran its free-running Gen. PPL.
+
+**Reading the correction.** The qualitative conclusions of SS7.1-7.4 stand: hybrid routing
+still beats pure OMP by a wide margin (1,378-1,841 vs. 4,747-4,960) and still trails pure EMA
+(1,119); revival still doesn't produce a clean win for pure OMP -- `track_d0_revive_gen`'s
+4,747 is barely different from `track_d0_gen`'s 4,960, both far above baseline, even though
+revival's own teacher-forced numbers did improve slightly once correctly implemented (code
+acc. 16.0% -> 18.1%, rel-MSE 0.692 -> 0.651). But two things changed enough to flag:
+
+- **Revival-scoped-to-OMP-levels is now the best of the three hybrid Gen. PPL numbers, not
+  the worst-but-discounted one.** Under the buggy code this looked like a 1,613 -> 1,251
+  improvement entangled with elevated repetition (15.9% -> 23.1%) and was read as "probably
+  just repeating itself into a lower-entropy, lower-PPL text, not a real win." With the fix,
+  it's 1,378 -- between plain hybrid's 1,841 and l11's 1,498 -- and its own repeat-rate did
+  drop (23.1% -> 20.0%), though it's still the highest of the three post-fix (vs. 17.0% for
+  plain hybrid, 15.3% for l11). So the original "partly a repetition artifact" read is still
+  partly right, just by a smaller margin than the buggy numbers suggested -- and revival
+  scoped to OMP levels looks more promising than SS7.4's "set aside" verdict concluded,
+  without being an unambiguous win either.
+- **Teacher-forced rel-MSE got worse, not better, for every hybrid variant** after fixing
+  the missing-gradient bug (0.594 -> 0.733 plain hybrid, 0.605 -> 0.777 l11, 0.683 -> 0.744
+  revive) -- the opposite of what restoring a missing gradient path would naively predict.
+  Stage 1 token accuracy also dropped for plain hybrid and l11 (92.05% -> 89.61%, [n/a] ->
+  88.41%) while revive's rose to match them (85.2% -> 89.61%). This is a measured result,
+  not one with a confident mechanistic explanation here -- flagged as open.
+
+Single seed throughout, same caveat as every number in this document: a ranking that moves
+this much on one bug fix is a hint, not a settled ordering, until re-run on a second seed.

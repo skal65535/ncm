@@ -1077,7 +1077,11 @@ class _EmaCodebookLevel(nn.Module):
         new_vecs = flat_input[src].to(self.embedding.weight.dtype)
         self.embedding.weight.data[dead] = new_vecs
         self.ema_w[dead] = new_vecs
-        self.ema_cluster_size[dead] = self.restart_threshold
+        # Not `self.restart_threshold`: resetting to exactly the threshold decays straight
+        # back below it on the very next quiet step (RESULT.md SS3.2's RVQ bug) -- same fix
+        # as BatchedCholeskyOMP.revive_dead_atoms, scaled by the threshold itself so it also
+        # holds when a caller scales restart_threshold by level size.
+        self.ema_cluster_size[dead] = max(1.0, 2.0 * self.restart_threshold)
 
     def forward(self, flat_input_BLC, training):
         B, level, C = flat_input_BLC.shape
@@ -1090,6 +1094,9 @@ class _EmaCodebookLevel(nn.Module):
             encodings.scatter_(1, indices.view(-1, 1), 1)
             encodings_sum = encodings.sum(0)
             dw = torch.matmul(encodings.t(), flat_input.detach())
+            if dist.is_available() and dist.is_initialized():
+                dist.all_reduce(encodings_sum, op=dist.ReduceOp.SUM)
+                dist.all_reduce(dw, op=dist.ReduceOp.SUM)
             self.ema_cluster_size.data.mul_(self.decay).add_(encodings_sum, alpha=1 - self.decay)
             n = self.ema_cluster_size.data.sum()
             smoothed = (self.ema_cluster_size.data + self.epsilon) / (n + vs * self.epsilon) * n
@@ -1112,6 +1119,13 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
     (better per-level reconstruction once a level has enough positions to populate its
     dictionary, per `kinds[i] == "omp"`) sub-quantizers across the level schedule, so each
     level can use whichever mechanism this branch's own measurements say wins there.
+
+    Same scope limitation as MultiscaleCholeskyOMPQuantizer, for "omp"-kind levels: no
+    z_to_idx / idx_to_z_q / idx_to_ncm_input / idx_to_zhats / get_next_autoregressive_input,
+    and no top-level `.embeddings` ModuleList, so VQVAE.encode/decode/get_ncm_inputs,
+    NextConceptModel's generation loop, and vqvae_tokenizer.decode_multiscales all raise
+    AttributeError against this class. z_to_mixed/mixed_to_z_hat/mixed_to_ncm_input (below)
+    are this class's own, Stage-2-scratchpad-only equivalents.
     """
 
     def __init__(
@@ -1149,7 +1163,8 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
         self.vqvae_vocab_sizes = list(vqvae_vocab_size)
 
         self.units = nn.ModuleList([
-            _EmaCodebookLevel(vs, embed_dim, decay=decay, epsilon=epsilon)
+            _EmaCodebookLevel(vs, embed_dim, decay=decay, epsilon=epsilon,
+                              restart_threshold=restart_threshold * level)
             if kind == "ema" else
             BatchedCholeskyOMP(num_atoms=vs, dim=embed_dim, sparsity=self.sparsity,
                                eps=omp_eps, coherence_thresh=coherence_thresh,
@@ -1222,6 +1237,14 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
             vq_loss = vq_loss + F.mse_loss(z_hat, z.detach())
 
         vq_loss = vq_loss / num_levels
+        # Straight-through estimator (mirrors MultiscaleResidualVectorQuantizer.forward):
+        # an "ema" unit's embedding(indices) lookup has zero gradient w.r.t. its continuous
+        # input (unlike an "omp" unit's project_given_support, which is naturally
+        # differentiable given a fixed support) -- without this, any loss computed on z_hat
+        # downstream of this quantizer (e.g. the decoder's reconstruction/CE loss) gets no
+        # gradient back to the encoder through any "ema" level at all, only through "omp"
+        # levels, leaving "ema" levels trained by the (much weaker) commitment term alone.
+        z_hat = z + (z_hat - z).detach()
 
         per_level_codebook_utilization = [
             torch.sum(getattr(self, f'codebook_hit_{i}')).item() / self.vqvae_vocab_sizes[i]

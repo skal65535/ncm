@@ -125,6 +125,26 @@ def test_revive_dead_atoms_revives_never_selected_atom():
     assert omp.ema_usage[0] > omp.restart_threshold  # heavily-selected atom settles above threshold
 
 
+def test_revive_dead_atoms_grace_scales_with_large_threshold():
+    # MultiscaleCholeskyOMPQuantizer/HybridMultiscaleQuantizer scale restart_threshold by
+    # level size, so the effective threshold for a deep/large level can exceed 1.0 -- a
+    # fixed grace value of 1.0 would decay straight back below a threshold like 2.0 on the
+    # very next quiet step (0.99*1.0 = 0.99 < 2.0), thrashing exactly like the bug this
+    # mechanism exists to avoid, just in a different threshold regime than the other test.
+    torch.manual_seed(9)
+    V, d = 4, 4
+    omp = BatchedCholeskyOMP(num_atoms=V, dim=d, sparsity=1, restart_threshold=2.0, restart_decay=0.99)
+
+    support = torch.zeros(32, 1, dtype=torch.long)  # atom 0 always selected, 1..3 never
+    omp.revive_dead_atoms(torch.randn(32, d), support)
+    revived = omp.dictionary.detach()[1:].clone()
+
+    omp.revive_dead_atoms(torch.randn(32, d), support)
+
+    assert torch.equal(omp.dictionary.detach()[1:], revived), \
+        "revived atoms were re-randomized again on the very next quiet step"
+
+
 def test_revive_dead_atoms_does_not_immediately_thrash():
     # Regression guard for the exact bug RESULT.md SS3.2 found in RVQ's analogous mechanism:
     # resetting a revived atom's usage to exactly `restart_threshold` means a single decay

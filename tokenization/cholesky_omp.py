@@ -161,7 +161,16 @@ class BatchedCholeskyOMP(nn.Module):
         src = torch.randint(0, flat_input.shape[0], (n_dead,), device=flat_input.device)
         new_atoms = F.normalize(flat_input[src].detach(), p=2, dim=-1).to(self.dictionary.dtype)
         self.dictionary.data[dead] = new_atoms
-        self.ema_usage[dead] = 1.0
+        # Grace value must scale with restart_threshold itself, not a fixed constant: a
+        # caller that scales restart_threshold by level size (MultiscaleCholeskyOMPQuantizer,
+        # HybridMultiscaleQuantizer) can push the effective threshold for deep/large levels
+        # well above a hardcoded 1.0, in which case the old fixed grace decayed straight back
+        # below threshold on the very next quiet step -- reintroducing the exact thrash bug
+        # this mechanism exists to avoid, just at a different threshold regime. Factor of 2
+        # keeps the revived atom above threshold for ~70 steps at the default decay=0.99
+        # (solve threshold = 2*threshold*decay**k for k); `max(..., 1.0)` keeps the original
+        # "count as one fresh real selection" floor when restart_threshold is itself tiny.
+        self.ema_usage[dead] = max(1.0, 2.0 * self.restart_threshold)
 
     def forward(self, u: torch.Tensor):
         orig_shape = u.shape
