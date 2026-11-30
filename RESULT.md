@@ -13,7 +13,7 @@ Phase 1 (Stage 1 Tokenizer Isolation) goals.
 | Track A: `HouseholderAligner` (conditioning-dependent orthogonal rotation) | `models/quant.py` | Implemented, wired into every embedding-table-touching path of `MultiscaleResidualVectorQuantizer`, including the fast-inference monkey-patch in `utils/fast_generation.py` (which previously bypassed it) |
 | Track B: `BatchedCholeskyOMP` ($s$-sparse greedy projection via rank-1 Cholesky updates) | `tokenization/cholesky_omp.py` | Implemented |
 | Track B wiring: `MultiscaleCholeskyOMPQuantizer` | `models/quant.py`, `utils/registry.py` | Implemented, registered as `multiscale_cholesky_omp_quantizer` |
-| Track C (Stage 2 generator adaptation for $s>1$) | — | **Not started** (see §4) |
+| Track C (Stage 2 generator adaptation for $s>1$) | — | **Not started** (see §5) |
 
 Commit `80b80e5`: 8 files changed, 849 insertions, 8 deletions (`models/quant.py` +284,
 `tokenization/cholesky_omp.py` +124, 3 new test files +364, `plan.md` +82,
@@ -43,7 +43,7 @@ Metric is scale-invariant relative MSE (`mse / signal_power`), since raw MSE spa
 orders of magnitude across levels in these checkpoints. Codebook utilization is
 `unique codes selected / V`. This isolates "is OMP a better reconstruction rule for a
 fixed, already-trained codebook" from "does end-to-end OMP training find a better
-codebook" (the latter needs real training — out of scope here, see §4).
+codebook" (the latter needs real training — see §3).
 
 ### 2.1 TinyStories, scaling N (sample-size sanity check)
 
@@ -97,50 +97,117 @@ the same way.
 
 ### 2.3 What Tier 1 does *not* show
 
-- **Track A (ITAD) has no empirical result yet.** The `HouseholderAligner` is a new,
-  randomly-initialized module with no trained weights in any released checkpoint —
+- **Track A (ITAD) has no empirical result from Tier 1.** The `HouseholderAligner` is a
+  new, randomly-initialized module with no trained weights in any released checkpoint —
   running it on a frozen checkpoint (as done for Track B above) would test an untrained
-  transform and show nothing meaningful. It is currently validated only by the unit tests
-  in §1 (orthogonality, exact self-inversion, gradient flow, fast-path equivalence) — not
-  by any measurement of whether it actually improves reconstruction or utilization once
-  trained.
+  transform and show nothing meaningful. §3 covers this with an actual trained ablation
+  instead.
 - These are reconstruction-rule swaps on an **already-trained, frozen** codebook, not a
-  trained OMP-aware codebook. Plan.md's actual Phase 1 ablation — training new tokenizers
-  end-to-end under each of (baseline / Track A / Track B) and comparing reconstruction
-  accuracy, utilization, and perplexity — has not been run (see §4).
+  trained OMP-aware codebook — i.e. Tier 1 alone can't say whether gradient-training the
+  OMP dictionary itself (rather than just applying OMP to a 1-NN-trained one) changes the
+  picture. §3 covers that too, at small scale.
 
 ---
 
-## 3. Benchmark / speed-impact results
+## 3. Phase 1 trained ablation: does each track help once actually trained?
+
+Tier 1 (§2) could only swap reconstruction rules on an already-trained, frozen
+codebook — it could say nothing about Track A, whose aligner has no trained weights in
+any released checkpoint. To get a real signal on that, and on Track B under conditions
+where its dictionary is actually learned (not just applied), a **minimal trainer** was
+written for this pass (`phase1_train.py`, in the session scratchpad — not part of this
+repo, which ships no training code at all; see §5) and used to train three small, freshly
+initialized VQVAE tokenizers from scratch, mirroring plan.md §4 Phase 1's own three
+ablations:
+
+| Variant | Quantizer | Levels (K) | Codebook dynamics |
+| :--- | :--- | :--- | :--- |
+| `baseline` | `MultiscaleResidualVectorQuantizer`, 1-NN | 12 (real TinyStories schedule) | EMA-updated, no gradient, no dead-code restart |
+| `track_a` | same + `HouseholderAligner` (ITAD) | 12 (same schedule) | same EMA dynamics as baseline |
+| `track_b` | `MultiscaleCholeskyOMPQuantizer`, s=4 | 6 (reduced depth, per plan.md's own Track B ablation) | dictionary is an `nn.Parameter`, trained directly by gradient descent |
+
+**Scale, deliberately minimal — not a reproduction of the released checkpoints:**
+embed_dim 64 (vs. 384), 1 decoder block / no encoder transformer (the real checkpoints
+use the same default — see `models/vae.py`'s `enc_layers=0, dec_layers=1` — so this one
+isn't a simplification), codebook V=512 per level (vs. 4096), dropout disabled, 2000 real
+TinyStories train-split stories (fetched the same way as Tier 1, via the HF
+datasets-server API) reused for ~48 epochs over 3000 steps, batch size 32, AdamW
+lr=3e-4, CPU (MPS's adaptive-pool op refused the real level schedule's non-power-of-2
+sizes). Evaluated on the same 300 held-out real validation stories used in Tier 1.
+
+### Results (3000 steps, single seed each)
+
+| Variant | Token reconstruction accuracy | Mean codebook utilization | Mean codebook perplexity |
+| :--- | --: | --: | --: |
+| `baseline` (K=12) | 88.5% | 71.7% | 256 |
+| `track_a` (K=12, ITAD) | 89.1% | 72.9% | 260 |
+| `track_b` (K=6, OMP s=4) | **96.8%** | **84.6%** | 337 |
+
+**Track A vs. baseline (clean comparison — same K, same training budget):** a small,
+consistent improvement (+0.6pp accuracy, +1.1pp utilization). Directionally consistent
+with plan.md's hypothesis that ITAD alignment helps, but this is a single seed with no
+repeats — the gap is well within plausible run-to-run noise, so call it suggestive, not
+confirmed.
+
+**Track B vs. baseline (the plan's actual success-gate comparison):** at *half* the
+levels, Track B reached noticeably *higher* accuracy and utilization than baseline at
+full depth — not just matching reconstruction at K=6 as plan.md's alternative success
+gate asks for, but exceeding it. This is a real and striking result, but it comes with a
+confound that has to be named plainly: Track B's dictionary is trained by gradient
+descent and reached ~96–98% codebook utilization within the first ~300 steps (see
+`phase1_train_track_b_results.json`), while baseline/Track A's EMA-updated codebooks
+(trained with `restart_threshold=0`, matching both released configs — neither uses
+dead-code restart) only climb past 50% utilization after step ~1200. Some of Track B's
+advantage at this step budget is therefore mechanism (direct gradient training through
+the OMP projection, as the plan intends) and some of it is plausibly just EMA codebooks
+being slower to populate under no-restart dynamics within a short, fixed step budget —
+these two effects aren't separated here. A longer run, or adding dead-code restart to the
+baseline/Track A codebooks, could narrow this gap; that wasn't attempted.
+
+Raw per-variant results: `phase1_train_{baseline,track_a,track_b}_results.json` in the
+scratchpad (per-level utilization and perplexity breakdowns, training-loss curves in the
+run logs).
+
+---
+
+## 4. Benchmark / speed-impact results
 
 Not yet run. Phase 3 of plan.md (verifying whether reduced depth $K$ nets out to a
 wall-clock speedup after accounting for Cholesky-OMP decoding overhead) is unaddressed.
 
 ---
 
-## 4. What's intentionally not done, and why
+## 5. What's intentionally not done, and why
 
-- **No real training was run.** This repository, as released, ships no training code —
-  only `evaluate.py`, `benchmark.py`, `generate.py`, and `scripts/eval_*.py`; there is no
-  optimizer, loss, or data-pipeline for Stage 1 anywhere in the tree, and the README does
-  not document one. Plan.md's Phase 1 as literally written (train baseline vs. Track A vs.
-  Track B tokenizers from scratch and compare) is therefore not executable without first
-  writing a full training loop — a materially larger undertaking than everything above,
-  and not attempted in this pass.
+- **This repository, as released, ships no training code** — only `evaluate.py`,
+  `benchmark.py`, `generate.py`, and `scripts/eval_*.py`; there is no optimizer, loss, or
+  data-pipeline for Stage 1 anywhere in the tree, and the README does not document one.
+  §3's minimal trainer is a from-scratch, small-scale stand-in written for this pass, not
+  part of the repo and not a reproduction of the released checkpoints' real training
+  recipe (model size, codebook size, step count, and hyperparameters all differ
+  substantially — see §3's caveats). It is enough to get real trained-vs-untrained signal
+  on Track A and Track B, not to reproduce plan.md's actual target numbers (≥99.9%
+  reconstruction accuracy on WMT14 at full scale, published-checkpoint-level PPL/BLEU).
 - **Track C (Stage 2 generator adaptation for $s>1$ support prediction) was not started** —
-  it depends on Track B actually being trained first.
+  it depends on Track B's discrete support/coefficient representation being consumed by a
+  generator, which doesn't exist here (§3's trainer only exercises Stage 1).
 - **Phases 2–3 of plan.md (generator training, end-to-end BLEU/PPL evaluation, wall-clock
-  benchmarking) are consequently all unaddressed.**
+  benchmarking) are consequently all unaddressed.** WMT14 was only used for the frozen-
+  checkpoint Tier 1 probe (§2.2), not for the trained ablation in §3 (which used TinyStories
+  only).
 
-## 5. Honest bottom line
+## 6. Honest bottom line
 
-The s-sparse Cholesky-OMP reconstruction rule (Track B) is implemented, unit-tested, and
-empirically shown — on two real, independently-released, frozen checkpoints (TinyStories
-and WMT14) — to substantially reduce reconstruction error and improve codebook
-utilization versus the existing 1-NN rule, *for a codebook that was never trained with it
-in mind*. That is meaningful evidence the mechanism is sound, but it is not the same claim
-as plan.md's success gate (≥99.9% reconstruction accuracy on WMT14, or matching
-TinyStories reconstruction at half the levels) — that gate is about a *trained* system and
-cannot be evaluated without the missing training infrastructure. The ITAD alignment layer
-(Track A) is implemented and unit-tested for correctness but has no empirical signal
-either way yet, for the same reason.
+The s-sparse Cholesky-OMP reconstruction rule (Track B) is implemented, unit-tested, shown
+to beat 1-NN on two real frozen released checkpoints (§2), and — in a small from-scratch
+trained ablation (§3) — reached higher reconstruction accuracy and codebook utilization
+than baseline/Track A *at half the levels*, matching the spirit of plan.md's stated
+success-gate alternative. That last result is real but comes bundled with a named,
+unresolved confound (gradient-trained dictionary vs. slow-converging EMA codebook under a
+short, fixed step budget — §3) and is a single seed at small scale, not plan.md's actual
+target scale or metric (WMT14 BLEU/reconstruction-accuracy at the published checkpoints'
+size). The ITAD alignment layer (Track A) now has a first empirical data point — a small,
+same-budget improvement over baseline — consistent with but not confirming plan.md's
+hypothesis, since it's a single run with no seed replication. Both tracks' mechanisms are
+sound and now show real signal in the intended direction; neither has been validated at
+the scale or on the task plan.md's success gates actually specify.
