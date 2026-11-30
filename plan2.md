@@ -76,5 +76,5 @@ F.3: mean rate 0.50, linearly decreasing across levels) rather than guessing hyp
 
 ## Execution
 
-Results get recorded in `RESULT.md` as they're run (same pattern as every prior phase), not
-duplicated here — this file is the plan, not the log.
+Results get recorded in [`RESULT2.md`](RESULT2.md) as they're run, not duplicated here —
+this file is the plan, not the log.
