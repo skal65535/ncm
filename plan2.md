@@ -47,7 +47,7 @@ either way since the checkpoint already exists).
 **What it isolates:** whether Stage 1's gradient-dict accuracy gain alone, with zero
 multi-atom complexity and zero depth change, already improves generation over `baseline_gen`.
 
-### P3 — C-3: `CoupledMultiAtomHead` (sequential slot conditioning)
+### P3 — C-3: `CoupledMultiAtomHead` (sequential slot conditioning) — done, null result, see `RESULT2.md` §2
 
 `phase2_train.py`'s two support heads currently read the same hidden state independently —
 head 2 never sees what head 1 picked, even though greedy OMP's 2nd atom is chosen specifically

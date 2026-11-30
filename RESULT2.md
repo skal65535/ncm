@@ -51,5 +51,41 @@ concrete case showing why that choice matters.
 
 **Still not done after P1/P2:** `track_c1_gen` combines s=2 with K=12 but keeps the
 independent support-heads architecture (P3, `CoupledMultiAtomHead`, below); single seed;
-no conditioning corruption. P3 is next, with more reason to expect it helps further given
-P1 already shows a real, if modest, win.
+no conditioning corruption.
+
+---
+
+## 2. P3: `CoupledMultiAtomHead` — does conditioning head 2 on head 1 help?
+
+`phase2_train.py`'s support heads read the same hidden state independently — head 2 never
+sees what head 1 picked, even though greedy OMP's 2nd atom is chosen specifically to
+explain the residual *after* the 1st is subtracted (`TRACK_NEXT.md` §3's hypothesis).
+Fix implemented: `logits_2 = W_2(h + Proj(e_1))`, where `e_1` is the (teacher-forced
+during training, sampled during generation) atom-1 embedding. Built on the *same* Stage 1
+checkpoint as `track_c1_gen` (`track_c1`, s=2, K=12), so this isolates the architecture
+change alone — everything else held fixed.
+
+| Variant | Heads | Code accuracy | Mean rel-MSE |
+| :--- | :--- | --: | --: |
+| `track_c1_gen` (P1) | independent | 13.8% | **0.668** |
+| `track_c3_gen` (P3) | coupled | 14.2% | 0.674 |
+
+**Null result, reported as such:** coupling moved accuracy up by +0.35pp (plausibly noise)
+and rel-MSE *up* (worse) by 0.006 — a wash at best, a slight regression on the metric this
+document treats as primary. Verified this isn't a bug: `coupling_proj`'s gradients are
+nonzero and well-formed at every level (checked directly), and it adds only ~4.6% more
+parameters (99,840 of 2,293,272) over the independent-heads version, so the comparison
+isn't confounded by a large capacity difference either.
+
+**A real methodological caveat on what this result does and doesn't show:** both
+`evaluate()` and training teacher-force the coupling input (head 2 conditions on the
+*true* atom 1, not its own prediction), including during evaluation. So this specifically
+tests "does explicit access to the true previous atom improve the next head's prediction,"
+not "does coupling make free-running generation more robust to its own earlier mistakes"
+(the latter is closer to what conditioning corruption, not yet implemented, would test).
+One plausible explanation for the null result: the shared transformer backbone's
+block-diagonal attention already lets every position within a level attend to every other
+position in that level, so the hidden state `h` may already implicitly carry most of what
+`Proj(e_1)` adds explicitly — making the extra mechanism largely redundant information
+at this scale, rather than wrong in principle. Another: 3000 steps may be too few to make
+good use of the added capacity. Neither was tested further.
