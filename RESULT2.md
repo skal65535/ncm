@@ -147,3 +147,27 @@ free-running Gen. PPL check is now the metric to validate it against — not tea
 rel-MSE, which this section shows is not a reliable proxy for it.
 
 Raw results and example generations: `phase2_eval_genppl_results.json` in the scratchpad.
+
+---
+
+## 4. Intermediate conclusion, and what's next
+
+Where this leaves things, stated plainly: **plan2.md's P1/P2 teacher-forced wins (§1) are
+real but not sufficient.** Decoupling sparsity from depth and using a gradient-trained
+dictionary both genuinely improve teacher-forced reconstruction, and §2's coupled-head
+architecture is at worst a wash on that same metric — but none of that has yet produced
+better *generated text* than the plain single-index, EMA-codebook baseline, which still
+wins free-running generation quality by a wide margin (§3). The throughline across §1-§3
+is not "Track C works" or "Track C doesn't work" — it's that **teacher-forced
+reconstruction and free-running generation quality are measuring different things here**,
+and every result in this document so far has only tested the former well.
+
+The most likely, concrete, named cause is also the one thing that hasn't been tried yet:
+none of these generators were trained with conditioning corruption, so none have learned
+to recover from their own mistakes during free-running generation — exactly the
+train/inference mismatch the NCM paper's Appendix F.3 corruption mechanism exists to fix.
+[`plan3.md`](plan3.md) specifies testing that directly: retrain `baseline_gen`,
+`track_d0_gen`, `track_c1_gen`, and `track_c3_gen` with the verified corruption recipe
+(mean rate 0.50, linearly decreasing across levels), and re-evaluate with the same
+free-running Gen. PPL check from §3 — the metric this section already showed is the one
+that actually matters, not teacher-forced rel-MSE. Not yet run.
