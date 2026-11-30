@@ -856,11 +856,14 @@ class MultiscaleCholeskyOMPQuantizer(VectorQuantizerBaseClass):
         omp_eps=1e-4,
         coherence_thresh=0.98,
         quant_resi=None,
+        restart_threshold=0.0,
+        restart_decay=0.99,
     ):
         super().__init__()
         self.embed_dim = embed_dim
         self.commitment_cost = commitment_cost
         self.sparsity = int(sparsity)
+        self.restart_threshold = float(restart_threshold)
 
         if levels.use_manual_levels:
             self.levels = levels.manual_levels
@@ -871,10 +874,16 @@ class MultiscaleCholeskyOMPQuantizer(VectorQuantizerBaseClass):
             f"vqvae_vocab_size length {len(vqvae_vocab_size)} must match number of levels {len(self.levels)}"
         self.vqvae_vocab_sizes = list(vqvae_vocab_size)
 
+        # restart_threshold is a per-position rate: a level with more positions selects
+        # proportionally more atoms per step, so its raw per-step EMA usage count
+        # (BatchedCholeskyOMP.ema_usage, unnormalized like RVQ's own ema_cluster_size) sits
+        # on a different scale too -- scale the threshold by level size so "dead" means the
+        # same thing (relative to that level's own fair-share selection rate) everywhere.
         self.quantizers = nn.ModuleList([
             BatchedCholeskyOMP(num_atoms=vs, dim=embed_dim, sparsity=self.sparsity,
-                               eps=omp_eps, coherence_thresh=coherence_thresh)
-            for vs in self.vqvae_vocab_sizes
+                               eps=omp_eps, coherence_thresh=coherence_thresh,
+                               restart_threshold=restart_threshold * level, restart_decay=restart_decay)
+            for vs, level in zip(self.vqvae_vocab_sizes, self.levels)
         ])
         for i, vs in enumerate(self.vqvae_vocab_sizes):
             self.register_buffer(f'codebook_hit_{i}', torch.zeros(vs, dtype=torch.long))
@@ -921,6 +930,8 @@ class MultiscaleCholeskyOMPQuantizer(VectorQuantizerBaseClass):
 
             with torch.no_grad():
                 getattr(self, f'codebook_hit_{i}')[support.reshape(-1)] = 1
+                if self.training and self.restart_threshold > 0:
+                    omp_i.revive_dead_atoms(flat_input_BLC.reshape(-1, self.embed_dim), support)
 
             if i != num_levels - 1:
                 quantized = self._upsample(u_hat_BLC, L)
@@ -1027,6 +1038,289 @@ class MultiscaleCholeskyOMPQuantizer(VectorQuantizerBaseClass):
                 ).transpose(-1, -2)
             )
             pos += level
+
+        return torch.cat(next_concepts, dim=1)
+
+
+class _EmaCodebookLevel(nn.Module):
+    """One level's EMA-updated nearest-neighbor codebook: the minimal subset of
+    MultiscaleResidualVectorQuantizer's per-level mechanism (no ITAD / fine-drop / learned
+    sampling / kmeans-init), factored out so HybridMultiscaleQuantizer can mix EMA levels
+    with gradient-trained OMP levels (BatchedCholeskyOMP) in one multiscale schedule."""
+
+    def __init__(self, num_atoms, dim, decay=0.99, epsilon=1e-5, restart_threshold=0.0):
+        super().__init__()
+        self.decay = float(decay)
+        self.epsilon = float(epsilon)
+        self.restart_threshold = float(restart_threshold)
+        self.embedding = nn.Embedding(num_atoms, dim)
+        self.embedding.weight.data.normal_()
+        self.embedding.weight.requires_grad_(False)
+        self.register_buffer("ema_cluster_size", torch.ones(num_atoms))
+        self.register_buffer("ema_w", self.embedding.weight.data.clone())
+
+    def _distances(self, flat_input):
+        emb_w = self.embedding.weight
+        return (
+            torch.sum(flat_input**2, dim=1, keepdim=True)
+            + torch.sum(emb_w**2, dim=1)
+            - 2 * torch.matmul(flat_input, emb_w.t())
+        )
+
+    @torch.no_grad()
+    def _restart_dead_codes(self, flat_input):
+        dead = self.ema_cluster_size < self.restart_threshold
+        n_dead = int(dead.sum().item())
+        if n_dead == 0 or flat_input.shape[0] == 0:
+            return
+        src = torch.randint(0, flat_input.shape[0], (n_dead,), device=flat_input.device)
+        new_vecs = flat_input[src].to(self.embedding.weight.dtype)
+        self.embedding.weight.data[dead] = new_vecs
+        self.ema_w[dead] = new_vecs
+        self.ema_cluster_size[dead] = self.restart_threshold
+
+    def forward(self, flat_input_BLC, training):
+        B, level, C = flat_input_BLC.shape
+        flat_input = flat_input_BLC.reshape(-1, C)
+        indices = torch.argmin(self._distances(flat_input), dim=1).view(B, level)
+
+        if training:
+            vs = self.embedding.weight.shape[0]
+            encodings = torch.zeros(B * level, vs, device=flat_input.device)
+            encodings.scatter_(1, indices.view(-1, 1), 1)
+            encodings_sum = encodings.sum(0)
+            dw = torch.matmul(encodings.t(), flat_input.detach())
+            self.ema_cluster_size.data.mul_(self.decay).add_(encodings_sum, alpha=1 - self.decay)
+            n = self.ema_cluster_size.data.sum()
+            smoothed = (self.ema_cluster_size.data + self.epsilon) / (n + vs * self.epsilon) * n
+            self.ema_w.data.mul_(self.decay).add_(dw, alpha=1 - self.decay)
+            self.embedding.weight.data.copy_(self.ema_w.data / smoothed.unsqueeze(1))
+            if self.restart_threshold > 0:
+                self._restart_dead_codes(flat_input.detach())
+
+        return self.embedding(indices), indices
+
+
+class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
+    """
+    RESULT2.md's per-level breakdown found the gradient-trained OMP dictionary beats EMA at
+    the shallowest levels (where it degenerates to near-constant usage -- not a real win) but
+    loses by a wide margin at every level with substantial, non-degenerate token counts, even
+    after the cold-atom-revival fix (BatchedCholeskyOMP.revive_dead_atoms) -- the opposite of
+    the "vague coarse / precise fine" intuition, if "precise" means OMP. This mixes EMA
+    (RVQ-style, more context-predictable, per `kinds[i] == "ema"`) and gradient-trained OMP
+    (better per-level reconstruction once a level has enough positions to populate its
+    dictionary, per `kinds[i] == "omp"`) sub-quantizers across the level schedule, so each
+    level can use whichever mechanism this branch's own measurements say wins there.
+    """
+
+    def __init__(
+        self,
+        vqvae_vocab_size,
+        embed_dim,
+        levels,
+        kinds,
+        sparsity=2,
+        commitment_cost=0.25,
+        decay=0.99,
+        epsilon=1e-5,
+        omp_eps=1e-4,
+        coherence_thresh=0.98,
+        quant_resi=None,
+        restart_threshold=0.0,
+        restart_decay=0.99,
+    ):
+        super().__init__()
+        self.embed_dim = embed_dim
+        self.commitment_cost = commitment_cost
+        self.sparsity = int(sparsity)
+
+        if levels.use_manual_levels:
+            self.levels = levels.manual_levels
+        else:
+            self.levels = level_schedulers[levels.scheduler](levels.start, levels.end, levels.num_levels)
+
+        assert len(vqvae_vocab_size) == len(self.levels), \
+            f"vqvae_vocab_size length {len(vqvae_vocab_size)} must match number of levels {len(self.levels)}"
+        assert len(kinds) == len(self.levels), \
+            f"kinds length {len(kinds)} must match number of levels {len(self.levels)}"
+        assert all(k in ("ema", "omp") for k in kinds), f"kinds must be 'ema' or 'omp', got {kinds}"
+        self.kinds = list(kinds)
+        self.vqvae_vocab_sizes = list(vqvae_vocab_size)
+
+        self.units = nn.ModuleList([
+            _EmaCodebookLevel(vs, embed_dim, decay=decay, epsilon=epsilon)
+            if kind == "ema" else
+            BatchedCholeskyOMP(num_atoms=vs, dim=embed_dim, sparsity=self.sparsity,
+                               eps=omp_eps, coherence_thresh=coherence_thresh,
+                               restart_threshold=restart_threshold * level, restart_decay=restart_decay)
+            for kind, vs, level in zip(self.kinds, self.vqvae_vocab_sizes, self.levels)
+        ])
+        for i, vs in enumerate(self.vqvae_vocab_sizes):
+            self.register_buffer(f'codebook_hit_{i}', torch.zeros(vs, dtype=torch.long))
+
+        self.quant_resi = _build_quant_resi(embed_dim, len(self.levels), quant_resi)
+        self.quant_resi_enabled = self.quant_resi is not None
+        self._qr_num_levels = len(self.levels)
+
+    def _apply_quant_resi(self, h_BLC, level_idx):
+        if not self.quant_resi_enabled:
+            return h_BLC
+        h_BCL = h_BLC.transpose(-1, -2).contiguous()
+        at = level_idx / max(self._qr_num_levels - 1, 1)
+        h_BCL = self.quant_resi[at](h_BCL)
+        return h_BCL.transpose(-1, -2).contiguous()
+
+    def _downsample(self, z_BLC, target_len):
+        z_BCL = z_BLC.transpose(-1, -2)
+        zd_BCL = F.interpolate(z_BCL, size=(target_len,), mode="area")
+        return zd_BCL.transpose(-1, -2).contiguous()
+
+    def _upsample(self, q_BLC, target_len):
+        q_BCL = q_BLC.transpose(-1, -2)
+        qu_BCL = F.interpolate(q_BCL, size=(target_len,), mode="linear")
+        return qu_BCL.transpose(-1, -2).contiguous()
+
+    def _quantize_level(self, i, flat_input_BLC):
+        """Dispatches to this level's unit; returns (quantized_BLC, hit_indices) where
+        hit_indices is the flat set of atom ids this level actually selected (one id per
+        position for 'ema', `sparsity` ids per position for 'omp') -- used for both the
+        codebook_hit bookkeeping and (for 'omp') the cold-atom revival hook."""
+        unit = self.units[i]
+        if self.kinds[i] == "ema":
+            q_BLC, idx = unit(flat_input_BLC, self.training)
+            return q_BLC, idx, None
+        q_BLC, support, alpha = unit(flat_input_BLC)
+        if self.training and unit.restart_threshold > 0:
+            with torch.no_grad():
+                unit.revive_dead_atoms(flat_input_BLC.reshape(-1, self.embed_dim), support)
+        return q_BLC, support, alpha
+
+    def forward(self, z):
+        z = z.float()
+        B, L, C = z.shape
+        num_levels = len(self.levels)
+
+        z_rest = z
+        z_hat = torch.zeros_like(z)
+        vq_loss = 0
+
+        for i, level in enumerate(self.levels):
+            flat_input_BLC = self._downsample(z_rest, level) if i != num_levels - 1 else z_rest
+            quantized, hit_idx, _ = self._quantize_level(i, flat_input_BLC)
+
+            with torch.no_grad():
+                getattr(self, f'codebook_hit_{i}')[hit_idx.reshape(-1)] = 1
+
+            quantized = self._upsample(quantized, L) if i != num_levels - 1 else quantized
+            quantized = self._apply_quant_resi(quantized, i)
+
+            z_hat = z_hat + quantized
+            z_rest = z_rest - quantized
+
+            vq_loss = vq_loss + self.commitment_cost * F.mse_loss(z_hat.detach(), z)
+            vq_loss = vq_loss + F.mse_loss(z_hat, z.detach())
+
+        vq_loss = vq_loss / num_levels
+
+        per_level_codebook_utilization = [
+            torch.sum(getattr(self, f'codebook_hit_{i}')).item() / self.vqvae_vocab_sizes[i]
+            for i in range(num_levels)
+        ]
+        total_slots = sum(self.vqvae_vocab_sizes)
+        used_slots = sum(
+            torch.sum(getattr(self, f'codebook_hit_{i}')).item() for i in range(num_levels)
+        )
+        global_codebook_utilization = used_slots / total_slots
+
+        return (
+            z_hat,
+            vq_loss,
+            per_level_codebook_utilization,
+            global_codebook_utilization,
+            0.1,
+        )
+
+    @torch.no_grad()
+    def z_to_mixed(self, z):
+        """Per level, either an idx tensor (kind='ema') or a (support, alpha) pair
+        (kind='omp') -- Stage 2 training must branch per level on `self.kinds[i]`."""
+        z = z.float()
+        num_levels = len(self.levels)
+        z_rest = z.clone()
+        z_hat = torch.zeros_like(z)
+        outputs = []
+
+        for i, level in enumerate(self.levels):
+            flat_input_BLC = self._downsample(z_rest, level) if i != num_levels - 1 else z_rest
+            unit = self.units[i]
+            if self.kinds[i] == "ema":
+                q_BLC, idx = unit(flat_input_BLC, training=False)
+                outputs.append(idx)
+            else:
+                q_BLC, support, alpha = unit(flat_input_BLC)
+                outputs.append((support, alpha))
+
+            quantized = self._upsample(q_BLC, z.shape[1]) if i != num_levels - 1 else q_BLC
+            quantized = self._apply_quant_resi(quantized, i)
+            z_hat = z_hat + quantized
+            z_rest = z_rest - quantized
+
+        return outputs
+
+    @torch.no_grad()
+    def mixed_to_z_hat(self, mixed):
+        """Inverse of z_to_mixed: reconstructs z_hat from the per-level (idx or
+        support/alpha) outputs it returned."""
+        num_levels = len(self.levels)
+        L = self.levels[-1]
+        B = (mixed[0] if self.kinds[0] == "ema" else mixed[0][0]).shape[0]
+        device = (mixed[0] if self.kinds[0] == "ema" else mixed[0][0]).device
+        z_hat = torch.zeros(B, L, self.embed_dim, device=device)
+
+        for i in range(num_levels):
+            unit = self.units[i]
+            if self.kinds[i] == "ema":
+                q_BLC = unit.embedding(mixed[i])
+            else:
+                support, alpha = mixed[i]
+                D = F.normalize(unit.dictionary, p=2, dim=-1)
+                q_BLC = (alpha.unsqueeze(-1) * D[support]).sum(dim=2)
+            quantized = self._upsample(q_BLC, L) if i != num_levels - 1 else q_BLC
+            quantized = self._apply_quant_resi(quantized, i)
+            z_hat = z_hat + quantized
+
+        return z_hat
+
+    @torch.no_grad()
+    def mixed_to_ncm_input(self, mixed):
+        """Teacher-forced Stage 2 generator input: mirrors
+        MultiscaleResidualVectorQuantizer.idx_to_ncm_input /
+        MultiscaleCholeskyOMPQuantizer.support_alpha_to_ncm_input, dispatching per level on
+        `self.kinds[i]`."""
+        num_levels = len(self.levels)
+        L = self.levels[-1]
+        B = (mixed[0] if self.kinds[0] == "ema" else mixed[0][0]).shape[0]
+        device = (mixed[0] if self.kinds[0] == "ema" else mixed[0][0]).device
+        z_hat = torch.zeros(B, L, self.embed_dim, device=device)
+        next_concepts = []
+
+        for i in range(num_levels - 1):
+            unit = self.units[i]
+            if self.kinds[i] == "ema":
+                q_BLC = unit.embedding(mixed[i])
+            else:
+                support, alpha = mixed[i]
+                D = F.normalize(unit.dictionary, p=2, dim=-1)
+                q_BLC = (alpha.unsqueeze(-1) * D[support]).sum(dim=2)
+            quantized = self._upsample(q_BLC, L)
+            quantized = self._apply_quant_resi(quantized, i)
+            z_hat = z_hat + quantized
+            next_concepts.append(
+                F.interpolate(
+                    z_hat.transpose(-1, -2), size=(self.levels[i + 1],), mode="area",
+                ).transpose(-1, -2)
+            )
 
         return torch.cat(next_concepts, dim=1)
 

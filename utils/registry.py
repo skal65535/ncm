@@ -11,6 +11,7 @@ tokenizers = {
 vector_quantizers = {
     "multiscale_residual_vector_quantizer": "models.quant.MultiscaleResidualVectorQuantizer",
     "multiscale_cholesky_omp_quantizer": "models.quant.MultiscaleCholeskyOMPQuantizer",
+    "hybrid_multiscale_quantizer": "models.quant.HybridMultiscaleQuantizer",
 }
 
 level_schedulers = {

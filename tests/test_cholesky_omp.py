@@ -79,3 +79,56 @@ def test_project_given_support_with_externally_chosen_support():
     assert torch.all(rel_err < 1e-4), f"Max relative error too high: {rel_err.max()}"
     assert u_hat.shape == x.shape
     assert alpha.shape == (10, s)
+
+
+def test_revive_dead_atoms_disabled_by_default_is_noop():
+    torch.manual_seed(3)
+    omp = BatchedCholeskyOMP(num_atoms=8, dim=4, sparsity=1)
+    dict_before = omp.dictionary.detach().clone()
+
+    flat_input = torch.randn(32, 4)
+    support = torch.zeros(32, 1, dtype=torch.long)  # every residual "selects" atom 0
+    omp.revive_dead_atoms(flat_input, support)
+
+    assert torch.equal(omp.dictionary.detach(), dict_before)
+    assert torch.equal(omp.ema_usage, torch.zeros(8))
+
+
+def test_revive_dead_atoms_revives_never_selected_atom():
+    torch.manual_seed(4)
+    V, d = 8, 4
+    omp = BatchedCholeskyOMP(num_atoms=V, dim=d, sparsity=1, restart_threshold=0.5, restart_decay=0.99)
+    dict_before = omp.dictionary.detach().clone()
+
+    # Every step only ever selects atom 0; atoms 1..7 never get a single vote, so their
+    # EMA usage never leaves 0 and they must eventually be reseeded from real residuals.
+    support = torch.zeros(32, 1, dtype=torch.long)
+    for _ in range(50):
+        flat_input = torch.randn(32, d)
+        omp.revive_dead_atoms(flat_input, support)
+
+    for k in range(1, V):
+        assert not torch.equal(omp.dictionary.detach()[k], dict_before[k]), f"atom {k} not revived"
+        assert torch.allclose(omp.dictionary.detach()[k].norm(), torch.tensor(1.0), atol=1e-5)
+    assert omp.ema_usage[0] > omp.restart_threshold  # heavily-selected atom settles above threshold
+
+
+def test_revive_dead_atoms_does_not_immediately_thrash():
+    # Regression guard for the exact bug RESULT.md SS3.2 found in RVQ's analogous mechanism:
+    # resetting a revived atom's usage to exactly `restart_threshold` means a single decay
+    # step with no reselection drops it straight back below threshold, so it gets
+    # re-randomized again every step instead of settling. Revival must grant enough grace
+    # that one quiet step afterward does not immediately re-trigger it.
+    torch.manual_seed(5)
+    V, d = 4, 4
+    omp = BatchedCholeskyOMP(num_atoms=V, dim=d, sparsity=1, restart_threshold=0.5, restart_decay=0.99)
+
+    support = torch.zeros(32, 1, dtype=torch.long)  # atom 0 always selected, 1..3 never
+    omp.revive_dead_atoms(torch.randn(32, d), support)
+    revived = omp.dictionary.detach()[1:].clone()
+
+    # One more step where the revived atoms are (still) not reselected at all.
+    omp.revive_dead_atoms(torch.randn(32, d), support)
+
+    assert torch.equal(omp.dictionary.detach()[1:], revived), \
+        "revived atoms were re-randomized again on the very next quiet step"

@@ -173,3 +173,54 @@ def test_registry_and_vqvae_integration():
         assert omp.dictionary.grad is not None
         assert torch.isfinite(omp.dictionary.grad).all()
     assert vqvae.encoder.wte.weight.grad is not None
+
+
+def test_restart_threshold_disabled_by_default_leaves_dictionary_unrevived():
+    # restart_threshold=0.0 is the default (matches every variant trained so far on this
+    # branch) -- forward() must not touch the dictionary beyond gradient descent even
+    # when a small vocab/large levels combination would starve most atoms of selections.
+    torch.manual_seed(7)
+    B, embed_dim = 4, 8
+    levels = [2, 16]
+    vq = _make_quantizer(levels, [64, 64], embed_dim, sparsity=1)
+    vq.train()
+
+    with torch.no_grad():
+        for _ in range(20):
+            z = torch.randn(B, levels[-1], embed_dim)
+            vq(z)
+
+    for omp in vq.quantizers:
+        assert torch.equal(omp.ema_usage, torch.zeros_like(omp.ema_usage))
+
+
+def test_restart_threshold_revives_cold_atoms_only_in_training_mode():
+    torch.manual_seed(8)
+    B, embed_dim = 4, 8
+    levels = [16]
+    vq = MultiscaleCholeskyOMPQuantizer(
+        vqvae_vocab_size=[64], embed_dim=embed_dim, levels=_manual_levels(levels),
+        sparsity=1, restart_threshold=0.3, restart_decay=0.9,
+    )
+
+    omp = vq.quantizers[0]
+    dict_before = omp.dictionary.detach().clone()
+
+    vq.eval()
+    with torch.no_grad():
+        for _ in range(20):
+            vq(torch.randn(B, levels[-1], embed_dim))
+    # eval() mode: VQVAE.forward() calls the quantizer with the module in eval mode, so
+    # self.training is False and revival must not fire at all, regardless of threshold.
+    assert torch.equal(omp.ema_usage, torch.zeros_like(omp.ema_usage))
+    assert torch.equal(omp.dictionary.detach(), dict_before)
+
+    vq.train()
+    with torch.no_grad():
+        for _ in range(20):
+            vq(torch.randn(B, levels[-1], embed_dim))
+    # With 64 atoms and only 16 positions x 4 batch = 64 draws/step, most atoms are
+    # under-selected -- some must have been revived away from their original init.
+    assert not torch.equal(omp.dictionary.detach(), dict_before)
+    norms = omp.dictionary.detach().norm(dim=-1)
+    assert torch.allclose(norms, torch.ones_like(norms), atol=1e-4)

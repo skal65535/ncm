@@ -319,3 +319,125 @@ free-running quality, in either direction. But the specific claim that Track A's
 
 `baseline_gen` remains the best free-running generator found across all 10 variants now
 tested.
+
+## 7. Why does the gradient-trained OMP dictionary generate so much worse text? Three follow-ups
+
+§3's "OMP-based variants are 3.3-4.4x worse on Gen. PPL than `baseline_gen`" was left
+unexplained. This traces the mechanism, tries a targeted fix, and tries a different fix.
+
+### 7.1 Not dictionary size, not training budget, not lost diversity
+
+`track_d0_gen` (K=12, s=1 -- identical to `baseline_gen`'s schedule, only the dictionary
+mechanism differs) rules out dictionary *size* directly. Retraining it for 9,000 steps
+(3x) moved `code_accuracy` from 21.4% to 20.9% (noise) while training loss kept dropping
+substantially (66.8 -> 55.7 nats) -- ruling out training *budget*. Comparing the trained
+dictionary's pairwise |cosine similarity| against a fresh, untrained random dictionary of
+the same shape (512 atoms x 64 dims, same `F.normalize(torch.randn(...))` init the class
+itself uses) found them **statistically indistinguishable** (mean |cos| 0.0999-0.1112
+trained vs. 0.1003 random, 5-seed avg) -- ruling out lost diversity; if anything baseline's
+EMA codebook has more near-duplicate atoms (up to 36 pairs with cos>0.90 at level 10, vs.
+zero for the OMP dictionary at every level).
+
+That statistical-indistinguishability finding has a direct cause in the code:
+`MultiscaleResidualVectorQuantizer` has an explicit dead-code revival mechanism
+(`_restart_dead_codes`); `BatchedCholeskyOMP`/`MultiscaleCholeskyOMPQuantizer` had none.
+OMP's hard, winner-take-all argmax selection means gradient only ever reaches the atom(s)
+picked that step -- an atom that rarely wins never leaves its random initialization. A
+per-level breakdown (`per_level_accuracy.py`) of where the resulting predictability gap
+actually falls is not uniform:
+
+| Level (positions) | 0 (1) | 1 (8) | 2 (16) | 3 (24) | 4 (32) | 5 (40) | 6 (52) | 7 (64) | 8 (76) | 9 (92) | 10 (108) | 11 (128) |
+| :--- | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: |
+| `baseline_gen` (EMA) | 18.9% | 20.0% | 18.9% | 19.2% | 25.3% | 22.8% | 27.9% | 33.1% | 37.3% | 31.7% | 30.5% | 65.0% |
+| `track_d0_gen` (OMP) | **99.0%** | **72.2%** | 33.7% | 18.4% | 11.9% | 13.1% | 11.6% | 13.6% | 10.0% | 9.0% | 8.6% | 53.5% |
+
+OMP only "wins" at the two shallowest levels, and that win is illusory, not predictive
+power: those are exactly the levels where OMP's marginal code-usage collapses to a
+handful of atoms (3 of 512 used at level 0, 126 at level 1, measured via
+`measure_marginal_entropy.py`) -- trivially easy to predict, conveying almost no
+information. At every level with substantial, non-degenerate token counts (3-10), EMA
+wins by a wide margin; even at the deepest, most data-rich level EMA still wins (65.0%
+vs. 53.5%). The "vague coarse / precise fine" framing, if "precise" means OMP, points the
+wrong way: OMP only becomes *competitive* (not better) at the levels with the *most*
+training exposure, not the finest ones specifically.
+
+### 7.2 Fix attempt 1: cold-atom revival for the OMP dictionary -- tried, made things worse
+
+Added `BatchedCholeskyOMP.revive_dead_atoms` (`tokenization/cholesky_omp.py`): an EMA of
+per-atom selection count, reseeding atoms that fall below a (per-level, size-scaled)
+threshold from real residuals in the current batch -- mirroring RVQ's mechanism, but
+explicitly fixing the bug `RESULT.md` SS3.2 found in it (resetting a revived atom's usage to
+exactly the threshold, so it decays straight back below it and thrashes): this resets to a
+fixed grace value instead, verified by a regression test that fails under the RVQ-style
+reset and passes under the fix. Plumbed through `MultiscaleCholeskyOMPQuantizer`
+(`restart_threshold`/`restart_decay`, default 0.0 = disabled, matching every variant
+trained before this section). 7 new tests, including the revert-and-confirm-it-fails check
+CLAUDE.md's testing standard requires.
+
+Retrained the `track_d0_gen` Stage 1/2 pair with revival enabled (`track_d0_revive`,
+threshold=0.02/position, decay=0.99):
+
+| Variant | Stage 1 token acc. | Stage 1 mean util. | Stage 2 code acc. | Stage 2 final loss | Stage 2 rel-MSE |
+| :--- | --: | --: | --: | --: | --: |
+| `track_b_s1_k12` (no revival) | 92.6% | 85.4% | 21.4% | 66.8 | 0.661 |
+| `track_d0_revive` (revival on) | 87.5% | 96.9% | **16.0%** | **73.1** | 0.692 |
+
+Worse on every axis that matters. The dictionary-vs-random-init geometry did move this
+time (mean |cos| 0.107-0.161 away from random's 0.100-0.110 at most levels) but
+unevenly and not usefully: level 0 collapsed toward near-duplicate atoms (mean
+|cos|=0.826, several atoms exactly parallel, since revival keeps reseeding from the same
+tiny pool of real level-0 residuals), and the qualitative sample degenerated
+(*"...the the the the... was was... tasted tasted..."*). Read plainly: giving cold atoms a
+real direction isn't the fix. The problem looks more fundamental than "atoms start too
+random" -- more likely that OMP's hard, discontinuous argmax selection rule is itself too
+sensitive a function of the exact residual for a context-only transformer to track,
+regardless of where the atoms sit.
+
+### 7.3 Fix attempt 2: a hybrid per-level quantizer -- partial, genuine win
+
+§7.1's per-level breakdown motivates a different fix: stop asking OMP to cover levels
+where it structurally can't compete, and use it only where the data above shows its gap to
+EMA is smallest. Added `HybridMultiscaleQuantizer` (`models/quant.py`, registered as
+`hybrid_multiscale_quantizer`): mixes EMA levels (`_EmaCodebookLevel`, the minimal subset
+of `MultiscaleResidualVectorQuantizer`'s per-level mechanism) and gradient-trained OMP
+levels (`BatchedCholeskyOMP`) within one schedule, per-level kind configurable. 7 new
+tests (mixed forward/backward, EMA-updates-not-gradient, codebook-hit bookkeeping,
+NCM-input round-trip, registry/VQVAE integration), 70/70 total passing.
+
+Trained `track_hybrid`: EMA for levels 0-7, OMP for levels 8-11 (the 4 deepest, most
+data-rich levels, matching both SS7.1's finding that OMP's gap narrows there and
+`RESULT.md`'s original Track B result, which also used OMP only on large/few levels,
+K=6).
+
+| Variant | Stage 1 token acc. | Stage 2 code acc. | Stage 2 rel-MSE | Gen. PPL | Entropy H | word-repeat |
+| :--- | --: | --: | --: | --: | --: | --: |
+| `baseline_gen` | 87.4% | 36.8% | 0.674 | 1,119 | 4.109 | 15-17% |
+| `track_d0_gen` (pure OMP, s=1) | 92.6%* | 21.4% | 0.661 | 4,960 | 4.057 | 10.5% |
+| `track_hybrid_gen` (EMA 0-7, OMP 8-11) | **92.05%*** | 28.4% | **0.594** | **1,613** | 4.250 | 15.9% |
+
+*Stage 1 token accuracy, not Stage 2 code accuracy -- different task, included to show the
+hybrid keeps essentially all of OMP's reconstruction-side win.
+
+Real, on two separate axes, but not a clean win: **best teacher-forced rel-MSE of any
+variant in this whole document** (0.594, beating even `track_a_gen`'s 0.611), and Gen. PPL
+closes most of the gap to baseline -- **2.3-3.1x better than every pure-OMP variant**
+(1,613 vs. 3,750-4,960) -- without the artificial-collapse failure mode SS5 found: entropy
+4.250 (healthy, not the <3.0 collapse signature) and word-repeat-rate 15.9% (in the normal
+15-17% band, not the 43-52% collapse band). But it still trails `baseline_gen` by 44% on
+Gen. PPL, the metric that actually matters here -- putting only 8 of 12 levels back on EMA
+recovers most, not all, of the predictability baseline has by using EMA everywhere. Single
+seed, not yet replicated; the level-8 split (vs. e.g. 9 or 10) wasn't swept, so this
+particular boundary isn't shown to be optimal, only better than an uninformed 50/50 or
+pure-OMP split.
+
+### Bottom line
+
+The free-running Gen. PPL gap between EMA and gradient-trained OMP dictionaries traces to
+OMP's discrete, winner-take-all atom selection producing codes with little
+context-learnable structure at every level except the shallowest (where it's
+degenerate) and the deepest (where there's enough data for it to partly specialize).
+Reviving cold atoms in place doesn't fix this. Routing only the deep, data-rich levels
+through OMP and leaving the rest on EMA does help substantially on both reconstruction and
+generation quality, without reaching parity with pure EMA -- the most promising lead this
+document has found for combining OMP's reconstruction edge with usable free-running
+generation, but not yet a finished result.

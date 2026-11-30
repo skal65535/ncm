@@ -24,6 +24,8 @@ class BatchedCholeskyOMP(nn.Module):
         sparsity: int = 2,
         eps: float = 1e-4,
         coherence_thresh: float = 0.98,
+        restart_threshold: float = 0.0,
+        restart_decay: float = 0.99,
     ):
         super().__init__()
         assert 1 <= sparsity <= num_atoms, "sparsity must be in [1, num_atoms]"
@@ -32,9 +34,12 @@ class BatchedCholeskyOMP(nn.Module):
         self.sparsity = sparsity
         self.eps = eps
         self.coherence_thresh = coherence_thresh
+        self.restart_threshold = float(restart_threshold)
+        self.restart_decay = float(restart_decay)
 
         weight = torch.randn(num_atoms, dim)
         self.dictionary = nn.Parameter(F.normalize(weight, p=2, dim=-1))
+        self.register_buffer("ema_usage", torch.zeros(num_atoms))
 
     @torch.no_grad()
     def _omp_support_selection(
@@ -124,6 +129,35 @@ class BatchedCholeskyOMP(nn.Module):
             u_hat.to(orig_dtype).reshape(*orig_shape),
             alpha.to(orig_dtype).reshape(*orig_shape[:-1], s),
         )
+
+    @torch.no_grad()
+    def revive_dead_atoms(self, flat_input: torch.Tensor, support: torch.Tensor):
+        """OMP's winner-take-all argmax selection means gradient only ever reaches the
+        atoms picked this step, so an atom that rarely wins never leaves its random
+        initialization (confirmed empirically: a gradient-trained dictionary's atoms are
+        statistically indistinguishable from a fresh random one of the same shape). This
+        tracks an EMA of per-atom selection count and reseeds atoms that fall below
+        `restart_threshold` from real residuals in the current batch -- mirroring
+        `MultiscaleResidualVectorQuantizer._restart_dead_codes`, but setting the revived
+        atom's usage to a fixed grace value (not `restart_threshold` itself) so it survives
+        several decay steps even if not immediately reselected; RVQ's version resets to
+        exactly the threshold, which decays straight back below it next step and thrashes
+        (`RESULT.md` SS3.2) instead of converging. `flat_input` is this level's (N, dim)
+        residual batch (same input `forward` was just called on); `support` is this call's
+        (N, s) selected atom indices."""
+        if self.restart_threshold <= 0:
+            return
+        counts = torch.bincount(support.reshape(-1), minlength=self.num_atoms).to(self.ema_usage.dtype)
+        self.ema_usage.mul_(self.restart_decay).add_(counts, alpha=1 - self.restart_decay)
+
+        dead = self.ema_usage < self.restart_threshold
+        n_dead = int(dead.sum().item())
+        if n_dead == 0 or flat_input.shape[0] == 0:
+            return
+        src = torch.randint(0, flat_input.shape[0], (n_dead,), device=flat_input.device)
+        new_atoms = F.normalize(flat_input[src].detach(), p=2, dim=-1).to(self.dictionary.dtype)
+        self.dictionary.data[dead] = new_atoms
+        self.ema_usage[dead] = 1.0
 
     def forward(self, u: torch.Tensor):
         orig_shape = u.shape
