@@ -178,6 +178,50 @@ Raw per-variant results: `phase1_train_{baseline,track_a,track_b}_results.json` 
 scratchpad (per-level utilization and perplexity breakdowns, training-loss curves in the
 run logs).
 
+### 3.1 Hardening pass: 3 seeds for Track A vs. baseline
+
+To check whether Track A's small edge (§3) is a real effect or single-seed noise, `baseline`
+and `track_a` were retrained at 2 more seeds (same everything else, `restart_threshold=0`):
+
+| Seed | `baseline` accuracy | `track_a` accuracy | Δ accuracy | `baseline` util | `track_a` util | Δ util |
+| :--- | --: | --: | --: | --: | --: | --: |
+| 0 | 87.4% | 88.0% | +0.7pp | 75.9% | 77.0% | +1.1pp |
+| 1 | 87.6% | 88.4% | +0.8pp | 76.3% | 76.4% | +0.1pp |
+| 2 | 87.5% | 88.4% | +0.9pp | 75.2% | 76.5% | +1.3pp |
+
+Track A's accuracy edge is small but **consistently positive across all 3 independent
+seeds** (+0.7 to +0.9pp, never crossing zero) — real signal, not a fluke of one run,
+though the effect size stays modest. The utilization edge is noisier (+0.1pp to +1.3pp) —
+weaker evidence there specifically.
+
+### 3.2 Attempted de-confounding via dead-code restart: backfired
+
+§3 named an open confound: Track B's gradient-trained dictionary populates in ~300 steps
+while baseline/Track A's EMA codebook (both released configs use `restart_threshold=0` —
+no dead-code revival) only passes 50% utilization around step 1200. The obvious fix to
+test — give `baseline` dead-code restart too, so its codebook populates faster and the
+comparison to Track B is less confounded by convergence speed — was tried and **backfired**:
+
+| `restart_threshold` | Accuracy | Mean utilization | |
+| :--- | --: | --: | :--- |
+| 0.0 (default) | 87.4% | 75.9% | baseline, §3 |
+| 0.1 | 81.9% | 15.6% | worse on both metrics |
+| 0.01 | 72.6% | 7.0% | worse still; training loss diverged, never converged |
+
+Both settings made things substantially worse, not better. The cause looks mechanical,
+not just a bad threshold choice: `_restart_dead_codes` (`models/quant.py`) resets a
+revived code's EMA count to exactly `restart_threshold` — the same value used to detect
+"dead." A revived code that isn't picked up again immediately decays straight back below
+that same threshold on the next step and gets re-randomized again, so codes thrash
+between random re-inits instead of ever converging to a stable prototype. This looks like
+a pre-existing fragility in the shipped mechanism (not introduced in this pass); it isn't
+fixed here — fixing it would be its own separate task, out of scope for this hardening
+pass, which only aimed to test whether enabling an existing knob closed the gap.
+
+**Net effect on the confound: still open.** The EMA-vs-gradient-trained-dictionary
+convergence-speed difference remains the likely partial explanation for Track B's margin
+over baseline/Track A in §3, and this attempt to close it didn't work.
+
 ---
 
 ## 4. Benchmark / speed-impact results
@@ -212,12 +256,15 @@ The s-sparse Cholesky-OMP reconstruction rule (Track B) is implemented, unit-tes
 to beat 1-NN on two real frozen released checkpoints (§2), and — in a small from-scratch
 trained ablation (§3) — reached higher reconstruction accuracy and codebook utilization
 than baseline/Track A *at half the levels*, matching the spirit of plan.md's stated
-success-gate alternative. That last result is real but comes bundled with a named,
-unresolved confound (gradient-trained dictionary vs. slow-converging EMA codebook under a
-short, fixed step budget — §3) and is a single seed at small scale, not plan.md's actual
-target scale or metric (WMT14 BLEU/reconstruction-accuracy at the published checkpoints'
-size). The ITAD alignment layer (Track A) now has a first empirical data point — a small,
-same-budget improvement over baseline — consistent with but not confirming plan.md's
-hypothesis, since it's a single run with no seed replication. Both tracks' mechanisms are
-sound and now show real signal in the intended direction; neither has been validated at
-the scale or on the task plan.md's success gates actually specify.
+success-gate alternative. That result is real (held up across a 300→2000-story eval-set
+widening, §3) but comes bundled with a named confound — gradient-trained dictionary vs.
+slow-converging EMA codebook under a short, fixed step budget — that an attempted fix
+(dead-code restart, §3.2) failed to resolve; it's also a single seed at small scale, not
+plan.md's actual target scale or metric (WMT14 BLEU/reconstruction-accuracy at the
+published checkpoints' size). The ITAD alignment layer (Track A) now has **3-seed
+evidence** (§3.1) of a small, consistently positive accuracy edge over baseline at matched
+training budget (+0.7 to +0.9pp, never crossing zero) — real signal, modest effect size,
+not yet at plan.md's target scale either. Both tracks' mechanisms are sound and show real,
+somewhat-replicated signal in the intended direction; neither has been validated at the
+scale or on the task plan.md's success gates actually specify, and the EMA-vs-gradient
+confound in the Track B comparison remains open.
