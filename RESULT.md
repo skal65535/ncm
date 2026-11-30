@@ -133,18 +133,28 @@ isn't a simplification), codebook V=512 per level (vs. 4096), dropout disabled, 
 TinyStories train-split stories (fetched the same way as Tier 1, via the HF
 datasets-server API) reused for ~48 epochs over 3000 steps, batch size 32, AdamW
 lr=3e-4, CPU (MPS's adaptive-pool op refused the real level schedule's non-power-of-2
-sizes). Evaluated on the same 300 held-out real validation stories used in Tier 1.
+sizes). Evaluated on 2000 held-out real validation stories (`ts_val_0..19.json`) — an
+initial check at 300 gave consistent results (see below), so the eval set was widened
+6.7× to rule out small-sample noise before trusting the comparison. Each variant's
+trained weights are saved (`phase1_train_{variant}_ckpt.pt`), so re-evaluating on a
+different set doesn't require retraining.
 
-### Results (3000 steps, single seed each)
+### Results (3000 steps, single seed each, N=2000 held-out validation stories)
 
 | Variant | Token reconstruction accuracy | Mean codebook utilization | Mean codebook perplexity |
 | :--- | --: | --: | --: |
-| `baseline` (K=12) | 88.5% | 71.7% | 256 |
-| `track_a` (K=12, ITAD) | 89.1% | 72.9% | 260 |
-| `track_b` (K=6, OMP s=4) | **96.8%** | **84.6%** | 337 |
+| `baseline` (K=12) | 87.4% | 75.9% | 280 |
+| `track_a` (K=12, ITAD) | 88.0% | 77.0% | 284 |
+| `track_b` (K=6, OMP s=4) | **96.3%** | **86.7%** | 347 |
+
+(At N=300 the same three checkpoints scored 88.5%/71.7%/256, 89.1%/72.9%/260, and
+96.8%/84.6%/337 respectively — same ranking, same ballpark, utilization reads a bit
+higher at N=2000 since more residual vectors unlock more codes. The conclusions below
+aren't an artifact of the smaller initial eval set.)
 
 **Track A vs. baseline (clean comparison — same K, same training budget):** a small,
-consistent improvement (+0.6pp accuracy, +1.1pp utilization). Directionally consistent
+consistent improvement (+0.7pp accuracy, +1.1pp utilization at N=2000; +0.6pp/+1.1pp at
+N=300 — the same small gap both times). Directionally consistent
 with plan.md's hypothesis that ITAD alignment helps, but this is a single seed with no
 repeats — the gap is well within plausible run-to-run noise, so call it suggestive, not
 confirmed.
