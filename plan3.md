@@ -36,13 +36,18 @@ teacher-forced rel-MSE, which §3 showed is not trustworthy for this question.
   fed to later levels. Loss labels stay the uncorrupted true codes — exactly Algorithm 1
   step 2 of the NCM paper ("uniformly replace codes to obtain r̃, keeping ground-truth
   codes intact as labels").
-- `corrupt_support(support, rate_per_level, V)` — analogous for the OMP variants: replace
-  support atoms with random ones at the given rate. `alpha` stays attached to the (now
-  possibly wrong) atom unchanged — recomputing it properly would need the true per-level
-  residual, which isn't exposed by the frozen tokenizer's public API without a further
-  `quant.py` change, same limitation already noted for the B1 pseudoinverse sub-variant in
-  `RESULT.md` §5. Accepted as a reasonable approximation: it still produces a noisy,
-  plausible-but-wrong conditioning input, which is the actual goal.
+- `corrupt_support(support, alpha, rate_per_level, V, alpha_noise_scale=0.2)` — analogous
+  for the OMP variants: replace support atoms with random ones at the given rate.
+  Recomputing the exact alpha for a swapped atom would need the true per-level residual,
+  which isn't exposed by the frozen tokenizer's public API without a further `quant.py`
+  change, same limitation already noted for the B1 pseudoinverse sub-variant in
+  `RESULT.md` §5 — so instead, at corrupted positions only, perturb `alpha` with
+  multiplicative noise (`alpha * (1 + N(0, alpha_noise_scale))`). Point raised by another
+  agent's review of this plan: leaving `alpha` exactly matched to the true (now-discarded)
+  atom would let the model over-learn the exact norm of `alpha*` even where the support
+  itself is deliberately wrong, which doesn't match what happens at generation time (both
+  the index and weight head's own predictions are uncertain together). Uncorrupted
+  positions keep `alpha` untouched.
 - Per-level rate: `torch.linspace(1.0, 0.0, K)` — has mean exactly 0.5 for any K by
   construction, matching Appendix F.3's verified recipe with no extra hyperparameters to
   guess.
@@ -82,9 +87,23 @@ worked.
   useful training technique here, not something that specifically rescues the OMP path —
   an important distinction the primary comparison alone can't make.
 
+## If the gap narrows but doesn't close: index error vs. weight error
+
+Contingency diagnostic (also from the same review), ready to run immediately rather than
+re-derive later, if `track_d0_gen_corr` (or the s=2 variants) still trails `baseline_gen_corr`
+after corruption: re-evaluate that checkpoint's free-running generation with its predicted
+`alpha` replaced by the per-level mean weight `ᾱ_k` (TRACK_C.md §1.2's projection-weight
+sensitivity test, reused here as a diagnostic rather than an architecture choice). If Gen.
+PPL barely changes, the remaining gap is the discrete index predictions; if it changes a
+lot, the continuous weight head is the bottleneck, not the support head — a 5-minute check
+that tells us which half of B1 to focus on next, before designing anything new.
+
 ## Out of scope for this pass
 
 - Tuning the corruption rate/schedule beyond the verified recipe (no sweep).
+  `alpha_noise_scale=0.2` is an unverified, reasonable-default choice (unlike the rate/schedule,
+  the paper doesn't describe corrupting continuous weights at all — this is this plan's own
+  adaptation) — not swept either.
 - Combining corruption with conditioning on the model's own actual errors (the paper's
   Appendix F.3 explicitly leaves this to future work too).
 - WMT14, s=4, any production-architecture (`models/next_concept.py`) integration — same
