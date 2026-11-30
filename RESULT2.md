@@ -280,29 +280,42 @@ tests whether Track A's consistently-replicated (`RESULT.md` §3.1, 3 seeds) but
 +0.7-0.9pp Stage 1 accuracy edge over `baseline` buys anything in free-running generation,
 independent of all the OMP/corruption confounds examined above.
 
+**Correction (caught before this section was finalized):** the first run of this test
+reported Gen. PPL = 1,231 / H = 4.089 and a "track_a_gen is mildly worse" conclusion. That
+number was wrong. `generate_sample`/`generate_batch`'s free-running sampling loop decoded
+each sampled index via a raw `vq.embeddings[level_idx](idx)` lookup, skipping the
+conditioning-dependent `HouseholderAligner` inverse-rotation (`_align_cond`+`_itad_inverse`)
+that the *teacher-forced* path (`idx_to_z_q`/`idx_to_ncm_input`) correctly applies. For every
+other variant in this document this is a harmless no-op, since none of their Stage 1
+checkpoints have `itad.enabled=True` (confirmed by inspecting each `vq_cfg`) — but `track_a`
+does, with real, non-trivial learned rotations (reflection-vector `v0` magnitude ~0.7-0.8,
+not near-zero). Measured directly: decoding the same random index sequence through the
+buggy raw-embedding path vs. the correct `idx_to_z_q` path differs by **7.8% relative MSE**
+on the `track_a` checkpoint. So free-running generation for `track_a_gen` specifically was
+being scored on a systematically mis-decoded `z_hat`, not on how the Stage 1 tokenizer
+actually decodes. Fixed by applying `vq._align_cond`/`vq._itad_inverse` at each level in both
+sampling loops, in the same order `idx_to_z_q` uses (align, then upsample, then
+`quant_resi`). Re-ran `baseline_gen` after the fix as a regression check: identical to the
+pre-fix number (1,118.67/4.109) — confirming the fix is a true no-op everywhere except
+`track_a_gen`, so none of §§1-5's numbers need revisiting.
+
 | Variant | Teacher-forced code acc. | Teacher-forced rel-MSE | Gen. PPL (gpt2 ref) | Entropy H |
 | :--- | --: | --: | --: | --: |
 | `baseline_gen` | 36.8% | 0.674 | 1,119 | 4.109 |
-| `track_a_gen` | 36.7% | **0.611** | 1,231 | 4.089 |
+| `track_a_gen` | 36.7% | **0.611** | **1,153** | 4.111 |
 
-Teacher-forced rel-MSE improves meaningfully (0.674→0.611, the best of any variant in this
-document besides `track_d0_gen`'s 0.661), code accuracy is a wash (36.7% vs. 36.8%). But
-free-running Gen. PPL is **~10% worse** (1,231 vs. 1,119), not better. This isn't another
-repetition-collapse artifact — entropy is essentially unchanged (4.089 vs. 4.109, nowhere
-near the 2.5-2.7 collapse range seen in §5), and a direct word-repeat-rate check on the
-stored samples gives 19-21% for `track_a_gen` vs. 15-17% for `baseline_gen`: a small, real
-increase, not a collapse.
-
-This is the cleanest version yet of this document's central finding. Every other variant
-that beat `baseline_gen` on teacher-forced rel-MSE changed something structural (more atoms
-per level, a different codebook training dynamic, a coupled head, conditioning corruption)
-that could plausibly explain a free-running regression on its own. `track_a_gen` changes
-none of that — same architecture, same interface, same training recipe, a Stage 1 checkpoint
-with a real, replicated, purely-beneficial-on-paper accuracy edge — and free-running
-generation still doesn't improve; if anything it's mildly worse. Teacher-forced
-reconstruction quality and free-running generation quality are evidently answering different
-questions in this toy setup, and that gap isn't explained by any of the mechanisms (coupling,
-sparsity, corruption) this document has tried so far to close it.
+With the fix, `track_a_gen` is essentially tied with `baseline_gen` on free-running
+generation (1,153 vs. 1,119, within noise at N=256 samples; entropy 4.111 vs. 4.109,
+word-repeat rate 7-27% across 5 samples vs. baseline's 15-17%, no collapse) while clearly
+ahead on teacher-forced rel-MSE (0.611 vs. 0.674, the best of any variant in this document
+besides `track_d0_gen`'s 0.661). This reverses the previous (buggy) reading: Track A's
+Stage 1 edge doesn't regress free-running generation — it's Track A's own `baseline_gen_corr`-style
+case of a Stage 1 improvement that at minimum doesn't hurt, and plausibly transfers close to
+neutrally, once correctly decoded. It's still not a *win* on the metric that matters
+(free-running PPL is flat, not better, despite rel-MSE improving substantially) — so the
+document's broader point stands: teacher-forced rel-MSE is not a reliable predictor of
+free-running quality, in either direction. But the specific claim that Track A's edge
+*actively hurts* free-running generation was an artifact of this bug, not a finding.
 
 `baseline_gen` remains the best free-running generator found across all 10 variants now
 tested.
