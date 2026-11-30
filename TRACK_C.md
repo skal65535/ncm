@@ -95,7 +95,8 @@ $\hat u_{k,\text{soft}}^i = \sum_j \hat\alpha_{k,j}^i \sum_v p_\theta(r_{k,j}^i 
 
 **Success gate:** G2 or G3 matches or beats G0's published TinyStories Gen. PPL and
 entropy at $K=6$ NFE (half the sequential steps), with a net wall-clock win on
-`benchmark.py`. (The real published numbers, verified against this repo's `README.md`,
-are **15.54 PPL / 3.9733 entropy**, measured with 15k-step EMA generator weights —
-slightly different from this document's original 15.41/3.98; EMA weight averaging is
-itself more infrastructure neither this plan nor `RESULT.md`'s trainers have built.)
+`benchmark.py`. (Verified directly against the NCM paper, arXiv:2610.14162 — Table 8 and
+the Table 9 block-diagonal-attention row both report TinyStories NCM at **Gen. PPL 15.41,
+H=3.98**, matching this document's original numbers exactly. An earlier edit here
+"corrected" these to 15.54/3.9733 based only on this repo's README, which lists a
+different, secondary "15k EMA" measurement — that edit was wrong and is reverted.)

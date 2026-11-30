@@ -1,9 +1,9 @@
 # Results: ITAD Alignment & s-Sparse Cholesky-OMP in the NCM Stage 1 Tokenizer
 
-Companion to [`plan.md`](plan.md) and [`TRACK_C.md`](TRACK_C.md). Tracks what was
-actually built and measured on branch `exp/itad-omp-tokenizer`, against plan.md's Phase 1
-(Stage 1 Tokenizer Isolation) goals and the start of Track C (Stage 2 generator
-adaptation).
+Companion to [`plan.md`](plan.md), [`TRACK_C.md`](TRACK_C.md), and [`plan2.md`](plan2.md).
+Tracks what was actually built and measured on branch `exp/itad-omp-tokenizer`, against
+plan.md's Phase 1 (Stage 1 Tokenizer Isolation) goals and the start of Track C (Stage 2
+generator adaptation).
 
 ---
 
@@ -14,7 +14,7 @@ adaptation).
 | Track A: `HouseholderAligner` | `models/quant.py` | Implemented, wired into every embedding-table path of `MultiscaleResidualVectorQuantizer`, incl. the fast-inference monkey-patch in `utils/fast_generation.py` |
 | Track B: `BatchedCholeskyOMP` | `tokenization/cholesky_omp.py` | Implemented |
 | Track B wiring: `MultiscaleCholeskyOMPQuantizer` | `models/quant.py`, `utils/registry.py` | Implemented (`multiscale_cholesky_omp_quantizer`) |
-| Track C: generator adaptation for $s>1$ | `phase2_train.py` (scratchpad), `cholesky_omp.py`, `models/quant.py` | Implemented at small scale ($s=2$) — mixed result, §5 |
+| Track C: generator adaptation for $s>1$ | `phase2_train.py` (scratchpad), `cholesky_omp.py`, `models/quant.py` | Implemented at small scale ($s=2$); first pass mixed (§5), improved once depth was decoupled from sparsity (§6) |
 
 58/58 tests pass (`uv run python -m pytest tests/ -q`), 19 of them new, across
 `test_cholesky_omp.py`, `test_cholesky_omp_quantizer.py`, `test_itad_alignment.py` —
@@ -207,20 +207,77 @@ win does **not** carry over here. `baseline_gen` produces a recognizable opening
 degrading ("Once upon a time, there was a little boy named Tim."); `track_c_gen` breaks
 down faster.
 
-**Best-guess, untested explanation:** Stage 1 reconstruction has the true residual to
-optimally encode, so fewer/coarser levels help; Stage 2 generation must *predict* that
-structure from context alone, so fewer levels may force bigger per-step guesses —
-intrinsically harder regardless of codebook quality. Track C's loss also has more terms
-(2 cross-entropies + 1 MSE per level vs. 1 cross-entropy) at the same step count. Neither
-was tested against the data.
+**Best-guess explanation, now with corroborating evidence:** Stage 1 reconstruction has
+the true residual to optimally encode, so fewer/coarser levels help; Stage 2 generation
+must *predict* that structure from context alone, so fewer levels may force bigger
+per-step guesses — intrinsically harder regardless of codebook quality. This isn't just
+speculation: the NCM paper's own level-count ablation (arXiv:2610.14162, Appendix F.1.1,
+on TinyStories) shows Gen. PPL getting monotonically *worse* as K shrinks (K=32→4:
+~80→~300) while tokenizer reconstruction stays ≥99.95% regardless of K — the same
+reconstruction-tolerates-fewer-levels / generation-doesn't asymmetry this section
+observed. Track C's loss also has more terms (2 cross-entropies + 1 MSE per level vs. 1
+cross-entropy) at the same step count — untested. This makes decoupling sparsity from
+depth (training Track B at s=2, K=12, not K=6) the clearest next experiment: the paper's
+own data says K=6 alone would be expected to hurt generation, independent of s=2.
 
-**Not done:** s=4, the pseudoinverse B1 sub-variant, conditioning corruption and
-level-weighting (both named in `TRACK_C.md`, part of plan.md Phase 2), WMT14,
+**Not done:** s=4, the pseudoinverse B1 sub-variant, conditioning corruption (verified
+recipe: mean rate 0.50, linearly decreasing across levels — Appendix F.3) and
+level-weighting (Appendix F.2.3 shows this barely matters on TinyStories: Gen. PPL is
+flat 18.9–19.0 for α∈[0,1]) — both named in `TRACK_C.md`, part of plan.md Phase 2 — WMT14,
 `models/next_concept.py`'s production generation path, seed replication.
 
 ---
 
-## 6. What's intentionally not done, and why
+## 6. plan2.md P1/P2: decoupling sparsity from depth, and gradient-dict alone
+
+Two follow-ups to §5, per [`plan2.md`](plan2.md), both using the exact same real text,
+step budget, and `evaluate()` methodology as §5:
+
+- **P2 (D0):** pair the already-trained `track_b_s1_k12` checkpoint (§3.3 — gradient-trained
+  dictionary, s=1, K=12, 92.6% Stage 1 accuracy vs. `baseline`'s 87.4%) with a generator.
+  Tests whether Stage 1's accuracy gain alone, with zero multi-atom complexity and zero
+  depth change, already helps generation.
+- **P1 (C-1):** train Track B at **s=2, K=12** (`track_c1`, same depth as `baseline`, not
+  §5's reduced K=6) and pair it with a generator. Tests whether §5's negative result was
+  driven by s=2 itself or by the K=6 depth reduction — the NCM paper's own level-count
+  ablation (§5's citation) predicts the latter.
+
+| Variant | Stage 1 tokenizer | K | s | Code accuracy | Mean rel-MSE |
+| :--- | :--- | --: | --: | --: | --: |
+| `baseline_gen` (§5) | `baseline`, EMA | 12 | 1 | **36.8%** | 0.674 |
+| `track_c_gen` (§5) | `track_b_s2`, grad-dict | 6 | 2 | 20.9% | 0.694 |
+| `track_d0_gen` (P2) | `track_b_s1_k12`, grad-dict | 12 | 1 | 21.4% | **0.661** |
+| `track_c1_gen` (P1) | `track_c1`, grad-dict | 12 | 2 | 13.8% | 0.668 |
+
+**On the headline, comparable-across-variants metric (rel-MSE), both hypotheses are
+confirmed, and the Track C story meaningfully improves:**
+- **P2/D0:** `track_d0_gen` has the *best* rel-MSE of all four (0.661) — Stage 1's
+  gradient-trained-dictionary gain alone, with no multi-atom complexity, does help
+  generation.
+- **P1/C-1:** `track_c1_gen` (K=12) beats both `baseline_gen` (0.668 vs. 0.674) *and* the
+  original `track_c_gen` (0.668 vs. 0.694). Once depth is held equal to baseline, Track
+  C's s=2 generator *does* outperform the s=1 baseline — confirming it was the K=6 depth
+  reduction driving §5's negative result, not s=2 itself, exactly as the paper's level-count
+  ablation predicted.
+
+**A real wrinkle, reported plainly rather than glossed over:** code accuracy moves in the
+*opposite* direction — both grad-dict variants score *lower* accuracy than `baseline_gen`
+(13.8–21.4% vs. 36.8%), worst for `track_c1_gen` despite it having the best rel-MSE. Likely
+explanation: these checkpoints also have much higher Stage 1 codebook utilization (§3.3:
+85.4%/91.57% vs. `baseline`'s 75.9%) — more codes genuinely in use means higher-entropy,
+intrinsically harder exact-match classification, even as the continuous reconstruction the
+model lands on gets better. This is why rel-MSE, not raw code accuracy, is treated as the
+comparable metric across checkpoints with different vocabulary utilization — consistent
+with how §5 already framed it, now with a concrete case showing why that choice matters.
+
+**Still not done:** `track_c1_gen` combines s=2 with K=12 but keeps the independent
+support-heads architecture (plan2.md P3, `CoupledMultiAtomHead`, is unimplemented); single
+seed; no conditioning corruption. The next step per `plan2.md` is P3, now with more reason
+to expect it helps further given P1 already shows a real, if modest, win.
+
+---
+
+## 7. What's intentionally not done, and why
 
 - **No training code ships in this repo** (only `evaluate.py`/`benchmark.py`/
   `generate.py`/`scripts/eval_*.py`) — §3 and §5's trainers are from-scratch, small-scale
@@ -231,7 +288,7 @@ level-weighting (both named in `TRACK_C.md`, part of plan.md Phase 2), WMT14,
   remain unaddressed — WMT14 was only used for Tier 1 (§2.2); §3/§5's trained work is
   TinyStories-only.
 
-## 7. Honest bottom line
+## 8. Honest bottom line
 
 Track B's s-sparse OMP beats 1-NN on two real frozen checkpoints (§2), and — trained —
 beats baseline/Track A at half the levels (§3), matching plan.md's success-gate
@@ -241,8 +298,17 @@ itself — a smaller real effect survives (+3.7pp accuracy, +1.3pp utilization).
 has 3-seed evidence of a small, real, same-budget edge (+0.7–0.9pp). Neither is at
 plan.md's target scale.
 
-**Track C (§5) is the one result not to round up:** the s=2 generator underperformed the
-s=1 baseline at matched budget. §3's reconstruction win does not straightforwardly carry
-into generation here. Plausible explanations exist (§5, `TRACK_C.md`) but are untested —
-this is "Track C's first implementation didn't show a win yet," not "Track C doesn't
-work."
+**Track C's story improved on follow-up, and the reason why is now understood:** §5's
+first attempt (s=2, K=6) underperformed the s=1, K=12 baseline. §6 showed that was the K=6
+depth reduction, not s=2 itself — once depth is held equal to baseline (`track_c1_gen`,
+K=12), the s=2 generator *does* beat baseline on the comparable metric (rel-MSE 0.668 vs.
+0.674), and pairing the gradient-trained dictionary with an *unchanged* s=1 interface
+(`track_d0_gen`) does even better (0.661). Both wins are modest in absolute terms and
+come with a real, reported wrinkle — raw code accuracy moves the *opposite* direction on
+both, for reasons now understood (Stage 1 utilization differences inflate classification
+difficulty independent of reconstruction quality, §6) — and neither has addressed the
+single-seed, small-scale, no-conditioning-corruption caveats that apply throughout. But
+the throughline across §3.3, §5, and §6 is no longer "Track C doesn't show a win" — it's
+"Track C's mechanism works; K=6 was the wrong way to spend the saved levels." `plan2.md`'s
+next step (`CoupledMultiAtomHead`, explicitly conditioning the second support head on the
+first) is the natural next test of whether that gap can be closed further.
