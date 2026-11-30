@@ -430,14 +430,62 @@ seed, not yet replicated; the level-8 split (vs. e.g. 9 or 10) wasn't swept, so 
 particular boundary isn't shown to be optimal, only better than an uninformed 50/50 or
 pure-OMP split.
 
+### 7.4 Does narrowing OMP's scope further, or scoping revival to only the data-rich OMP
+    levels, close the rest of the gap? No -- two more negative/ambiguous results
+
+SS7.3 left levels 8-10 still nearly as bad as pure OMP (8.7-12.0% vs. pure-OMP's 8.6-10.0%,
+both far below EMA's 30-37% at those same positions) -- only level 11 (128 positions, the
+most data) got close to EMA (56.3% vs. 65.0%). Two follow-ups, both per_level_accuracy
+breakdowns and full Gen. PPL checks, not just teacher-forced numbers:
+
+**Revival scoped to only the OMP levels (`track_hybrid_revive`).** SS7.2's revival attempt
+touched every level including level 0 (~32 real residuals/step, where it collapsed into
+near-duplicates) -- levels 8-11 have 76-128 positions x batch 32, thousands of residuals/step,
+so that specific starvation shouldn't apply. It didn't help: Stage 1 token accuracy dropped
+(92.05% -> 85.2%), and both Stage 2 teacher-forced metrics got worse (code acc. 28.4% ->
+24.0%, rel-MSE 0.594 -> 0.683). Gen. PPL came in numerically lower (1,613 -> 1,251) but
+entangled with a real increase in repetition (word-repeat-rate 15.9% -> 23.1%, visible in the
+samples: *"...girl girl girl girl girl..."*, *"...the the other other..."*) -- not the
+severe >35% collapse band SS5 flagged, but not a clean win either. Two independent revival
+attempts (all-levels, OMP-levels-only) have now both failed to produce an unambiguous
+improvement; the idea is set aside.
+
+**Narrowing OMP to only level 11 (`track_hybrid_l11`).** This produced the *best*
+teacher-forced numbers of any variant in the whole document -- code accuracy **38.2%**,
+actually beating `baseline_gen`'s 36.8%, and rel-MSE 0.605 (second only to the 4-level
+hybrid's 0.594). Despite that, Gen. PPL was 1,687 -- not better than the 4-level hybrid's
+1,613, and both still ~1.5x `baseline_gen`'s 1,119 (entropy 4.252, repeat-rate 13.4%, both
+healthy, no collapse). The full comparison across every OMP-scope tried:
+
+| Variant | OMP levels | Stage 2 code acc. | Stage 2 rel-MSE | Gen. PPL | Entropy H | word-repeat |
+| :--- | --: | --: | --: | --: | --: | --: |
+| `baseline_gen` | 0 | 36.8% | 0.674 | **1,119** | 4.109 | 15-17% |
+| `track_hybrid_l11_gen` | 1 | **38.2%** | 0.605 | 1,687 | 4.252 | 13.4% |
+| `track_hybrid_gen` | 4 | 28.4% | **0.594** | 1,613 | 4.250 | 15.9% |
+| `track_hybrid_revive_gen` | 4 (+revival) | 24.0% | 0.683 | 1,251* | 4.152 | 23.1%* |
+| `track_d0_gen` | 12 (all) | 21.4% | 0.661 | 4,960 | 4.057 | 10.5% |
+
+*Elevated repetition, not a clean comparison to the others -- see above.
+
+Gen. PPL does **not** order by OMP scope, teacher-forced accuracy, or rel-MSE: going from
+1 to 4 OMP levels makes code accuracy *worse* (38.2% -> 28.4%) but Gen. PPL very slightly
+*better* (1,687 -> 1,613); both sit in essentially the same band, far above pure-EMA's 1,119
+and far below pure-OMP's 4,960. The likely reading: there's a large, roughly step-shaped
+jump in free-running quality between "most levels are OMP" (SS3's 3.3-4.4x gap) and "most
+levels are EMA" (the ~1.1-1.5x gap every hybrid variant lands in, regardless of exactly how
+many or which levels stayed OMP) -- not a smooth, scope-proportional trade-off that further
+tuning the EMA/OMP boundary or revival threshold is likely to close on its own.
+
 ### Bottom line
 
 The free-running Gen. PPL gap between EMA and gradient-trained OMP dictionaries traces to
 OMP's discrete, winner-take-all atom selection producing codes with little
 context-learnable structure at every level except the shallowest (where it's
 degenerate) and the deepest (where there's enough data for it to partly specialize).
-Reviving cold atoms in place doesn't fix this. Routing only the deep, data-rich levels
-through OMP and leaving the rest on EMA does help substantially on both reconstruction and
-generation quality, without reaching parity with pure EMA -- the most promising lead this
-document has found for combining OMP's reconstruction edge with usable free-running
-generation, but not yet a finished result.
+Reviving cold atoms in place doesn't fix this, whether applied everywhere or scoped to only
+the data-rich levels. Routing only some levels through OMP and leaving the rest on EMA
+recovers most of the gap regardless of exactly how many levels (1 or 4) are OMP, landing in
+a ~1.1-1.5x-of-baseline band that further boundary-tuning hasn't moved -- real progress
+over pure OMP's 3.3-4.4x gap, and `track_hybrid_gen` (4 OMP levels, no revival) remains the
+best all-around candidate found (best rel-MSE in the document, clean non-degenerate text),
+but not parity with pure EMA, and not yet a finished result.
