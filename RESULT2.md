@@ -268,3 +268,41 @@ caught it. `baseline_gen`, uncorrupted, remains the clearly best free-running ge
 everything tried in this document so far.
 
 Raw results: `phase2_eval_genppl_results.json` in the scratchpad (now 9 variants).
+
+## 6. Does Track A's validated Stage 1 edge survive into free-running generation?
+
+A parallel synthesis pass (`RESULT3.md`) flagged a clean, zero-new-architecture test that
+§§1-5 never ran: `track_a` (`HouseholderAligner`/ITAD, `RESULT.md` §3.1) uses the *same*
+single-index RVQ interface as `baseline`'s Stage 1 tokenizer — only the frozen checkpoint
+differs — so it can be dropped straight into `baseline_gen`'s unmodified architecture as a
+new variant, `track_a_gen` (K=12, s=1, no corruption, 3000 steps, same real text). This
+tests whether Track A's consistently-replicated (`RESULT.md` §3.1, 3 seeds) but modest
++0.7-0.9pp Stage 1 accuracy edge over `baseline` buys anything in free-running generation,
+independent of all the OMP/corruption confounds examined above.
+
+| Variant | Teacher-forced code acc. | Teacher-forced rel-MSE | Gen. PPL (gpt2 ref) | Entropy H |
+| :--- | --: | --: | --: | --: |
+| `baseline_gen` | 36.8% | 0.674 | 1,119 | 4.109 |
+| `track_a_gen` | 36.7% | **0.611** | 1,231 | 4.089 |
+
+Teacher-forced rel-MSE improves meaningfully (0.674→0.611, the best of any variant in this
+document besides `track_d0_gen`'s 0.661), code accuracy is a wash (36.7% vs. 36.8%). But
+free-running Gen. PPL is **~10% worse** (1,231 vs. 1,119), not better. This isn't another
+repetition-collapse artifact — entropy is essentially unchanged (4.089 vs. 4.109, nowhere
+near the 2.5-2.7 collapse range seen in §5), and a direct word-repeat-rate check on the
+stored samples gives 19-21% for `track_a_gen` vs. 15-17% for `baseline_gen`: a small, real
+increase, not a collapse.
+
+This is the cleanest version yet of this document's central finding. Every other variant
+that beat `baseline_gen` on teacher-forced rel-MSE changed something structural (more atoms
+per level, a different codebook training dynamic, a coupled head, conditioning corruption)
+that could plausibly explain a free-running regression on its own. `track_a_gen` changes
+none of that — same architecture, same interface, same training recipe, a Stage 1 checkpoint
+with a real, replicated, purely-beneficial-on-paper accuracy edge — and free-running
+generation still doesn't improve; if anything it's mildly worse. Teacher-forced
+reconstruction quality and free-running generation quality are evidently answering different
+questions in this toy setup, and that gap isn't explained by any of the mechanisms (coupling,
+sparsity, corruption) this document has tried so far to close it.
+
+`baseline_gen` remains the best free-running generator found across all 10 variants now
+tested.
