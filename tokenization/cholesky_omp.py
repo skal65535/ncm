@@ -98,19 +98,22 @@ class BatchedCholeskyOMP(nn.Module):
 
         return support
 
-    def forward(self, u: torch.Tensor):
+    def project_given_support(self, u: torch.Tensor, support: torch.Tensor):
+        """Differentiable closed-form projection onto an already-chosen support (e.g. from
+        a trained predictor rather than this module's own greedy selection): Gram matrix,
+        Cholesky factor, ridge-stabilized solve, reconstruction. `u` is (..., dim), `support`
+        is (..., s) atom indices; both leading shapes must match. Returns (u_hat, alpha)."""
         orig_shape = u.shape
         orig_dtype = u.dtype
         d = orig_shape[-1]
+        s = support.shape[-1]
         x = u.reshape(-1, d).to(torch.float32)
+        support_flat = support.reshape(-1, s)
 
         D_norm = F.normalize(self.dictionary.to(torch.float32), p=2, dim=-1)
-        support = self._omp_support_selection(x, D_norm)  # (N, s)
-
-        # Differentiable closed-form projection on fixed support
-        D_S = D_norm[support]  # (N, s, d)
+        D_S = D_norm[support_flat]  # (N, s, d)
         G = torch.bmm(D_S, D_S.transpose(1, 2))
-        eye = torch.eye(self.sparsity, device=x.device, dtype=torch.float32).unsqueeze(0)
+        eye = torch.eye(s, device=x.device, dtype=torch.float32).unsqueeze(0)
         L = torch.linalg.cholesky(G + self.eps * eye)
 
         b = torch.bmm(D_S, x.unsqueeze(-1))
@@ -119,6 +122,18 @@ class BatchedCholeskyOMP(nn.Module):
 
         return (
             u_hat.to(orig_dtype).reshape(*orig_shape),
-            support.reshape(*orig_shape[:-1], self.sparsity),
-            alpha.to(orig_dtype).reshape(*orig_shape[:-1], self.sparsity),
+            alpha.to(orig_dtype).reshape(*orig_shape[:-1], s),
         )
+
+    def forward(self, u: torch.Tensor):
+        orig_shape = u.shape
+        d = orig_shape[-1]
+        x = u.reshape(-1, d).to(torch.float32)
+
+        D_norm = F.normalize(self.dictionary.to(torch.float32), p=2, dim=-1)
+        support = self._omp_support_selection(x, D_norm)  # (N, s)
+        support = support.reshape(*orig_shape[:-1], self.sparsity)
+
+        u_hat, alpha = self.project_given_support(u, support)
+
+        return (u_hat, support, alpha)

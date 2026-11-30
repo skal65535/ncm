@@ -114,6 +114,32 @@ def test_support_alpha_roundtrip_matches_forward():
     assert torch.allclose(z_hat_fwd, z_hat_decoded, atol=1e-5)
 
 
+def test_support_alpha_to_ncm_input_matches_manual_first_level():
+    torch.manual_seed(6)
+    B, embed_dim = 2, 12
+    levels = [4, 8, 16]
+    vq = _make_quantizer(levels, [16, 16, 16], embed_dim, sparsity=2)
+    vq.eval()
+
+    z = torch.randn(B, levels[-1], embed_dim)
+    support, alpha = vq.z_to_support_alpha(z)
+    ncm_input = vq.support_alpha_to_ncm_input(support, alpha)
+
+    assert ncm_input.shape == (B, sum(levels[1:]), embed_dim)
+
+    # First chunk (length levels[1]) is level 0's own reconstruction, downsampled to
+    # level 1's resolution -- nothing else has been accumulated into z_hat yet.
+    s0, a0 = support[:, :levels[0], :], alpha[:, :levels[0], :]
+    D0 = F.normalize(vq.quantizers[0].dictionary, p=2, dim=-1)
+    u_hat0 = (a0.unsqueeze(-1) * D0[s0]).sum(dim=2)
+    z_hat0 = vq._apply_quant_resi(vq._upsample(u_hat0, levels[-1]), 0)
+    expected_first_chunk = F.interpolate(
+        z_hat0.transpose(-1, -2), size=(levels[1],), mode="area"
+    ).transpose(-1, -2)
+
+    assert torch.allclose(ncm_input[:, :levels[1], :], expected_first_chunk, atol=1e-5)
+
+
 def test_registry_and_vqvae_integration():
     torch.manual_seed(4)
     assert vector_quantizers["multiscale_cholesky_omp_quantizer"] == "models.quant.MultiscaleCholeskyOMPQuantizer"

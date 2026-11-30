@@ -996,6 +996,40 @@ class MultiscaleCholeskyOMPQuantizer(VectorQuantizerBaseClass):
 
         return z_hat
 
+    @torch.no_grad()
+    def support_alpha_to_ncm_input(self, support, alpha):
+        """Teacher-forced Stage 2 generator input (plan.md Track C): mirrors
+        MultiscaleResidualVectorQuantizer.idx_to_ncm_input, but each level's
+        reconstruction comes from the dictionary projection on (support, alpha)
+        instead of a single embedding lookup."""
+        B = support.shape[0]
+        L = self.levels[-1]
+        num_levels = len(self.levels)
+        next_concepts = []
+        z_hat = torch.zeros(B, L, self.embed_dim, device=support.device)
+
+        pos = 0
+        for level_idx in range(num_levels - 1):
+            level = self.levels[level_idx]
+            s_i = support[:, pos:pos + level]
+            a_i = alpha[:, pos:pos + level]
+            D = F.normalize(self.quantizers[level_idx].dictionary, p=2, dim=-1)
+            D_S = D[s_i]
+            u_hat = (a_i.unsqueeze(-1) * D_S).sum(dim=2)
+            quantized = self._upsample(u_hat, L)
+            quantized = self._apply_quant_resi(quantized, level_idx)
+            z_hat = z_hat + quantized
+            next_concepts.append(
+                F.interpolate(
+                    z_hat.transpose(-1, -2),
+                    size=(self.levels[level_idx + 1],),
+                    mode="area",
+                ).transpose(-1, -2)
+            )
+            pos += level
+
+        return torch.cat(next_concepts, dim=1)
+
 
 if __name__ == "__main__":
     vq = MultiscaleResidualVectorQuantizer(

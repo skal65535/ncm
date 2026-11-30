@@ -1,8 +1,8 @@
 # Results: ITAD Alignment & s-Sparse Cholesky-OMP in the NCM Stage 1 Tokenizer
 
 Companion to [`plan.md`](plan.md). Tracks what was actually built and what was actually
-measured, on branch `exp/itad-omp-tokenizer` (commit `80b80e5`), against the plan's
-Phase 1 (Stage 1 Tokenizer Isolation) goals.
+measured, on branch `exp/itad-omp-tokenizer`, against the plan's Phase 1 (Stage 1 Tokenizer
+Isolation) goals and the start of Track C (Stage 2 generator adaptation).
 
 ---
 
@@ -13,7 +13,7 @@ Phase 1 (Stage 1 Tokenizer Isolation) goals.
 | Track A: `HouseholderAligner` (conditioning-dependent orthogonal rotation) | `models/quant.py` | Implemented, wired into every embedding-table-touching path of `MultiscaleResidualVectorQuantizer`, including the fast-inference monkey-patch in `utils/fast_generation.py` (which previously bypassed it) |
 | Track B: `BatchedCholeskyOMP` ($s$-sparse greedy projection via rank-1 Cholesky updates) | `tokenization/cholesky_omp.py` | Implemented |
 | Track B wiring: `MultiscaleCholeskyOMPQuantizer` | `models/quant.py`, `utils/registry.py` | Implemented, registered as `multiscale_cholesky_omp_quantizer` |
-| Track C (Stage 2 generator adaptation for $s>1$) | — | **Not started** (see §5) |
+| Track C (Stage 2 generator adaptation for $s>1$) | `phase2_train.py` (scratchpad), `cholesky_omp.py`, `models/quant.py` | Implemented at small scale (s=2); see §5 — result is mixed, not a win |
 
 Commit `80b80e5`: 8 files changed, 849 insertions, 8 deletions (`models/quant.py` +284,
 `tokenization/cholesky_omp.py` +124, 3 new test files +364, `plan.md` +82,
@@ -116,7 +116,7 @@ codebook — it could say nothing about Track A, whose aligner has no trained we
 any released checkpoint. To get a real signal on that, and on Track B under conditions
 where its dictionary is actually learned (not just applied), a **minimal trainer** was
 written for this pass (`phase1_train.py`, in the session scratchpad — not part of this
-repo, which ships no training code at all; see §5) and used to train three small, freshly
+repo, which ships no training code at all; see §6) and used to train three small, freshly
 initialized VQVAE tokenizers from scratch, mirroring plan.md §4 Phase 1's own three
 ablations:
 
@@ -218,9 +218,44 @@ a pre-existing fragility in the shipped mechanism (not introduced in this pass);
 fixed here — fixing it would be its own separate task, out of scope for this hardening
 pass, which only aimed to test whether enabling an existing knob closed the gap.
 
-**Net effect on the confound: still open.** The EMA-vs-gradient-trained-dictionary
+**Net effect of this attempt: still open.** The EMA-vs-gradient-trained-dictionary
 convergence-speed difference remains the likely partial explanation for Track B's margin
-over baseline/Track A in §3, and this attempt to close it didn't work.
+over baseline/Track A in §3, and this particular fix didn't work.
+
+### 3.3 Closing the confound properly: a clean `s=1, K=12` Track B control
+
+A cleaner isolation (surfaced by a design document from another agent working on Track C
+in parallel, `TRACK_C.md` — see §5 for more on that document) than §3.2's attempt: instead
+of forcing baseline's EMA codebook to populate faster, train `MultiscaleCholeskyOMPQuantizer`
+itself at **s=1, K=12** — the *same* gradient-trained-dictionary mechanism as `track_b`,
+with sparsity and depth both held equal to baseline, so it isolates "gradient-trained
+dictionary vs. EMA codebook" with zero sparsity or depth confound:
+
+| Variant | Mechanism | K | s | Accuracy | Utilization |
+| :--- | :--- | --: | --: | --: | --: |
+| `baseline` | EMA codebook | 12 | 1 | 87.4% | 75.9% |
+| `track_b_s1_k12` | gradient-trained dict | 12 | 1 | 92.6% | 85.4% |
+| `track_b` | gradient-trained dict | 6 | 4 | 96.3% | 86.7% |
+
+This decomposes the original "+8.9pp accuracy / +10.8pp utilization" Track B margin (§3)
+cleanly:
+- **`baseline` → `track_b_s1_k12`** (gradient-trained dictionary vs. EMA, nothing else
+  changes): **+5.2pp accuracy, +9.5pp utilization.** This is the confound — training
+  dynamics, not the OMP mechanism — and it accounts for the *majority* of Track B's
+  original margin, especially for utilization (9.5 of the 10.8pp total, ~88%).
+- **`track_b_s1_k12` → `track_b`** (s=1→4 *and* K=12→6 together, same gradient-trained
+  dictionary mechanism throughout): **+3.7pp accuracy, +1.3pp utilization.** This is the
+  actual s-sparse-OMP-plus-halved-depth effect, cleanly isolated from the training-dynamics
+  confound — smaller than the headline number implied, but real and positive on both
+  metrics.
+
+**The confound is now closed, with a number attached, rather than left open:** roughly
+60% of Track B's accuracy edge and roughly 90% of its utilization edge over baseline in §3
+was the EMA-vs-gradient-trained-dictionary confound, not the sparsity/depth mechanism
+itself — but a real, smaller, positive effect (+3.7pp accuracy, +1.3pp utilization) from
+the actual mechanism survives even after removing it. Note this run doesn't separate
+sparsity (s=1→4) from depth (K=12→6) from each other — only from the EMA confound; a full
+2×2 (sparsity × depth, both at the gradient-trained dictionary) wasn't run.
 
 ---
 
@@ -231,40 +266,112 @@ wall-clock speedup after accounting for Cholesky-OMP decoding overhead) is unadd
 
 ---
 
-## 5. What's intentionally not done, and why
+## 5. Track C: Stage 2 generator adaptation — does Track B's win survive into generation?
+
+§3 only tested Stage 1 reconstruction (encode real text, measure how well it comes back).
+It says nothing about *generation*: the Stage 2 generator (`models/next_concept.py`) only
+predicts one index per level; Track B's quantizer produces `s` indices + weights per level,
+which no generator can consume (its own docstring: *"this is not yet wired to Stage 2"*).
+This is plan.md's actual Track C, and the real point of the whole hypothesis.
+
+**What was built.** Per plan.md's own risk-mitigation guidance (start Track C at s=2 with
+pseudoinverse/MLP weight recovery, not s=4), a new small Track B tokenizer at s=2, K=6 was
+trained (`phase1_train_track_b_s2_ckpt.pt`, 93.6% accuracy / 83.6% utilization at N=2000 —
+between s=1's ~87% and s=4's ~96%, as expected). Two small additive changes enable Track C:
+`BatchedCholeskyOMP.project_given_support` (`tokenization/cholesky_omp.py`, factored out of
+`forward()`, regression-tested) and `MultiscaleCholeskyOMPQuantizer.support_alpha_to_ncm_input`
+(`models/quant.py`, mirrors the existing RVQ class's `idx_to_ncm_input`). On top of those, a
+**new, separate, minimal generator** (`phase2_train.py`, scratchpad — reuses only the generic
+`Block`/`LayerNorm`/RoPE primitives from `models/common.py`, does not touch or subclass
+`models/next_concept.py`) was built for two symmetric variants:
+- `baseline_gen`: s=1, single index/level, built on the `baseline` K=12 checkpoint.
+- `track_c_gen`: s=2, parallel support-index heads (canonical OMP greedy order, so no
+  permutation ambiguity) per level, plus an alpha-regression head — plan.md's own named
+  "lightweight learned MLP" B1 sub-variant (chosen over the pseudoinverse sub-variant because
+  that needs the true per-level residual, which isn't exposed by the frozen tokenizer's
+  public API without a further change) — built on the `track_b_s2` checkpoint.
+
+Both are deliberately unconditional (one constant-token prefix, no real conditioning text) —
+this tests only whether the generator can learn Track B's multi-atom code structure at all,
+not a story-generation benchmark.
+
+**Result (3000 steps, single seed, same real TinyStories text as §3):**
+
+| Variant | Code accuracy | Mean rel-MSE (teacher-forced) |
+| :--- | --: | --: |
+| `baseline_gen` (s=1, K=12) | **36.8%** | **0.674** |
+| `track_c_gen` (s=2, K=6) | 20.9% | 0.694 |
+
+**This is the honest, less-flattering result:** at matched training budget, Track C's s=2
+generator does *not* beat the simpler single-index baseline — it's worse on both metrics
+(the rel-MSE gap is small, ~3% relative; the accuracy gap looks larger but isn't fully
+apples-to-apples, since `track_c_gen` is solving two independent 512-way classifications per
+position, not one). §3's Stage-1 reconstruction win for Track B does **not** straightforwardly
+carry over into Stage 2 generation in this minimal setup. Qualitatively, `baseline_gen`
+produces a recognizable opening ("Once upon a time, there was a little boy named Tim.")
+before degrading into repetition; `track_c_gen`'s sample breaks down faster ("Once upon a
+time, there there the the spent At amazed amazed...").
+
+**Best-guess explanation (a hypothesis, not verified):** Stage 1 reconstruction has the true
+residual available to optimally encode, so fewer/coarser levels help (§3). Stage 2 generation
+has to *predict* that residual's structure from context alone, with no ground truth at
+inference — fewer, coarser levels may force the generator to guess a bigger chunk per step,
+which could be intrinsically harder to learn well in a fixed budget, independent of whether
+Track B's codebook itself is better. Track C's loss also has more terms to balance (2
+cross-entropies + 1 MSE per level vs. 1 cross-entropy for baseline) at the same step count.
+Neither explanation was tested against the data; both are plausible next things to check
+before concluding Track C doesn't work, rather than that this particular minimal
+implementation, step budget, or loss weighting needs more work.
+
+**Not done here:** s=4 Track C, the pseudoinverse (as opposed to MLP) B1 sub-variant, WMT14/
+conditional generation, reuse of `models/next_concept.py`'s production generation path
+(KV-cache/CFG/flex-attention), seed replication, and any hyperparameter tuning of the
+per-level loss weighting — all plausible explanations for the gap above remain untested.
+
+---
+
+## 6. What's intentionally not done, and why
 
 - **This repository, as released, ships no training code** — only `evaluate.py`,
   `benchmark.py`, `generate.py`, and `scripts/eval_*.py`; there is no optimizer, loss, or
-  data-pipeline for Stage 1 anywhere in the tree, and the README does not document one.
-  §3's minimal trainer is a from-scratch, small-scale stand-in written for this pass, not
-  part of the repo and not a reproduction of the released checkpoints' real training
+  data-pipeline for either stage anywhere in the tree, and the README does not document one.
+  §3 and §5's minimal trainers are from-scratch, small-scale stand-ins written for this pass,
+  not part of the repo and not a reproduction of the released checkpoints' real training
   recipe (model size, codebook size, step count, and hyperparameters all differ
-  substantially — see §3's caveats). It is enough to get real trained-vs-untrained signal
-  on Track A and Track B, not to reproduce plan.md's actual target numbers (≥99.9%
+  substantially — see their own caveats). They're enough to get real trained-vs-untrained
+  signal on Tracks A/B/C, not to reproduce plan.md's actual target numbers (≥99.9%
   reconstruction accuracy on WMT14 at full scale, published-checkpoint-level PPL/BLEU).
-- **Track C (Stage 2 generator adaptation for $s>1$ support prediction) was not started** —
-  it depends on Track B's discrete support/coefficient representation being consumed by a
-  generator, which doesn't exist here (§3's trainer only exercises Stage 1).
-- **Phases 2–3 of plan.md (generator training, end-to-end BLEU/PPL evaluation, wall-clock
-  benchmarking) are consequently all unaddressed.** WMT14 was only used for the frozen-
-  checkpoint Tier 1 probe (§2.2), not for the trained ablation in §3 (which used TinyStories
-  only).
+- **Phases 2–3 of plan.md (end-to-end BLEU/PPL evaluation at scale, wall-clock
+  benchmarking) remain unaddressed.** WMT14 was only used for the frozen-checkpoint Tier 1
+  probe (§2.2); §3 and §5's trained work used TinyStories only.
 
-## 6. Honest bottom line
+## 7. Honest bottom line
 
 The s-sparse Cholesky-OMP reconstruction rule (Track B) is implemented, unit-tested, shown
 to beat 1-NN on two real frozen released checkpoints (§2), and — in a small from-scratch
 trained ablation (§3) — reached higher reconstruction accuracy and codebook utilization
 than baseline/Track A *at half the levels*, matching the spirit of plan.md's stated
-success-gate alternative. That result is real (held up across a 300→2000-story eval-set
-widening, §3) but comes bundled with a named confound — gradient-trained dictionary vs.
-slow-converging EMA codebook under a short, fixed step budget — that an attempted fix
-(dead-code restart, §3.2) failed to resolve; it's also a single seed at small scale, not
-plan.md's actual target scale or metric (WMT14 BLEU/reconstruction-accuracy at the
-published checkpoints' size). The ITAD alignment layer (Track A) now has **3-seed
+success-gate alternative. That headline result held up across a 300→2000-story eval-set
+widening (§3), but a clean control (§3.3, a `s=1, K=12` Track B variant) showed roughly
+60% of the accuracy margin and ~90% of the utilization margin was actually the
+gradient-trained-dictionary-vs-EMA-codebook confound, not the sparsity/depth mechanism —
+an earlier attempted fix for this (dead-code restart, §3.2) had failed, but the cleaner
+control resolved it with a number attached. A real, smaller, positive effect from the
+actual mechanism survives (+3.7pp accuracy, +1.3pp utilization, §3.3); it's also a single
+seed at small scale, not plan.md's actual target scale or metric (WMT14
+BLEU/reconstruction-accuracy at the published checkpoints' size). The ITAD alignment layer
+(Track A) now has **3-seed
 evidence** (§3.1) of a small, consistently positive accuracy edge over baseline at matched
 training budget (+0.7 to +0.9pp, never crossing zero) — real signal, modest effect size,
 not yet at plan.md's target scale either. Both tracks' mechanisms are sound and show real,
-somewhat-replicated signal in the intended direction; neither has been validated at the
-scale or on the task plan.md's success gates actually specify, and the EMA-vs-gradient
-confound in the Track B comparison remains open.
+somewhat-replicated signal in the intended direction, smaller than the original headline
+numbers once the EMA-vs-gradient confound is accounted for (§3.3); neither has been
+validated at the scale or on the task plan.md's success gates actually specify.
+
+Track C (§5) is the one genuinely mixed result in this doc, and the most important one not
+to round up: Track B's Stage-1 win does not straightforwardly carry over into Stage 2
+generation at this scale — the s=2 generator underperformed the s=1 baseline generator at
+matched training budget on both code accuracy and reconstruction rel-MSE. Plausible
+explanations are named (§5) but none were tested, so this should read as "Track C's first
+implementation didn't show a win yet," not "Track C doesn't work" — those are different
+claims, and only the first one is supported by what was actually run.
