@@ -39,7 +39,11 @@ class BatchedCholeskyOMP(nn.Module):
 
         weight = torch.randn(num_atoms, dim)
         self.dictionary = nn.Parameter(F.normalize(weight, p=2, dim=-1))
-        self.register_buffer("ema_usage", torch.zeros(num_atoms))
+        # persistent=False: purely a runtime bookkeeping signal for revive_dead_atoms, not
+        # trained state (unlike RVQ's analogous ema_cluster_size/ema_w, which the embedding
+        # weight is directly derived from) -- must not be required in old checkpoints'
+        # state_dict, which predate this buffer and would otherwise fail strict loading.
+        self.register_buffer("ema_usage", torch.zeros(num_atoms), persistent=False)
 
     @torch.no_grad()
     def _omp_support_selection(

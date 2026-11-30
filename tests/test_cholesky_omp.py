@@ -81,6 +81,18 @@ def test_project_given_support_with_externally_chosen_support():
     assert alpha.shape == (10, s)
 
 
+def test_ema_usage_not_in_state_dict():
+    # ema_usage must be persistent=False: checkpoints saved before this buffer existed
+    # (every OMP checkpoint trained earlier in this branch) load it via strict state_dict
+    # loading, which fails on any unexpected *or* missing key -- a persistent buffer added
+    # to an existing class breaks every old checkpoint's reload.
+    omp = BatchedCholeskyOMP(num_atoms=8, dim=4, sparsity=1)
+    assert "ema_usage" not in omp.state_dict()
+
+    old_style_state = {"dictionary": omp.dictionary.detach().clone()}
+    omp.load_state_dict(old_style_state)  # must not raise
+
+
 def test_revive_dead_atoms_disabled_by_default_is_noop():
     torch.manual_seed(3)
     omp = BatchedCholeskyOMP(num_atoms=8, dim=4, sparsity=1)
