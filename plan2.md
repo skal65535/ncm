@@ -61,6 +61,16 @@ is the bigger lever.
 If pursued, also adopt the now-precisely-verified conditioning-corruption recipe (Appendix
 F.3: mean rate 0.50, linearly decreasing across levels) rather than guessing hyperparameters.
 
+### P4 — free-running generation quality check — done, see `RESULT2.md` §3
+
+Added after P1-P3: all teacher-forced comparisons above can't show whether any of these
+differences produce better real text under free-running (not teacher-forced) generation.
+Result: `baseline_gen` is dramatically better than every OMP-based variant on reference
+Gen. PPL — including `track_d0_gen`, which had the best teacher-forced rel-MSE of all
+five. Teacher-forced rel-MSE is not a reliable proxy for generation quality here. This
+promotes conditioning corruption (previously folded into P3's "if pursued" list) to the
+clear next priority — see `RESULT2.md` §3 for the full reasoning.
+
 ### Deprioritized for now
 
 - **C-2's level-weighting half**: the paper's own ablation (Appendix F.2.3) shows Gen. PPL on

@@ -88,4 +88,62 @@ block-diagonal attention already lets every position within a level attend to ev
 position in that level, so the hidden state `h` may already implicitly carry most of what
 `Proj(e_1)` adds explicitly — making the extra mechanism largely redundant information
 at this scale, rather than wrong in principle. Another: 3000 steps may be too few to make
-good use of the added capacity. Neither was tested further.
+good use of the added capacity. Neither was tested further — §3 below tests the deeper
+version of this caveat directly.
+
+---
+
+## 3. Does any of this actually matter for real text? Free-running generation quality
+
+§1 and §2's comparisons are all teacher-forced — the generator always sees the *true*
+previous codes as context. That can't show whether any of the rel-MSE differences, or P3's
+coupling change, produce better text once the generator runs on its own (possibly wrong)
+earlier predictions — exactly the gap another agent's review of this work flagged. This
+closes it the way the NCM paper itself evaluates generation quality (Section 4.2): sample
+unconditionally (temperature 1.0, no teacher forcing, 256 samples), decode to text, score
+with a reference LM for Gen. PPL, and compute mean per-sample unigram entropy H.
+
+Scope note: the paper uses GPT-2-large as the reference model; this uses the smaller
+`gpt2` (124M) for CPU feasibility. Fine for comparing these variants against *each other*
+(the actual question), not for matching the paper's own absolute published numbers.
+
+| Variant | K | s | Teacher-forced rel-MSE | Gen. PPL (gpt2 ref) | Entropy H |
+| :--- | --: | --: | --: | --: | --: |
+| `baseline_gen` | 12 | 1 | 0.674 | **1,119** | 4.11 |
+| `track_c_gen` | 6 | 2 | 0.694 | 4,168 | 4.08 |
+| `track_d0_gen` | 12 | 1 | **0.661** | 4,960 | 4.06 |
+| `track_c1_gen` | 12 | 2 | 0.668 | 3,940 | 3.72 |
+| `track_c3_gen` | 12 | 2 (coupled) | 0.674 | 3,750 | 3.72 |
+
+**This substantially tempers §1's conclusion, and it's important not to round past that:**
+on free-running generation, `baseline_gen` is dramatically better than every OMP-based
+variant (3.3–4.4× lower Gen. PPL) — including `track_d0_gen`, which had the *best*
+teacher-forced rel-MSE of all five. Teacher-forced rel-MSE did not predict free-running
+generation quality here; if anything, the ranking partly inverts. §1's "Track C's
+mechanism works" needs a correction: it works *on the teacher-forced reconstruction
+metric*. On the metric that actually matters — real generated text — the simplest variant
+(single index, EMA codebook, full depth) wins clearly, and the K=6 vs. K=12 question looks
+different too: `track_c_gen` (K=6) actually beats both K=12 OMP variants here, the
+opposite of what §1's rel-MSE comparison and the paper's K-ablation suggested — though
+with multiple confounds between `track_c_gen` and `track_c1_gen` (different Stage 1
+checkpoint, different sequence length) not disentangled by this comparison.
+
+**One result that does hold up, in the opposite direction from §2's reading:** `track_c3_gen`
+(coupled) beats `track_c1_gen` (independent) here (3,750 vs. 3,940 PPL; same entropy),
+even though §2 found coupling essentially a wash on teacher-forced rel-MSE. That's
+consistent with the coupling helping specifically with the thing teacher-forced eval
+can't see — recovering more gracefully when the model's own earlier prediction was wrong
+— rather than with raw reconstruction quality. Modest effect, single seed, not
+statistically decisive on its own.
+
+**Most likely explanation for the overall gap, and the clearest next step:** none of these
+generators were trained with conditioning corruption (`RESULT.md` §5, `TRACK_C.md` §3) —
+during training every level sees the *true* previous codes; during free-running
+generation it only ever sees its own. The OMP-based variants' higher Stage 1 utilization
+(§1) means more plausible-looking wrong codes for errors to compound through, which
+teacher-forced eval structurally cannot reveal. Appendix F.3's verified recipe (mean rate
+0.50, linearly decreasing across levels) is the natural fix to test next, and this
+free-running Gen. PPL check is now the metric to validate it against — not teacher-forced
+rel-MSE, which this section shows is not a reliable proxy for it.
+
+Raw results and example generations: `phase2_eval_genppl_results.json` in the scratchpad.

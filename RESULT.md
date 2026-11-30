@@ -253,6 +253,8 @@ plan.md's target scale.
 s=1 baseline at matched budget. §3's reconstruction win does not straightforwardly carry
 into generation here. Plausible explanations exist (§5, `TRACK_C.md`) but are untested —
 this is "Track C's first implementation didn't show a win yet," not "Track C doesn't
-work." **Update:** `RESULT2.md` follows up directly on this and finds the K=6 depth
-reduction, not s=2 itself, was the cause — Track C's mechanism does show a real,
-if modest, win once depth is decoupled from sparsity.
+work." **Update:** `RESULT2.md` follows up directly on this. The teacher-forced picture
+improves (K=6 depth reduction, not s=2 itself, explains most of the original gap) — but a
+free-running generation-quality check (`RESULT2.md` §3) shows that teacher-forced
+reconstruction does not reliably predict real generation quality here: on that metric,
+the plain s=1 baseline is still clearly the best of everything tried.
