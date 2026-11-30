@@ -171,3 +171,100 @@ train/inference mismatch the NCM paper's Appendix F.3 corruption mechanism exist
 (mean rate 0.50, linearly decreasing across levels), and re-evaluate with the same
 free-running Gen. PPL check from §3 — the metric this section already showed is the one
 that actually matters, not teacher-forced rel-MSE. Not yet run.
+
+---
+
+## 5. plan3.md results: does conditioning corruption close the free-running gap?
+
+Retrained all four variants named in `plan3.md` with conditioning corruption (mean rate
+0.50, linearly decreasing across levels; OMP variants also get multiplicative noise on
+`alpha` at corrupted slots, `alpha_noise_scale=0.2`), same 3000-step budget and real text as
+every other checkpoint in this document. Re-ran the exact §3 free-running Gen. PPL check
+(N=256, `gpt2` reference, temperature 1.0) on all 9 checkpoints.
+
+| Variant | Corruption | Teacher-forced rel-MSE | Gen. PPL (gpt2 ref) | Entropy H |
+| :--- | :--- | --: | --: | --: |
+| `baseline_gen` | no | 0.674 | 1,119 | 4.109 |
+| `baseline_gen_corr` | **yes** | 0.776 | 1,776 | 4.323 |
+| `track_d0_gen` | no | 0.661 | 4,960 | 4.057 |
+| `track_d0_gen_corr` | **yes** | 0.678 | **228** | **2.543** |
+| `track_c1_gen` | no | 0.668 | 3,940 | 3.721 |
+| `track_c1_gen_corr` | **yes** | 0.678 | 2,575 | 3.333 |
+| `track_c3_gen` | no | 0.674 | 3,750 | 3.720 |
+| `track_c3_gen_corr` | **yes** | 0.681 | **455** | 2.737 |
+
+**Taken at face value, the primary success criterion looks met: `track_d0_gen_corr` (228)
+and `track_c3_gen_corr` (455) both now numerically beat `baseline_gen`'s 1,119 by a wide
+margin.** But this is exactly the kind of result the paper's own practice of reporting
+entropy *alongside* Gen. PPL, rather than PPL alone, exists to catch, and it doesn't survive
+that check:
+
+**Both of those "wins" come with entropy collapsing in lockstep** (4.057→2.543 for
+`track_d0_gen_corr`, 3.720→2.737 for `track_c3_gen_corr`) — a signature of degenerate
+repetition, not better text. Checked directly, not just inferred from the metric: a simple
+immediate-word-repeat-rate count (consecutive duplicate words / total words) over the stored
+samples jumps to **43–52%** for these two variants, versus 4% for `baseline_gen_corr` and
+10–20% for their own uncorrupted counterparts. The actual generations confirm it —
+`track_d0_gen_corr` samples degenerate into loops like *"...continued continued continued
+continued continued folder continued continued stood caught caught..."*, and
+`track_c3_gen_corr` into *"...wore wore wore wore wore wore wiseStop..."*. A reference LM
+assigns very low perplexity to highly repetitive, low-surprise continuations regardless of
+whether a human would call the text good — so these two raw Gen. PPL numbers are not
+measuring what the metric was chosen to measure. **The honest reading is that conditioning
+corruption, at this rate/noise-scale, pushed the s=1 and coupled-s=2 OMP variants into
+repetition collapse that happens to score artificially well on raw Gen. PPL, not into
+genuinely better free-running generation.**
+
+**`track_c1_gen_corr` is the one corrupted variant whose improvement looks at least partly
+real rather than a pure repetition artifact.** Gen. PPL improved substantially (3,940→2,575)
+without the extreme entropy collapse seen above (3.721→3.333, and its word-repeat rate only
+rose mildly, 15–20%→18–26%) — but it still clearly trails both `baseline_gen` (1,119) and
+even corruption-hurt `baseline_gen_corr` (1,776). Corruption helped this variant some; it
+didn't close the gap.
+
+**Secondary criterion — is corruption generically useful, or OMP-specific?** Neither,
+cleanly: `baseline_gen_corr` got *worse* on raw Gen. PPL (1,119→1,776, +59%), but in a
+qualitatively different, non-degenerate way — entropy went *up* (4.109→4.323), not down, and
+its word-repeat rate stayed low (4%, actually lower than its own uncorrupted version's
+15–16%). `baseline_gen`'s single-index path already has comparatively low effective
+decision complexity (`RESULT.md` §3.3: lower Stage 1 utilization than the OMP variants), so
+there's less exposure-bias problem for corruption to fix and it mostly just adds training
+noise. So corruption's effect here is OMP-variant-specific, as hypothesized — but the
+dominant OMP-specific effect, for the variants with the richest multi-atom decision surface
+(s=1 grad-dict and coupled s=2), was repetition collapse, not graceful error recovery.
+
+### Contingency diagnostic: index error vs. weight error (`track_c1_gen_corr`)
+
+Per `plan3.md`'s stated trigger ("if `track_d0_gen_corr` ... still trails
+`baseline_gen_corr`"), only `track_c1_gen_corr` actually qualifies — `track_d0_gen_corr` and
+`track_c3_gen_corr`'s apparent leads over `baseline_gen_corr` are the repetition artifact
+above, not a real gap to decompose. Ran it anyway on `track_c1_gen_corr`: computed the true
+per-level, per-slot mean weight ᾱ_k over the held-out validation set, substituted it for the
+model's own predicted `alpha` at generation time (support/index predictions unchanged), and
+re-scored.
+
+Result: Gen. PPL dropped to **9.92**, entropy collapsed to **0.94** — far worse than any
+other result in this document, with samples like *"...inside inside inside inside inside
+inside inside inside perfect inside perfect perfect perfect perfect..."*. Per `plan3.md`'s
+literal decision rule ("if it changes a lot, the weight head is the bottleneck"), this swing
+is enormous, so the rule would say the weight head is the bottleneck. But given the
+repetition-collapse pattern already established above, the right reading isn't that the
+index head is fine and the weight head is broken — it's that **flattening `alpha` to a
+position-independent constant destroys real, necessary, position-varying information**,
+causing an even more severe version of the same degenerate mode, with the same confound
+(extreme repetition scores artificially low Gen. PPL). This diagnostic doesn't cleanly
+separate index error from weight error the way it was designed to; what it does show
+plainly is that the alpha head is load-bearing, not a safe target for a future
+simplification (e.g. B1's originally-considered pseudoinverse-only recovery).
+
+### Revised bottom line
+
+Conditioning corruption, as specified, did not close the free-running generation-quality
+gap identified in §3. One variant (`track_c1_gen_corr`) improved modestly and genuinely;
+two others (`track_d0_gen_corr`, `track_c3_gen_corr`) only *appeared* to improve, via a
+repetition-collapse mode that a PPL-only read would have missed entirely — this document's
+own practice of checking entropy and the raw text, not just the headline number, is what
+caught it. `baseline_gen`, uncorrupted, remains the clearly best free-running generator of
+everything tried in this document so far.
+
+Raw results: `phase2_eval_genppl_results.json` in the scratchpad (now 9 variants).
