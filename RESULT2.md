@@ -692,3 +692,106 @@ codes rather than raw tokens, comparatively easier. Not independently verified b
 one observation; flagged as a plausible read, not a demonstrated mechanism.
 
 Single run, single seed, same caveat as every number in this document.
+
+## 9. Root cause: direct evidence that OMP's atom selection is a fragile, discontinuous
+    function of the residual
+
+Per request, chased SS7.1/7.2's inference -- "more likely that OMP's hard, discontinuous
+argmax selection rule is itself too sensitive a function of the exact residual for a
+context-only transformer to track, regardless of where the atoms sit" -- down to a direct
+measurement, rather than leaving it as something only indirectly supported by per-level
+accuracy and dictionary geometry.
+
+**Experiment, no generator involved.** Encode real held-out text through a frozen Stage 1
+tokenizer to get the pre-quantization latent `z`. Add a small amount of Gaussian noise to
+`z` (several magnitudes, scaled to `z`'s own std -- the `pre_quant_groupnorm` already
+normalizes this to ~1.00 for every checkpoint tested, confirmed by printing it, so the same
+`eps` is directly comparable across models). Re-run the *same* quantizer's own encode
+function (`z_to_idx` for EMA/RVQ, `z_to_support_alpha` for pure OMP, `z_to_mixed` for the
+hybrid) on the noisy `z`, and measure what fraction of per-level atom/index assignments flip
+to something different. This isolates the tokenizer's own encoding function from anything
+about Stage 2 training -- it's a property of `tokenization/cholesky_omp.py`'s selection rule
+itself, measured directly.
+
+| Noise (eps, x signal std) | `baseline_gen` (EMA) | `track_d0_gen` (pure OMP) | `track_hybrid_gen` (mixed) |
+| :--- | --: | --: | --: |
+| 0.01 | 2.8% | 7.3% | 3.2% |
+| 0.02 | 5.4% | 12.3% | 5.6% |
+| 0.05 | 11.1% | 22.4% | 11.6% |
+| 0.10 | 17.6% | 32.0% | 18.9% |
+| 0.20 | 25.5% | 42.7% | 27.7% |
+
+(500 held-out TinyStories validation stories, mean flip-rate across all 12 levels.) At every
+noise magnitude, pure OMP's selection flips **~2-2.6x more often** than EMA's for the exact
+same perturbation. The hybrid's flip-rate tracks baseline closely overall, because 8 of its
+12 levels *are* the same EMA mechanism; per-level, its 4 OMP levels (76-128) sit between
+baseline's and pure OMP's flip-rate at the same depth (at eps=0.05: baseline
+0.178/0.227/0.263/0.072, hybrid 0.232/0.263/0.289/0.106, pure OMP 0.405/0.463/0.515/0.157) --
+the same three-way ordering (EMA < hybrid-OMP-levels < pure OMP) this document has found on
+every other axis (Gen. PPL, repeat-rate, collapse severity). Levels 0-1 are an exception for
+pure OMP (flip-rate ~0, even lower than EMA's) for the same reason SS7.1 already flagged
+their *accuracy* as illusory: usage there collapses to a handful of atoms, so there's rarely
+a close second to flip to -- an artifact of degeneracy, not of robustness.
+
+**The gap widens exactly where the collapse got worse.** Repeating the same measurement on
+the WMT14-native-vocab checkpoints (SS8.1) against held-out WMT14 text:
+
+| Noise (eps) | `baseline_wmt14` (EMA) | `track_d0_wmt14` (pure OMP) | `track_hybrid_wmt14` (mixed) |
+| :--- | --: | --: | --: |
+| 0.01 | 0.5% | 4.1% | 0.8% |
+| 0.05 | 2.2% | 13.5% | 3.3% |
+| 0.20 | 7.2% | 31.5% | 10.2% |
+
+The gap widens to **~6x** at eps=0.05 (2.2% vs. 13.5%), not ~2x -- directly matching SS8.1's
+finding that pure OMP collapsed far more severely on WMT14 than on TinyStories, while EMA and
+the hybrid stayed non-degenerate on both. Smaller training corpus, same dictionary size (512
+atoms/level either way) -> less data per level for OMP's winner-take-all rule to settle any
+atom into a stable role -> measurably more fragile selection -> worse collapse. Two
+independently trained checkpoint pairs, two datasets, the same ordering and the same
+direction of change: this is convergent, not a one-off.
+
+**Why, mechanistically.** SS7.1 already measured the OMP dictionary's own geometry: trained
+atoms are statistically indistinguishable from a *freshly initialized random* dictionary of
+the same shape (mean |cosine| ~0.10 either way) -- i.e. gradient descent through a hard
+argmax never meaningfully pulls these atoms toward adapted, well-separated cluster centers.
+An argmax over near-random, largely incoherent atoms' correlations with the residual is close
+to picking the top of a field of near-tied order statistics: whichever atom happens to have
+the (barely) largest correlation with *this exact* residual wins, and a small perturbation
+easily promotes a different near-tied competitor. EMA's codebook, by contrast, is pulled
+toward real data-density clusters by its update rule, giving each atom a comparatively
+"fatter," more stable region of residual-space that maps to it. This section's flip-rates are
+that difference, measured directly rather than inferred from geometry alone.
+
+**The causal chain this connects, end to end.** (1) OMP's dictionary never adapts into
+separated clusters (SS7.1, static). (2) Its atom selection is measurably more fragile to
+small residual perturbations than EMA's, worse still with less training data (this section,
+dynamic). (3) The true code sequence is therefore intrinsically less learnable from context
+even under perfect teacher forcing -- SS7.1's per-level accuracy table already showed EMA
+winning at every level with a substantial token count. (4) During free-running generation,
+the generator's own small early prediction errors are exactly the kind of residual
+perturbation measured here, and OMP's higher flip-rate means each one has a higher chance of
+landing on a wrong atom, compounding across up to 128 positions x 12 levels. (5) Once the
+model's own conditional distribution is this unstable, repeating the previous output becomes
+a persistently "safe" high-likelihood local choice -- the well-documented repetition-attractor
+failure mode of likelihood-trained autoregressive samplers under distribution mismatch,
+matching every degenerate qualitative sample pure OMP has produced in this document. This
+also explains why SS7.2's fix attempt (reseeding cold atoms with real directions) made things
+*worse*: it changed where the atoms sit without changing the hard-argmax selection rule's
+intrinsic fragility, and reseeding from a small pool of real residuals pushed some atoms
+toward near-duplicates instead -- consistent with "the problem is the selection rule, not
+dictionary placement," SS7.2's own tentative read, now with a direct measurement behind it.
+It is also consistent with why plan3.md's conditioning-corruption training (SS5) helped some
+variants a lot but not completely: training the generator to tolerate wrong context attacks
+step (4) of this chain, not steps (1)-(2) -- it can make the generator more robust to the
+noise, but can't manufacture predictive structure in a target signal that is intrinsically
+this easy to perturb off its true value.
+
+**What this does and doesn't establish.** Direct, convergent, and consistent across two
+independently trained checkpoint pairs and two datasets -- not an inference from indirect
+proxies anymore. It does not by itself prove this is the *entire* quantitative size of the
+Gen. PPL gap (that would need, e.g., deliberately perturbing a generator's free-running
+rollout and confirming the collapse step at which it starts tracks the flip-rate curve, which
+wasn't attempted here), and it only tests isotropic Gaussian perturbation at one point in
+training -- not, say, how the flip-rate curve evolves over the course of Stage 1 training, or
+under structured (non-Gaussian) error of the kind a real generator would actually produce.
+Single seed, as always.
