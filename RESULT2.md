@@ -627,3 +627,68 @@ collapse to a repeating loop, not just elevated Gen. PPL -- even though it conti
 the best teacher-forced numbers of the three, the same qualitative pattern as the rest of
 this document, sharpened. Single run, single seed, confounded by the shared vocabulary: a
 lead for a follow-up with a WMT14-native BPE vocab, not a settled result.
+
+### 8.1 Correction: trained a real WMT14-native BPE vocab, removing the SS8 confound --
+    re-measured
+
+Per request, acted on SS8's own flagged caveat: trained an actual WMT14-native byte-level
+BPE vocab (same format as `BPETokenizer` expects -- verified against
+`artifacts/tinystories/bpe_vocab_8192.pickle`'s exact id layout: 0/1 reserved for the two
+special tokens, 2-257 the 256 raw bytes, 258+ merges in creation order) on all 3,003
+sentences of `data/wmt14/reference_translations.pickle`, stopping only if the next merge's
+frequency had dropped below 2; it didn't, so it trained the full 8,192 entries (7,934
+merges). Checked before using it for anything: it round-trips WMT14 text exactly, and
+segments a 20-sentence held-out sample into 4.48 chars/token vs. 3.17 chars/token for the
+old (TinyStories) vocab on the *same* sentences -- confirms the old vocab really was
+over-fragmenting WMT14 text, consistent with SS8's "garbled sub-word fragments" samples.
+
+Fixing the pipeline to actually use it surfaced a second bug, not just a missing asset:
+`load_pre_tokenizer()` in `phase2_train.py` is also imported by `phase2_train_hybrid.py` and
+(transitively) `phase2_eval_genppl_wmt14.py`, both of which swap in a dummy `sys.argv` to
+import it safely -- which freezes `phase2_train.py`'s own `DATASET` global at `"tinystories"`
+inside that function forever, regardless of which dataset the *importing* script is
+actually running on. Simply pointing `load_pre_tokenizer()` at `artifacts/{DATASET}/` would
+have silently kept loading the TinyStories vocab for the hybrid Stage 2 trainer and the
+WMT14 eval script specifically -- the exact two places SS8's numbers came from. Fixed by
+giving `load_pre_tokenizer()` an explicit `dataset=` override parameter and passing it
+explicitly at both call sites; verified with a direct smoke test of each (confirmed 15 BPE
+tokens for a fixed test sentence under the new vocab via all three entry points --
+`phase1_train.py`, `phase2_train.py`, and `phase2_train_hybrid.py` -- before trusting any
+retrain).
+
+Retrained all three Stage 1 checkpoints and all three Stage 2 generators from scratch under
+the native vocab (identical recipe otherwise: 3,000 steps each, seed 0), then re-ran
+free-running Gen. PPL:
+
+| Variant | Stage 1 token acc. (old vocab -> native) | Stage 2 code acc. (old -> native) | Stage 2 rel-MSE (old -> native) | Gen. PPL (old -> native) | Entropy H (old -> native) | word-repeat (old -> native) |
+| :--- | --: | --: | --: | --: | --: | --: |
+| `baseline_gen_wmt14` | 77.99% -> 59.22% | 76.0% -> 83.5% | 0.576 -> 0.512 | 4,022 -> 4,951 | 4.067 -> 4.077 | 10.2% -> 5.6% |
+| `track_d0_gen_wmt14` (pure OMP) | 86.04% -> 68.06% | 69.0% -> 76.8% | 0.244 -> 0.188 | 6.05 -> 5.95 | 1.129 -> 1.003 | 1.2% -> **42.9%** |
+| `track_hybrid_gen_wmt14` | 82.90% -> 63.51% | 73.1% -> 80.5% | 0.585 -> 0.536 | 6,123 -> 8,078 | 4.154 -> 4.184 | 4.8% -> 3.2% |
+
+**Reading the correction.** Removing the confound didn't flip SS8's conclusion -- it made
+the evidence for it cleaner. `track_d0_gen_wmt14` still collapses into a degenerate loop
+under the native vocab too (`' willection willectionectionersersersers Google adectionection
+will willectionection"..\'.?.".".".".".".".".".".".".".".".".".".".".".".".".".".".".".".".".'`
+-- entropy 1.003, even lower than before), but this time the word-repeat-rate metric
+correctly flags it: 42.9%, landing right in this document's own SS5-established 43-52%
+collapse band, instead of the misleadingly low 1.2% SS8 reported -- that 1.2% was an
+artifact of the old vocab's degenerate output having almost no whitespace for the metric to
+split on, not a property of the collapse itself. `baseline_gen_wmt14` and
+`track_hybrid_gen_wmt14` remain non-degenerate under the native vocab (entropy 4.08/4.18,
+repeat-rate 5.6%/3.2%, both comfortably outside the collapse band) but their Gen. PPL got
+*worse*, not better, now that the text is segmented correctly (4,022->4,951, 6,123->8,078) --
+a reminder that SS8's original absolute numbers were never trustworthy in either direction,
+confound or no confound; only the *shape* of the result (pure OMP's uniquely severe collapse
+under this distribution shift, while reconstruction-side metrics keep favoring it) was ever
+the finding worth taking away.
+
+Stage 1 token accuracy dropped for all three under the native vocab (77-86% -> 59-68%) while
+Stage 2 code accuracy and rel-MSE both improved for all three (e.g. `track_d0`: 69.0%->76.8%
+code acc., 0.244->0.188 rel-MSE) -- plausibly because the native vocab's tokens carry more
+information each (4.48 vs. 3.17 chars/token), making the Stage 1 token-identity task itself
+harder while making the Stage 2 next-code-prediction task, built on top of Stage 1's own
+codes rather than raw tokens, comparatively easier. Not independently verified beyond this
+one observation; flagged as a plausible read, not a demonstrated mechanism.
+
+Single run, single seed, same caveat as every number in this document.
