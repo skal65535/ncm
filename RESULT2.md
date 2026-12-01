@@ -567,3 +567,63 @@ acc. 16.0% -> 18.1%, rel-MSE 0.692 -> 0.651). But two things changed enough to f
 
 Single seed throughout, same caveat as every number in this document: a ranking that moves
 this much on one bug fix is a hint, not a settled ordering, until re-run on a second seed.
+
+## 8. Generalization check: does the EMA > hybrid > pure-OMP free-running ranking survive a
+    different training text, or is it a TinyStories artifact?
+
+Per request, pushed the question further: retrain and re-evaluate the plain-EMA baseline,
+the pure gradient-trained OMP dictionary, and the SS7.3 hybrid from scratch on a different
+text distribution -- WMT14 English reference translations (2,403 train / 600 val sentences)
+instead of TinyStories (2,000/2,000 stories) -- using the exact same recipe throughout (3,000
+Stage 1 steps, 3,000 Stage 2 steps, free-running Gen. PPL against the same gpt2 (124M)
+reference model, 256 samples, seed 0): only the text changed.
+
+**A confound, found before trusting any number from this.** `load_pre_tokenizer()` in both
+`phase1_train.py` (lines 37, 75-78) and `phase2_train.py` (lines 44, 105-109) reads
+`CKPT_DIR = artifacts/tinystories` unconditionally -- verified by reading both files; neither
+is gated on `DATASET`. So the BPE vocabulary and merges used to segment WMT14 text into
+tokens, and to decode generated codes back into text, are the ones trained on TinyStories,
+not a WMT14-native vocabulary. This is not a clean "does the architecture ranking generalize
+to a new domain" test -- it's a domain-shift test confounded by a vocabulary mismatch on top
+of it. Training a WMT14 BPE vocab was out of scope for this check; treat everything below as
+a caveated lead, not a settled generalization result.
+
+| Variant | Stage 1 token acc. | Stage 2 code acc. | Stage 2 rel-MSE | Gen. PPL | Entropy H | word-repeat |
+| :--- | --: | --: | --: | --: | --: | --: |
+| `baseline_gen_wmt14` (EMA) | 77.99% | 76.0% | 0.576 | 4,022 | 4.067 | 10.2% |
+| `track_d0_gen_wmt14` (pure OMP, s=1) | 86.04% | 69.0% | 0.244 | **6.05** | **1.129** | 1.2% |
+| `track_hybrid_gen_wmt14` (EMA 0-7, OMP 8-11) | 82.90% | 73.1% | 0.585 | 6,123 | 4.154 | 4.8% |
+| *(for reference, same three on TinyStories, SS7.1/7.5)* | | | | | | |
+| `baseline_gen` | 87.4% | 36.8% | 0.674 | 1,119 | 4.109 | 15-17% |
+| `track_d0_gen` (pure OMP, s=1) | 92.6% | 21.4% | 0.661 | 4,960 | 4.057 | 10.5% |
+| `track_hybrid_gen` | 89.61% | 29.5% | 0.733 | 1,841 | 4.232 | 17.0% |
+
+**Don't read `track_d0_gen_wmt14`'s Gen. PPL of 6.05 as "pure OMP wins here."** All 5 sampled
+texts are near-identical degenerate loops, e.g. `'? onto?????????airs????????????????.?.........
+"."."."."."."."."."."."."."."..."."."..".".".".".".."."."."..".".".".".".".".".."...'` --
+mean unigram entropy 1.129, far below even this document's own collapse signature (SS7.4:
+"entropy ... not the <3.0 collapse signature"). A reference LM assigns a repeated token
+near-zero surprisal once it has seen it a few times in the same sample, so collapsing to a
+two-token loop *is* a near-guaranteed way to post a low Gen. PPL under this metric -- the
+exact blind spot SS5 built the entropy/repeat-rate checks to catch, now showing up more
+severely, out of domain. The word-repeat-rate (1.2%) looks equally reassuring but is also
+misleading here for an unrelated reason: it splits on whitespace, and this degenerate output
+has almost no whitespace (`?` and `.` run together with no space between most repeats), so
+the metric structurally can't see the repetition it would flag in ordinary text.
+`baseline_gen_wmt14` and `track_hybrid_gen_wmt14` keep healthy entropy (4.067, 4.154) and are
+not degenerate, but their samples are heavily garbled sub-word fragments
+(`'Inestititle no the she the and6istcom centourour invest investateuoyenateate...'`), far
+less word-like than either variant's TinyStories output -- consistent with, though not proof
+of, the vocabulary-mismatch caveat above rather than a clean architecture signal.
+
+**What this does and doesn't show.** It doesn't cleanly answer the generalization question,
+given the shared-vocabulary confound. What it's at least consistent with: every Stage
+1/Stage 2 teacher-forced number is *better* on WMT14 than the same variant's TinyStories
+number (e.g. `track_d0`: 21.4%->69.0% code acc., 0.661->0.244 rel-MSE), while free-running
+quality is worse for all three -- another instance of this document's running theme that
+teacher-forced metrics don't predict free-running behavior. And pure OMP's failure mode under
+this distribution shift is categorically more severe than EMA's or the hybrid's -- total
+collapse to a repeating loop, not just elevated Gen. PPL -- even though it continues to post
+the best teacher-forced numbers of the three, the same qualitative pattern as the rest of
+this document, sharpened. Single run, single seed, confounded by the shared vocabulary: a
+lead for a follow-up with a WMT14-native BPE vocab, not a settled result.
