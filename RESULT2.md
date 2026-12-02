@@ -894,6 +894,18 @@ selection-fragility -> collapse causal chain. One number moved enough to matter 
 entropy + repeat-rate together) still earns its keep. Single seed throughout, same caveat as
 every number in this document.
 
+**`track_hybrid_l11` (SS7.4: EMA levels 0-10, OMP restricted to level 11 only -- the
+theoretically safest placement, deepest/most-data-rich, no downstream cascade risk) wasn't
+among the retrains above -- closing that gap too.** Old (post-SS7.5, pre-this-fix) -> new,
+same 3000 steps/seed: Stage 1 token acc. 88.41% -> 91.47%, Stage 2 code acc. 33.6% -> 38.93%,
+rel-MSE 0.777 -> 0.740 (best of any hybrid variant), Gen. PPL 1,498 -> 1,576, repeat 15.3% ->
+15.1%. Every teacher-forced number improved under the fix, but Gen. PPL got slightly *worse*,
+not better -- and it's now slightly worse than the fixed plain `track_hybrid_gen`'s 1,534 too.
+Restricting OMP to its single safest placement doesn't get free-running generation any closer
+to `baseline`'s 1,119; if anything it moved a little the wrong way. One more instance of this
+document's own recurring pattern: Stage 1/2 teacher-forced improvement doesn't reliably
+predict free-running quality.
+
 ### 9.2 Closing two things SS9/SS9.1 left open: isolating per-level fragility from cascade,
     and what the WMT14 repeat-rate jump actually looks like
 
