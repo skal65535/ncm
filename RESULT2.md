@@ -1694,3 +1694,87 @@ keeping it only where SS17 found the remaining flatness gap to be smallest (leve
 levels the way `control_b0a`'s was; that would need the same zero-retrain diagnostic SS17 ran,
 not done here. Single-seed Gen. PPL differences this close (1,123 vs. 1,119) should not be
 read as "fully closes the gap" without a multi-seed check -- a natural next step, not yet run.
+
+**§18.1: zero-retrain flip-rate check -- signed selection does not eliminate the L7->L8
+cliff, it modestly lowers flip-rate within the OMP-kind levels themselves.** Per an
+independent review's follow-up question: does `signed=True` on levels 8-11 actually close
+SS9.1's flip-rate cliff (level 7's 0.076 jumping to level 8's 0.237), or did §18's Gen. PPL
+win come from somewhere else? Reused `root_cause_flip_sensitivity.py`'s own functions
+unmodified (new output file, so SS9.1's own source JSON was never touched) to re-run the same
+eps=0.05 noise-injection check on `track_hybrid_signed`'s frozen Stage 1 checkpoint:
+
+| Level (size) | 7 (64, ema) | 8 (76, omp) | 9 (92, omp) | 10 (108, omp) | 11 (128, omp) |
+| :--- | --: | --: | --: | --: | --: |
+| `baseline` (EMA) | 0.107 | 0.178 | 0.227 | 0.263 | 0.072 |
+| `track_hybrid` (`abs()` OMP) | 0.076 | 0.237 | 0.294 | 0.357 | 0.126 |
+| `track_hybrid_signed` (signed OMP) | 0.075 | 0.224 | 0.283 | 0.339 | 0.103 |
+
+**The cliff itself is essentially unchanged** -- level 7 to level 8 is a ~3.1x jump under
+`abs()` (0.237/0.076) and a ~3.0x jump under signed (0.224/0.075), not meaningfully smaller.
+What signed selection does instead is a smaller, consistent reduction *within* the OMP-kind
+levels themselves: 3.7-5.5% relative at levels 8-10, and a larger 18.3% at level 11 (0.126 ->
+0.103) -- narrowing (not closing) the gap to `baseline`'s own matched-level flip-rate (e.g.
+level 11: 1.75x `baseline` under `abs()`, 1.43x under signed). This means §18's large Gen. PPL
+win (1,534 -> 1,123) is *not* explained by signed selection removing the structural EMA/OMP
+discontinuity `track_hybrid`'s own architecture creates at the handoff point -- that
+discontinuity is a property of switching mechanisms, present either way. It's better
+explained by the combination of (a) the modest flip-rate reduction measured here and (b) SS17's
+separately-measured, likely larger effect: signed selection's code distribution at these
+specific levels is less flattened than `control_b0a`'s own all-OMP run was (not independently
+re-verified here -- SS17's own diagnostic, not re-run on this checkpoint). Doesn't overturn
+§18's headline result; refines the mechanism behind it away from the cliff-elimination framing
+toward a smaller, more distributed set of improvements.
+
+---
+
+## 19. WMT14 check on `track_hybrid_signed`: §18's near-parity result does not generalize --
+Gen. PPL gets slightly worse, not better
+
+Per an independent review's suggested validation step: does `track_hybrid_signed`'s
+TinyStories win (§18, 98.8% log-gap closed) replicate on WMT14, the way §16's s=1 signed-OMP
+fix (`control_b0a`) at least partially did (§15: Gen. PPL 5.95 -> 1,158, though with a
+different, still-universal punctuation-degeneracy failure mode)? Same recipe as every other
+WMT14 variant in this document: `phase1_train.py track_hybrid_signed 3000 0 0.0 wmt14` ->
+`phase2_train_hybrid.py 3000 0 track_hybrid_signed wmt14` -> 256-sample Gen. PPL eval (new
+script merging into the existing `phase2_eval_genppl_wmt14_results.json` rather than
+re-running/overwriting the already-cited `baseline`/`track_d0`/`track_hybrid` WMT14 numbers).
+
+| Variant | Stage1 token acc. | Stage2 code acc. | Stage2 rel-MSE | Gen. PPL | Entropy H | word-repeat |
+| :--- | --: | --: | --: | --: | --: | --: |
+| `baseline_gen_wmt14` (EMA) | -- | -- | -- | 4,951 | 4.077 | 5.6% |
+| `track_d0_gen_wmt14` (pure OMP, s=1) | -- | -- | -- | 5.95 | 1.003 | 42.9% |
+| `track_hybrid_gen_wmt14` (EMA 0-7, `abs()` OMP 8-11) | 69.49% | 77.07% | 0.541 | 7,758 | 4.198 | 13.5% |
+| `track_hybrid_signed_gen_wmt14` (EMA 0-7, signed OMP 8-11) | 68.69% | 78.08% | 0.544 | **8,281** | 4.346 | 11.3% |
+
+**It's slightly worse, not better: 8,281 vs. 7,758 (+6.7% Gen. PPL), -14.5% on the log-gap
+scale (moving away from `baseline_gen_wmt14`, not toward it)** -- the opposite direction from
+every TinyStories result in §16-18. Teacher-forced Stage 2 numbers are, yet again, not
+predictive either way (code acc. improves 77.07% -> 78.08%, rel-MSE is statistically flat
+0.541 -> 0.544) despite the free-running regression.
+
+**Ruled out first: this is not §15's punctuation-collapse failure mode reappearing.** §15
+found `control_b0a_wmt14_gen` (all-OMP, signed, s=1) was *more* character-repetitive than even
+`track_d0_gen_wmt14`'s total collapse (char-repeat 0.275, 100% of samples over a 0.15
+threshold) despite looking Gen.PPL/entropy-healthy. Ran the same char-repeat/punctuation-
+fraction diagnostic fresh on both hybrid variants here (neither had been checked with it
+before): `track_hybrid_gen_wmt14` mean char-repeat 0.067, `track_hybrid_signed_gen_wmt14`
+0.057 -- both far below SS15's 0.15 danger threshold, 0% of samples over it either way, and
+signed is if anything *slightly* less character-repetitive than `abs()` here, not more. The
+hybrid architecture's EMA-owned coarse levels (0-7) appear to protect against the specific
+degenerate mode SS15 found in the all-OMP variant, regardless of `signed`. Both decoded
+samples are similarly ungrammatical word-salad (`'al. own flavour peoplesax provide
+initiative...'` vs. `'TheThe in provideting animal make a ahead its of tem attack event,,...'`)
+-- a real, non-degenerate difference in quality, not one failure mode masquerading as another.
+
+**What this does and doesn't establish.** Single checkpoint, single seed. `track_hybrid`
+itself (unsigned) was already WMT14's weakest-performing non-collapsed variant relative to
+`baseline_gen_wmt14` in this document (7,758 vs. 4,951, 1.57x) even before adding `signed`;
+this result adds to, rather than reverses, that existing gap. Doesn't establish *why* the
+TinyStories win doesn't transfer -- one plausible, untested hypothesis: SS17's rate-
+distortion mechanism (unit-sphere selection flattening the code distribution, costliest at the
+least-conditioned positions) may interact differently with WMT14's own higher-entropy text
+distribution, where even EMA's coarse levels carry less "free" predictive signal than they do
+on TinyStories' more templated sentences -- not tested here. Reinforces this document's
+running caveat (SS8, SS15) that a fix validated on TinyStories should not be assumed to
+transfer to a higher-entropy domain without checking directly, which is exactly what this
+section did.
