@@ -167,16 +167,16 @@ The ten-variant picture in Table~\ref{tab:stage2} raises an obvious question: is
 \centering
 \caption{Decomposing OMP's selection-rule fix and its combination with hybrid level placement (TinyStories, $N=256$).}
 \label{tab:fix}
-\small
-\begin{tabular}{lrrrrr}
+\scriptsize
+\begin{tabular}{llrrrrr}
 \toprule
-Variant & Stage 1 tok.\ acc. & TF rel-MSE & Gen.\ PPL $\downarrow$ & Entropy $H$ & Log-gap closed \\
+Variant & Mechanism & Tok.\ acc. & TF rel-MSE & Gen.\ PPL $\downarrow$ & $H$ & Log-gap \\
 \midrule
-\texttt{baseline\_gen} (EMA)               & 87.4\% & 0.674 & \textbf{1,119} & 4.11 & 100\% \\
-\texttt{track\_d0\_gen} (OMP, \texttt{abs()}) & 92.6\% & 0.661 & 4,960 & 4.06 & 0\% \\
-\texttt{control\_b0a\_gen} (OMP, signed)    & 92.8\% & 0.767 & 1,802 & 4.39 & 68.0\% \\
-\texttt{track\_hybrid\_gen} (EMA 0--7, \texttt{abs()} OMP 8--11) & 93.0\% & 0.737 & 1,534 & 4.19 & -- \\
-\texttt{track\_hybrid\_signed\_gen} (EMA 0--7, signed OMP 8--11) & 93.0\% & 0.699 & \textbf{1,123} & 4.15 & 98.8\%$^\dagger$ \\
+\texttt{baseline\_gen}        & EMA, all 12                & 87.4\% & 0.674 & \textbf{1,119} & 4.11 & 100\% \\
+\texttt{track\_d0\_gen}       & OMP \texttt{abs()}, all 12  & 92.6\% & 0.661 & 4,960 & 4.06 & 0\% \\
+\texttt{control\_b0a\_gen}    & OMP signed, all 12          & 92.8\% & 0.767 & 1,802 & 4.39 & 68.0\% \\
+\texttt{track\_hybrid\_gen}   & EMA(0--7)+\texttt{abs()}(8--11)  & 93.0\% & 0.737 & 1,534 & 4.19 & -- \\
+\texttt{track\_hybrid\_signed\_gen} & EMA(0--7)+signed(8--11)   & 93.0\% & 0.699 & \textbf{1,123} & 4.15 & 98.8\%$^\dagger$ \\
 \bottomrule
 \end{tabular}
 
