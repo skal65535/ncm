@@ -1199,3 +1199,66 @@ near-arbitrary unit directions in Control B0a/B/`track_d0`'s S^63, whereas Contr
 near-zero atoms -- consistent with B0a/control_b's own lower Stage 2 code accuracy (~20-22%)
 vs. Control A/baseline's (~35-37%) despite *higher* Stage 1 accuracy. Neither hypothesis is
 tested here; both are cheap (no retrain) diagnostics for next.
+
+---
+
+## 13. Zero-retrain diagnostics on `control_b0a`: wrong support selection, not alpha
+misprediction, explains the remaining gap -- and it isn't concentrated on low-residual
+positions
+
+Two cheap (no retrain -- re-running forward passes on the existing `control_b0a` Stage 1 +
+Stage 2 checkpoints only) diagnostics testing SS12's two open hypotheses for the remaining
+~32% log-gap between `control_b0a_gen` (1,802) and `baseline_gen` (1,119).
+
+**Diagnostic 1: rel-MSE split.** One teacher-forced forward pass (true `ncm_input`, generator's
+real predicted support logits + alpha); only the final per-level reconstruction recipe is
+swapped between the generator's own prediction and the oracle value, one variable at a time:
+
+| Reconstruction recipe | rel-MSE | gap above floor |
+| :--- | --: | --: |
+| both true (`idx_true`, `alpha_true`) -- Stage 1 tokenizer's own reconstruction floor | 0.4905 | -- (floor) |
+| true support, predicted alpha | 0.5070 | +0.017 |
+| predicted support, oracle alpha for that (possibly wrong) support | 0.6156 | +0.125 |
+| both predicted (= `control_b0a_gen`'s actual reported 0.767) | 0.7673 | +0.277 |
+
+Swapping in the *true* support while keeping the generator's own predicted alpha lands almost
+exactly on the tokenizer's own reconstruction floor (+0.017) -- alpha misprediction contributes
+very little. Swapping in the *oracle* alpha for whichever support the generator actually
+predicted, while keeping its (often wrong) support choice, only recovers partway (+0.125) --
+support/selection error dominates, by roughly 7x. This **refutes the "unconditioned alpha
+head" hypothesis as the dominant mechanism** (it's real but minor) and points at support
+selection itself: picking the right one of 512 directions on S^63 is intrinsically harder for
+this Stage 2 sequence model than Control A/`baseline`'s Euclidean argmin, whose Stage 2 code
+accuracy (~35-37%) is nearly double `control_b0a_gen`'s (20.6%). (The two partial gaps,
+0.017 + 0.125 = 0.142, don't sum to the full gap of 0.277 -- the two error sources compound
+more than additively when both are wrong at once.)
+
+**Diagnostic 2: residual-norm quartile buckets.** Bucketing every (level, position) pair by
+its own level's residual-norm quartile (`||u_k||`, thresholds computed per level since
+absolute scale varies enormously across the 12 levels, then pooled -- 1,282,000 instances in
+the held-out val set):
+
+| Quartile (by `||u_k||`) | Support accuracy | Mean \|alpha error\| | % alpha_true<0 | % alpha_pred<0 |
+| :--- | --: | --: | --: | --: |
+| Q1 (lowest residual) | 20.6% | 0.264 | 0.00% | 0.00% |
+| Q2 | 19.2% | 0.255 | 0.00% | 0.00% |
+| Q3 | 20.3% | 0.257 | 0.00% | 0.00% |
+| Q4 (highest residual) | 22.3% | 0.320 | 0.00% | 0.00% |
+
+This does **not** support the "small-residual positions forced onto an arbitrary unit
+direction" hypothesis in its simple form -- support accuracy is nearly flat across quartiles
+(19-22%), not dramatically worse for low-residual positions than high-residual ones. The
+negative-alpha fraction is 0.00% in every quartile, for both the true and predicted alpha --
+confirming, as the earlier standalone audit already found for the full Control B, that signed-
+correlation argmax at s=1 makes a negative selected-atom alpha essentially impossible by
+construction (some atom among 512 will always correlate positively with any nonzero
+direction). The ~20% support-accuracy ceiling looks like an intrinsic property of the 512-way
+unit-sphere classification task itself, not a residual-magnitude-dependent effect.
+
+**What this does and doesn't establish.** Single checkpoint (`control_b0a`), single seed,
+held-out val set only. Rules out the unconditioned-alpha-head explanation as the *dominant*
+mechanism (real but small) and the simple small-residual story as stated; doesn't identify
+what actually makes 512-way signed-correlation selection harder to learn than Euclidean
+argmin. A natural follow-up not run here: a per-*level* (not per-quartile) accuracy/entropy
+breakdown -- the quartile buckets above are normalized per level by construction, which would
+hide a level-structural effect (e.g. coarse vs. fine levels) rather than a magnitude effect.
