@@ -268,3 +268,85 @@ def test_hybrid_accepts_per_level_decay_list_and_single_level_ncm_input():
     mixed = vq1.z_to_mixed(torch.randn(2, 4, 8))
     ncm_in = vq1.mixed_to_ncm_input(mixed)
     assert ncm_in.shape == (2, 0, 8)
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="requires MPS")
+def test_non_divisible_levels_work_on_mps_and_match_cpu():
+    """XSum levels [4, 6, 10, 14, 20, 26, 32, 40, 48] have non-divisible ratios (e.g. 48 -> 20)
+    where PyTorch's MPS adaptive_avg_pool1d raises RuntimeError unless handled safely."""
+    from models.quant import MultiscaleCholeskyOMPQuantizer, MultiscaleResidualVectorQuantizer
+
+    levels = [4, 6, 10, 14, 20, 26, 32, 40, 48]
+    B, L, D, V = 2, 48, 16, 32
+    torch.manual_seed(42)
+    z_cpu = torch.randn(B, L, D)
+
+    # 1. MultiscaleResidualVectorQuantizer (EMA baseline)
+    rvq_cpu = MultiscaleResidualVectorQuantizer(
+        vqvae_vocab_size=[V] * len(levels), embed_dim=D, levels=_manual_levels(levels),
+    ).eval()
+    rvq_mps = MultiscaleResidualVectorQuantizer(
+        vqvae_vocab_size=[V] * len(levels), embed_dim=D, levels=_manual_levels(levels),
+    ).eval()
+    rvq_mps.load_state_dict(rvq_cpu.state_dict())
+    rvq_mps.to("mps")
+
+    with torch.no_grad():
+        idx_cpu, zhats_cpu, zlevels_cpu = rvq_cpu.z_to_idx(z_cpu, return_zhats=True, return_zlevels=True)
+        ncm_cpu = rvq_cpu.idx_to_ncm_input(idx_cpu)
+        idx_mps, zhats_mps, zlevels_mps = rvq_mps.z_to_idx(z_cpu.to("mps"), return_zhats=True, return_zlevels=True)
+        ncm_mps = rvq_mps.idx_to_ncm_input(idx_mps)
+        z_hat_step = torch.zeros(B, L, D, device="mps")
+        _, next_step_mps = rvq_mps.get_next_autoregressive_input(
+            0, z_hat_step, rvq_mps.embeddings[0](idx_mps[:, :levels[0]])
+        )
+
+    assert torch.equal(idx_cpu, idx_mps.cpu())
+    assert torch.allclose(ncm_cpu, ncm_mps.cpu(), atol=1e-4, rtol=1e-4)
+    assert torch.allclose(zlevels_cpu[4], zlevels_mps[4].cpu(), atol=1e-4, rtol=1e-4)
+    assert next_step_mps.shape == (B, levels[1], D)
+
+    z_mps_grad = z_cpu.to("mps").detach().requires_grad_(True)
+    z_hat_mps, vq_loss_mps, _, _, _ = rvq_mps(z_mps_grad)
+    (z_hat_mps.pow(2).mean() + vq_loss_mps).backward()
+    assert z_mps_grad.grad is not None and torch.isfinite(z_mps_grad.grad).all()
+
+    # 2. MultiscaleCholeskyOMPQuantizer
+    omp_cpu = MultiscaleCholeskyOMPQuantizer(
+        vqvae_vocab_size=[V] * len(levels), embed_dim=D, levels=_manual_levels(levels),
+        sparsity=1, signed=True,
+    ).eval()
+    omp_mps = MultiscaleCholeskyOMPQuantizer(
+        vqvae_vocab_size=[V] * len(levels), embed_dim=D, levels=_manual_levels(levels),
+        sparsity=1, signed=True,
+    ).eval()
+    omp_mps.load_state_dict(omp_cpu.state_dict())
+    omp_mps.to("mps")
+
+    with torch.no_grad():
+        sup_cpu, alp_cpu = omp_cpu.z_to_support_alpha(z_cpu)
+        omp_ncm_cpu = omp_cpu.support_alpha_to_ncm_input(sup_cpu, alp_cpu)
+        sup_mps, alp_mps = omp_mps.z_to_support_alpha(z_cpu.to("mps"))
+        omp_ncm_mps = omp_mps.support_alpha_to_ncm_input(sup_mps, alp_mps)
+    assert torch.allclose(omp_ncm_cpu, omp_ncm_mps.cpu(), atol=1e-4, rtol=1e-4)
+
+    # 3. HybridMultiscaleQuantizer (6 EMA coarse + 3 signed OMP fine)
+    kinds = ["ema"] * 6 + ["omp"] * 3
+    hyb_cpu = _make_hybrid(levels, kinds, [V] * len(levels), D, sparsity=1, signed=True).eval()
+    hyb_mps = _make_hybrid(levels, kinds, [V] * len(levels), D, sparsity=1, signed=True).eval()
+    hyb_mps.load_state_dict(hyb_cpu.state_dict())
+    hyb_mps.to("mps")
+
+    with torch.no_grad():
+        mix_cpu = hyb_cpu.z_to_mixed(z_cpu)
+        hyb_ncm_cpu = hyb_cpu.mixed_to_ncm_input(mix_cpu)
+        mix_mps = hyb_mps.z_to_mixed(z_cpu.to("mps"))
+        hyb_ncm_mps = hyb_mps.mixed_to_ncm_input(mix_mps)
+    assert torch.allclose(hyb_ncm_cpu, hyb_ncm_mps.cpu(), atol=1e-4, rtol=1e-4)
+
+    z_hyb_grad = z_cpu.to("mps").detach().requires_grad_(True)
+    zh_hyb, vl_hyb, _, _, _ = hyb_mps(z_hyb_grad)
+    (zh_hyb.pow(2).mean() + vl_hyb).backward()
+    assert z_hyb_grad.grad is not None and torch.isfinite(z_hyb_grad.grad).all()
+    assert hyb_mps.units[-1].dictionary.grad is not None
+    assert torch.isfinite(hyb_mps.units[-1].dictionary.grad).all()

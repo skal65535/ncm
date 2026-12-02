@@ -8,6 +8,31 @@ from utils.registry import level_schedulers
 from tokenization.cholesky_omp import BatchedCholeskyOMP
 
 
+_MPS_AREA_MAT_CACHE = {}
+
+
+def _area_downsample_bcl(z_BCL: torch.Tensor, target_len: int) -> torch.Tensor:
+    """1D area interpolation along the last dim of (..., C, L), MPS-safe for non-divisible ratios."""
+    src_len = z_BCL.shape[-1]
+    if src_len == target_len:
+        return z_BCL
+    if z_BCL.device.type != "mps" or (src_len % target_len == 0):
+        return F.interpolate(z_BCL, size=(target_len,), mode="area")
+    key = (src_len, target_len, z_BCL.device, z_BCL.dtype)
+    mat = _MPS_AREA_MAT_CACHE.get(key)
+    if mat is None:
+        with torch.no_grad():
+            basis = torch.eye(src_len, dtype=torch.float32)[None]
+            mat = (
+                F.interpolate(basis, size=(target_len,), mode="area")[0]
+                .to(device=z_BCL.device, dtype=z_BCL.dtype)
+                .contiguous()
+            )
+        _MPS_AREA_MAT_CACHE[key] = mat
+    with torch.autocast(device_type=z_BCL.device.type, enabled=False):
+        return torch.matmul(z_BCL, mat)
+
+
 # Phi (quant_resi): per-level residual conv after upsample, blending (1-r)*h + r*Conv1d(h).
 class Phi(nn.Conv1d):
     def __init__(self, embed_dim, quant_resi, learnable_ratio=False):
@@ -295,7 +320,7 @@ class VectorQuantizerBaseClass(nn.Module):
     @staticmethod
     def _downsample(z_BLC, target_len):
         z_BCL = z_BLC.transpose(-1, -2)
-        zd_BCL = F.interpolate(z_BCL, size=(target_len,), mode="area")
+        zd_BCL = _area_downsample_bcl(z_BCL, target_len)
         return zd_BCL.transpose(-1, -2).contiguous()
 
     @staticmethod
@@ -489,9 +514,7 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
             return None
         if level == self.levels[-1]:
             return z_hat
-        return F.interpolate(
-            z_hat.transpose(-1, -2), size=(level,), mode="area"
-        ).transpose(-1, -2).contiguous()
+        return self._downsample(z_hat, level)
 
     def _itad_forward(self, x_BLC, cond_BLC, level_idx):
         if not self.itad_enabled:
@@ -514,7 +537,7 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
         z_BCL = z_BLC.transpose(-1, -2)
         if level_idx == 0 and self.learned_l1_sampling:
             return self.learned_down_l1(z_BCL).transpose(-1, -2).contiguous()
-        zd_BCL = F.interpolate(z_BCL, size=(target_len,), mode="area")
+        zd_BCL = _area_downsample_bcl(z_BCL, target_len)
         if self.learned_all_sampling and 1 <= level_idx <= len(self.levels) - 2:
             zd_BCL = zd_BCL + self.learned_down_refine[level_idx](zd_BCL)
         return zd_BCL.transpose(-1, -2).contiguous()
@@ -737,9 +760,7 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
             z_rest -= quantized
             z_hats.append(z_hat)
             z_levels.append(
-                F.interpolate(
-                    z_hat.transpose(-1, -2), size=(level,), mode="area"
-                ).transpose(-1, -2)
+                self._downsample(z_hat, level)
                 if i != num_levels - 1
                 else z_hat
             )
@@ -783,11 +804,7 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
             z_hats.append(z_hat)
             if return_zlevels:
                 z_levels.append(
-                    F.interpolate(
-                        z_hat.transpose(-1, -2),
-                        size=(self.levels[level_idx],),
-                        mode="area",
-                    ).transpose(-1, -2)
+                    self._downsample(z_hat, self.levels[level_idx])
                     if level_idx != len(self.levels) - 1
                     else z_hat
                 )
@@ -816,13 +833,7 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
             z_q_level = self._up_to_full(emb_at_level, level_idx, self.levels[-1])
             z_q_level = self._apply_quant_resi(z_q_level, level_idx)
             z_hat.add_(z_q_level)
-            next_concepts.append(
-                F.interpolate(
-                    z_hat.transpose(-1, -2),
-                    size=(self.levels[level_idx + 1],),
-                    mode="area",
-                ).transpose(-1, -2)
-            )
+            next_concepts.append(self._downsample(z_hat, self.levels[level_idx + 1]))
             level_accum += self.levels[level_idx]
 
         return torch.cat(next_concepts, dim=1)
@@ -836,9 +847,7 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
             upsampled = self._up_to_full(z_q_level, level_idx, self.levels[-1])
             upsampled = self._apply_quant_resi(upsampled, level_idx)
             z_hat.add_(upsampled)
-            return z_hat, (F.interpolate(
-                z_hat.transpose(-1, -2), size=(self.levels[level_idx + 1],), mode="area"
-            ).transpose(-1, -2))
+            return z_hat, self._downsample(z_hat, self.levels[level_idx + 1])
         else:
             z_q_level = self._apply_quant_resi(z_q_level, level_idx)
             z_hat.add_(z_q_level)
@@ -1037,13 +1046,7 @@ class MultiscaleCholeskyOMPQuantizer(VectorQuantizerBaseClass):
             quantized = self._upsample(u_hat, L)
             quantized = self._apply_quant_resi(quantized, level_idx)
             z_hat = z_hat + quantized
-            next_concepts.append(
-                F.interpolate(
-                    z_hat.transpose(-1, -2),
-                    size=(self.levels[level_idx + 1],),
-                    mode="area",
-                ).transpose(-1, -2)
-            )
+            next_concepts.append(self._downsample(z_hat, self.levels[level_idx + 1]))
             pos += level
 
         if not next_concepts:
@@ -1336,11 +1339,7 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
             quantized = self._upsample(q_BLC, L)
             quantized = self._apply_quant_resi(quantized, i)
             z_hat = z_hat + quantized
-            next_concepts.append(
-                F.interpolate(
-                    z_hat.transpose(-1, -2), size=(self.levels[i + 1],), mode="area",
-                ).transpose(-1, -2)
-            )
+            next_concepts.append(self._downsample(z_hat, self.levels[i + 1]))
 
         if not next_concepts:
             return z_hat.new_empty((B, 0, self.embed_dim))
