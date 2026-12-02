@@ -893,3 +893,57 @@ selection-fragility -> collapse causal chain. One number moved enough to matter 
 -- a reminder that SS3's evaluation-hygiene point (never trust Gen. PPL alone, always check
 entropy + repeat-rate together) still earns its keep. Single seed throughout, same caveat as
 every number in this document.
+
+### 9.2 Closing two things SS9/SS9.1 left open: isolating per-level fragility from cascade,
+    and what the WMT14 repeat-rate jump actually looks like
+
+**What the WMT14 repeat-rate jump actually is.** SS9.1 flagged `track_hybrid_gen_wmt14`'s
+word-repeat-rate roughly quadrupling (3.2% -> 13.5%) without a mechanistic read. Read the 5
+saved qualitative samples directly rather than leaving it as a number: it is not benign
+function-word doubling ("the the", "to to"), though a little of that is present too. The
+dominant pattern is a near-identical tail phrase recurring *across independently-sampled
+sequences* -- some variant of "flavour flavour Renamo...School...approach" appears in 4 of the
+5 samples (e.g. `'...ron impact impact flavour flavour Renamoron School approach??!! Renamo
+States"...'` and `'...ronistsists flavour flavour Renamo School School approach? example
+example! Renamo? surveillance docto'`), alongside repeated content words scattered throughout
+all five ("trend trend", "elections elections", "existing existingik"). That is a shared
+high-probability attractor the sampler converges to regardless of starting point -- genuine
+mode collapse, just a different, more diffuse flavor of it than pure OMP's single-token loops,
+not a benign artifact that should be read past.
+
+**Isolating per-level fragility from cascade.** SS9/SS9.1's flip-rate numbers perturb the
+*initial* `z` once and let that propagate through the quantizer's own internal residual
+cascade -- by level 11, an earlier level's flip has already changed what residual level 11
+even sees, so a deep level's reported flip-rate conflates its own base fragility with
+inherited upstream drift. Isolated this out: run the real clean cascade to get each level's
+real input (so downstream levels still see the correct clean residual), but at each level,
+perturb a side copy of *only that level's own clean input* and measure flip-rate and the
+top-1-vs-top-2 selection margin there alone, with no cross-level contamination. Same 500
+held-out TinyStories stories, same 3 TinyStories checkpoints.
+
+| Level (size) | 4 (32) | 9 (92) | 11 (128, deepest) |
+| :--- | --: | --: | --: |
+| `baseline` mean margin / isolated flip@0.05 | 0.159 / 2.7% | 0.141 / 3.9% | 0.314 / 1.3% |
+| `track_d0` mean margin / isolated flip@0.05 | 0.091 / 8.5% | 0.088 / 9.4% | 0.192 / 3.4% |
+| `track_hybrid`'s own-kind level, margin / flip@0.05 | 0.163 / 2.5% (ema) | 0.095 / 8.0% (omp) | 0.176 / 3.6% (omp) |
+
+At every level, pure OMP's clean top-1/top-2 margin is smaller than EMA's and its isolated
+flip-rate is 2-3x higher at matched depth -- the same ordering SS9 already found, now measured
+free of any cascade confound, which makes it a cleaner result, not a different one. Hybrid's
+"omp"-kind levels (8-11) track pure OMP's own levels closely and sit clearly above hybrid's
+own "ema"-kind levels (0-7) at the same eps -- consistent with every other breakdown in this
+document. Levels 0 and 11 are the same outlier (higher margin, lower flip) for all three
+checkpoints that SS7.1/SS9 already flagged at level 0 for a different reason (near-constant,
+degenerate usage); level 11 being the deepest, most-data-rich level matches SS7.1's existing
+finding that OMP's accuracy gap narrows there.
+
+**Isolated vs. cascaded confirms the compounding step of SS9's own causal chain.** The
+isolated numbers above are substantially *lower* than SS9's published cascaded ones at the
+same level and eps -- e.g. level 9 @ eps=0.05: 9.4% isolated vs. 46.3% cascaded for
+`track_d0`. This is not a discrepancy to resolve; it is direct confirmation of step (4) in
+SS9's causal chain ("compounding across up to 128 positions x 12 levels"): the cascaded number
+already includes every upstream level's own flip propagating forward and compounding, while
+the isolated number is that level's bare, uncontaminated base rate. Both are now measured, and
+they answer two different, equally real questions -- how fragile is this level's own
+selection rule, and how much does that fragility actually compound once it's embedded in the
+real multiscale cascade.
