@@ -873,6 +873,11 @@ class MultiscaleCholeskyOMPQuantizer(VectorQuantizerBaseClass):
     (support, alpha) pairs rather than one token id per position, so this is not yet wired
     to Stage 2 (plan.md Track C); idx_to_ncm_input / get_next_autoregressive_input are not
     implemented here.
+
+    `signed=True` passes through to BatchedCholeskyOMP's signed-correlation selection
+    (default abs()-correlation otherwise) -- a scratchpad ablation found abs()-correlation's
+    sign collision, not gradient training or the unit-sphere dictionary itself, is the main
+    cause of this quantizer's free-running generation fragility at s=1 (RESULT2.md SS10-15).
     """
 
     def __init__(
@@ -887,6 +892,7 @@ class MultiscaleCholeskyOMPQuantizer(VectorQuantizerBaseClass):
         quant_resi=None,
         restart_threshold=0.0,
         restart_decay=0.99,
+        signed=False,
     ):
         super().__init__()
         self.embed_dim = embed_dim
@@ -908,7 +914,8 @@ class MultiscaleCholeskyOMPQuantizer(VectorQuantizerBaseClass):
         self.quantizers = nn.ModuleList([
             BatchedCholeskyOMP(num_atoms=vs, dim=embed_dim, sparsity=self.sparsity,
                                eps=omp_eps, coherence_thresh=coherence_thresh,
-                               restart_threshold=restart_threshold * level, restart_decay=restart_decay)
+                               restart_threshold=restart_threshold * level, restart_decay=restart_decay,
+                               signed=signed)
             for vs, level in zip(self.vqvae_vocab_sizes, self.levels)
         ])
         for i, vs in enumerate(self.vqvae_vocab_sizes):
@@ -1154,6 +1161,7 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
         restart_threshold=0.0,
         restart_decay=0.99,
         ema_scale_by_world_size=False,
+        signed=False,
     ):
         super().__init__()
         self.embed_dim = embed_dim
@@ -1184,7 +1192,8 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
             if kind == "ema" else
             BatchedCholeskyOMP(num_atoms=vs, dim=embed_dim, sparsity=self.sparsity,
                                eps=omp_eps, coherence_thresh=coherence_thresh,
-                               restart_threshold=restart_threshold * level, restart_decay=restart_decay)
+                               restart_threshold=restart_threshold * level, restart_decay=restart_decay,
+                               signed=signed)
             for i, (kind, vs, level) in enumerate(zip(self.kinds, self.vqvae_vocab_sizes, self.levels))
         ])
         for i, vs in enumerate(self.vqvae_vocab_sizes):

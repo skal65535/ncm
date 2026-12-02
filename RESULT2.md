@@ -1477,3 +1477,84 @@ helps (closes most of the Gen. PPL/entropy gap to pure OMP's collapse) but leave
 still-universal punctuation-degeneracy failure mode unaddressed. Doesn't identify why
 punctuation runs specifically are where this variant's remaining fragility concentrates on
 WMT14 -- not investigated here.
+
+---
+
+## 16. Production wiring (`signed` param in `BatchedCholeskyOMP`/`MultiscaleCholeskyOMPQuantizer`)
+and the original Track B/C s=2 question: signed selection helps, but closes far less of the
+gap than at s=1
+
+Ported SS10-15's fix into the production code, not just the scratchpad: `tokenization/
+cholesky_omp.py`'s `BatchedCholeskyOMP` now takes a `signed: bool = False` constructor
+parameter. `_omp_support_selection`'s correlation computation (`corr = torch.matmul(residual,
+D_fp32.t())`) drops its `.abs()` when `signed=True`; the masking sentinel for already-chosen/
+coherence-excluded atoms switches from `-1.0` to `float("-inf")` in that mode, since signed
+correlations are unbounded below (the residual isn't unit-norm, unlike the dictionary atoms)
+-- `-1.0` is only a safe "always loses" sentinel when `.abs()` bounds every legitimate value
+to `>= 0`. The coherence-masking computation (`atom_sim`, a separate check for atoms whose
+*span* nearly duplicates an already-chosen one) keeps its own `.abs()` unconditionally, since
+`+d_j` and `-d_j` span the same direction regardless of the main selection rule's mode. Default
+`signed=False` preserves every existing config/checkpoint's behavior exactly (confirmed: all
+84 pre-existing tests still pass unchanged). Added 3 new tests to `tests/test_cholesky_omp.py`
+covering (a) `signed=False` still matches magnitude-based selection, (b) `signed=True` picks
+the largest *signed* correlation, never a larger-magnitude negative one, and (c) the masking-
+sentinel fix itself -- this last test was confirmed to fail (duplicate atom selected 4 times
+out of 6) when the sentinel fix was manually reverted, then confirmed to pass once restored,
+per this repo's test-proven-fix standard. Threaded `signed` through to
+`MultiscaleCholeskyOMPQuantizer.__init__` and `HybridMultiscaleQuantizer.__init__` in
+`models/quant.py` (2 more passthrough tests in `tests/test_cholesky_omp_quantizer.py`). Full
+suite: 89 passed.
+
+With the flag now reaching the actual production quantizer class (not a scratchpad
+reimplementation), re-ran the original Track B/C question this whole signed-selection
+investigation grew out of: does dropping `abs()` also help *multi-atom* OMP (s=2), or only
+the s=1 case SS10-15 studied? Added a `track_c1_signed` Stage 1 variant to `phase1_train.py`
+(identical to the existing `track_c1` recipe -- s=2, K=12 -- but with `signed=True` in its
+`vq_cfg`), and a matching `track_c1_signed_gen` entry to `phase2_train.py`/
+`phase2_eval_genppl.py`, reusing the real `MinimalGenerator`/`generate_batch` production-style
+pipeline (not a Control-B-style scratchpad rewrite). Same recipe as `track_c1`/`track_c1_gen`
+throughout: Stage 1 3,000 steps, Stage 2 3,000 steps, Gen. PPL 256 samples, seed 0.
+
+| Variant | Stage1 token acc | Stage2 code acc | Stage2 rel-MSE | Gen. PPL | Entropy H |
+| :--- | --: | --: | --: | --: | --: |
+| `baseline_gen` (EMA, s=1) | -- | -- | -- | 1,119 | 4.109 |
+| `track_c1_gen` (abs(), s=2) | 95.97% | 13.8% | 0.668 | 3,940 | 3.721 |
+| `track_c1_signed_gen` (signed, s=2) | 95.87% | 15.8% | 0.778 | **3,278** | **4.550** |
+
+Signed selection lowers Gen. PPL from 3,940 to 3,278 (a 16.8% relative reduction) and, unlike
+every suspect "win" caught earlier in this document (SS14's `u_pred` fix, this section's own
+WMT14 result), entropy *improves* alongside it (3.721 -> 4.550) rather than collapsing --
+4.550 is in fact the highest entropy of any `track_c`/`track_d0`-family variant in this whole
+document, slightly above even `baseline_gen`'s own 4.109. This is a genuine, non-degenerate
+improvement, not an entropy-collapse artifact. Stage 1 teacher-forced reconstruction is
+essentially unchanged (95.97% vs. 95.87% token accuracy -- consistent with every other
+signed-vs-abs() comparison in this document, where Stage 1's teacher-forced numbers barely
+move regardless of what free-running generation does). Stage 2's own teacher-forced numbers
+are a mixed, non-predictive signal yet again: code accuracy improves (13.8% -> 15.8%) but
+rel-MSE gets *worse* (0.668 -> 0.778) -- the same teacher-forced/free-running divergence
+pattern SS14 already demonstrated starkly, now showing up as an internal contradiction within
+one variant's own teacher-forced metrics, not just between teacher-forced and free-running.
+
+**But the magnitude of the fix is far smaller here than at s=1.** Using the same log-gap-
+closed metric as SS12 (`(log(track_c1_gen) - log(track_c1_signed_gen)) / (log(track_c1_gen) -
+log(baseline_gen))`, computed directly): signed selection closes only **14.6%** of the log-gap
+to `baseline_gen` at s=2, versus Control B0a's **68%** at s=1 (SS12). `track_c1_signed_gen`'s
+Gen. PPL (3,278) remains nearly 3x `baseline_gen`'s (1,119) and is still well above every
+other OMP-family variant with sparsity=1 in this document (`track_d0_gen`'s 4,960 is the only
+worse number on record). Qualitative sample is still clearly degraded, not healthy, text:
+`" Let meThe started baby drink of playing Amy.dy balloon figured' just more again. while was
+thought his bird high us high away this talked nap bed Mom a pink John, now present silver
+not tired want ha"` -- recognizable word fragments and no punctuation-run or word-loop
+degeneracy (unlike SS14/SS15's failure modes), but not coherent prose.
+
+**What this does and doesn't establish.** Single checkpoint, single seed, TinyStories only.
+Confirms the `abs()` -> signed fix generalizes in *direction* from s=1 to s=2 (never makes
+things worse, unlike the margin-hinge half of Control B -- SS12) but doesn't generalize in
+*magnitude* -- going from 1 to 2 simultaneously-selected atoms per level roughly quarters how
+much of the EMA gap the fix closes (68% -> 14.6%). Doesn't establish why: a natural hypothesis
+is that `abs()`'s sign-collision pathology (SS10's original diagnosis) is only one of several
+compounding problems once a second atom's selection also has to condition correctly on the
+first one's already-fixed sign, but this is speculation, not measured here. This result sits
+on top of the original SS13 open question (why is support selection itself ~20% accurate) --
+not investigated further in this section, which was the user's own explicitly deferred third
+priority after WMT14 and production wiring, both now done.

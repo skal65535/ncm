@@ -202,6 +202,54 @@ def test_omp_coherence_exhaustion_keeps_distinct_support():
         assert len(set(row.tolist())) == s, f"duplicate atom in support: {row.tolist()}"
 
 
+def test_signed_false_default_matches_abs_selection():
+    # signed=False (the default) must pick the atom with the largest-MAGNITUDE correlation
+    # regardless of its sign -- here d0 is anti-aligned with u but has the largest |corr|.
+    torch.manual_seed(20)
+    omp = BatchedCholeskyOMP(num_atoms=3, dim=2, sparsity=1, coherence_thresh=1.0)
+    with torch.no_grad():
+        omp.dictionary[0] = torch.tensor([1.0, 0.0])
+        omp.dictionary[1] = torch.tensor([-0.8, 0.6])
+        omp.dictionary[2] = torch.tensor([0.6, 0.8])
+
+    u = torch.tensor([[-1.0, 0.0]])
+    _, support, _ = omp(u)
+    assert support[0, 0].item() == 0  # |corr|=1.0, even though the sign is negative
+
+
+def test_signed_true_picks_largest_signed_correlation_not_magnitude():
+    # Same dictionary/input as above, but signed=True: must pick d1 (the only positively-
+    # correlated atom, corr=0.8), never d0 (corr=-1.0, which signed=False picks instead).
+    torch.manual_seed(20)
+    omp = BatchedCholeskyOMP(num_atoms=3, dim=2, sparsity=1, coherence_thresh=1.0, signed=True)
+    with torch.no_grad():
+        omp.dictionary[0] = torch.tensor([1.0, 0.0])
+        omp.dictionary[1] = torch.tensor([-0.8, 0.6])
+        omp.dictionary[2] = torch.tensor([0.6, 0.8])
+
+    u = torch.tensor([[-1.0, 0.0]])
+    _, support, _ = omp(u)
+    assert support[0, 0].item() == 1
+
+
+def test_signed_true_masking_sentinel_does_not_allow_duplicate_selection():
+    # Regression guard for the signed-mode masking bug: -1.0 is only a safe "always loses"
+    # sentinel when corr is abs()-bounded to [0, 1]. Signed corr is unbounded below (the
+    # residual is not unit-norm), so with a large enough input a legitimately very-negative
+    # correlation on an unmasked atom could fall below -1.0 and lose to an already-chosen
+    # atom's masked-out sentinel value -- which would select it twice. Scaling u up makes
+    # this regime reachable; the fix (float("-inf") sentinel under signed=True) must still
+    # produce a duplicate-free support.
+    torch.manual_seed(21)
+    V, d, s = 6, 8, 6  # sparsity == num_atoms: every atom must get selected exactly once
+    omp = BatchedCholeskyOMP(num_atoms=V, dim=d, sparsity=s, coherence_thresh=1.0, signed=True)
+    u = torch.randn(32, d) * 50.0  # large norm pushes signed correlations well past +/-1
+
+    _, support, _ = omp(u)
+    for row in support:
+        assert len(set(row.tolist())) == s, f"duplicate atom in support under signed=True: {row.tolist()}"
+
+
 def test_project_given_support_rejects_mismatched_leading_shape():
     import pytest
 

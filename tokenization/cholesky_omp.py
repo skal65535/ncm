@@ -27,6 +27,7 @@ class BatchedCholeskyOMP(nn.Module):
         coherence_thresh: float = 0.98,
         restart_threshold: float = 0.0,
         restart_decay: float = 0.99,
+        signed: bool = False,
     ):
         super().__init__()
         assert 1 <= sparsity <= num_atoms, "sparsity must be in [1, num_atoms]"
@@ -37,6 +38,15 @@ class BatchedCholeskyOMP(nn.Module):
         self.coherence_thresh = coherence_thresh
         self.restart_threshold = float(restart_threshold)
         self.restart_decay = float(restart_decay)
+        # Selection uses signed <u, d_j> instead of |<u, d_j>| when True. The default abs()
+        # rule lets two near-opposite atoms collide at the same selection score, which can
+        # cancel their gradient during training (near-random dictionary geometry, confirmed
+        # empirically in a scratchpad ablation -- RESULT2.md SS10) and makes selection
+        # fragile under small input perturbations (SS9); dropping it closes most of that gap
+        # without needing any other change (SS12's control_b0a, SS14/SS15 narrowed this down
+        # to just this one flag, no margin loss or other change required). Default False
+        # preserves every existing checkpoint's and caller's behavior exactly.
+        self.signed = bool(signed)
 
         weight = torch.randn(num_atoms, dim)
         self.dictionary = nn.Parameter(F.normalize(weight, p=2, dim=-1))
@@ -70,12 +80,17 @@ class BatchedCholeskyOMP(nn.Module):
             p0 = torch.matmul(x_fp32, D_fp32.t())  # (N, V)
 
             for k in range(s):
-                corr = torch.matmul(residual, D_fp32.t()).abs()
+                corr = torch.matmul(residual, D_fp32.t())
+                if not self.signed:
+                    corr = corr.abs()
                 # If coherence masking exhausts every atom for a row, fall back to
                 # unchosen atoms so support never silently duplicates atom 0.
                 exhausted = selected_mask.all(dim=-1, keepdim=True)
                 effective_mask = torch.where(exhausted, chosen_mask, selected_mask)
-                corr.masked_fill_(effective_mask, -1.0)
+                # -1.0 is a safe sentinel only because abs() bounds corr >= 0; signed corr
+                # is unbounded below (residual isn't unit-norm), so a masked-out atom could
+                # otherwise beat a legitimately very-negative unmasked one under argmax.
+                corr.masked_fill_(effective_mask, float("-inf") if self.signed else -1.0)
 
                 idx = corr.argmax(dim=-1)  # (N,)
                 support[:, k] = idx

@@ -232,3 +232,40 @@ def test_single_level_ncm_input_returns_empty_sequence():
     support, alpha = vq.z_to_support_alpha(z)
     ncm_in = vq.support_alpha_to_ncm_input(support, alpha)
     assert ncm_in.shape == (2, 0, 8)
+
+
+def test_signed_flag_passes_through_to_every_level():
+    # RESULT2.md SS10-15: signed selection (dropping BatchedCholeskyOMP's abs()) at s=1
+    # closes most of the free-running generation gap to EMA. Default False preserves every
+    # existing config/checkpoint's behavior; signed=True must reach every level's quantizer.
+    vq = MultiscaleCholeskyOMPQuantizer(
+        vqvae_vocab_size=[12, 12, 12], embed_dim=16,
+        levels=_manual_levels([2, 4, 8]), sparsity=1, signed=True,
+    )
+    assert all(omp.signed for omp in vq.quantizers)
+
+    vq_default = _make_quantizer([2, 4, 8], [12, 12, 12], embed_dim=16, sparsity=1)
+    assert all(not omp.signed for omp in vq_default.quantizers)
+
+
+def test_signed_true_forward_shapes_and_grad_flow():
+    # Mirrors test_forward_shapes_and_grad_flow's sanity check under signed=True -- the
+    # quantizer must still be a usable, differentiable module end-to-end with this flag set.
+    torch.manual_seed(0)
+    B, embed_dim = 3, 16
+    levels = [2, 4, 8]
+    vq = MultiscaleCholeskyOMPQuantizer(
+        vqvae_vocab_size=[12, 12, 12], embed_dim=embed_dim,
+        levels=_manual_levels(levels), sparsity=1, signed=True,
+    )
+
+    z = torch.randn(B, levels[-1], embed_dim, requires_grad=True)
+    z_hat, vq_loss, per_level_util, global_util, _ = vq(z)
+
+    assert z_hat.shape == z.shape
+    assert torch.isfinite(vq_loss)
+    vq_loss.backward()
+    assert z.grad is not None and torch.isfinite(z.grad).all()
+    for omp in vq.quantizers:
+        assert omp.dictionary.grad is not None
+        assert torch.isfinite(omp.dictionary.grad).all()
