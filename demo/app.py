@@ -123,6 +123,25 @@ RESULT_POINTS = [
 ]
 
 
+# Verified 3-seed TinyStories replication from RESULT2.md SS20
+SEED_REPLICATION = [
+    {"variant": "baseline_gen (EMA)", "seed": 0, "s1_acc": 87.38, "s2_acc": 36.80, "rel_mse": 0.674, "gen_ppl": 1118.67, "entropy": 4.109, "repeat": None, "group": "baseline"},
+    {"variant": "baseline_gen (EMA)", "seed": 1, "s1_acc": 87.59, "s2_acc": 36.44, "rel_mse": 0.685, "gen_ppl": 1157.04, "entropy": 4.120, "repeat": 18.6, "group": "baseline"},
+    {"variant": "baseline_gen (EMA)", "seed": 2, "s1_acc": 87.50, "s2_acc": 36.04, "rel_mse": 0.686, "gen_ppl": 1130.07, "entropy": 4.124, "repeat": 18.5, "group": "baseline"},
+    {"variant": "track_hybrid_signed_gen (Ours)", "seed": 0, "s1_acc": 92.96, "s2_acc": 28.35, "rel_mse": 0.700, "gen_ppl": 1123.06, "entropy": 4.153, "repeat": 15.0, "group": "ours"},
+    {"variant": "track_hybrid_signed_gen (Ours)", "seed": 1, "s1_acc": 92.90, "s2_acc": 28.21, "rel_mse": 0.698, "gen_ppl": 1133.66, "entropy": 4.164, "repeat": 14.2, "group": "ours"},
+    {"variant": "track_hybrid_signed_gen (Ours)", "seed": 2, "s1_acc": 92.90, "s2_acc": 28.22, "rel_mse": 0.690, "gen_ppl": 1142.03, "entropy": 4.158, "repeat": 13.6, "group": "ours"},
+]
+
+# Verified WMT14 domain-transfer check from RESULT2.md SS19 (unconditional, 3,003 docs)
+WMT14_RESULTS = [
+    {"variant": "baseline_gen_wmt14 (EMA)", "s1_acc": None, "s2_acc": None, "rel_mse": None, "gen_ppl": 4951, "entropy": 4.077, "word_rep": 5.6, "char_rep": None, "note": "Healthy baseline", "group": "baseline"},
+    {"variant": "track_d0_gen_wmt14 (pure abs() OMP s=1)", "s1_acc": None, "s2_acc": None, "rel_mse": None, "gen_ppl": 5.95, "entropy": 1.003, "word_rep": 42.9, "char_rep": None, "note": "Severe collapse", "group": "collapse"},
+    {"variant": "track_hybrid_gen_wmt14 (EMA 0-7, abs OMP 8-11)", "s1_acc": 69.49, "s2_acc": 77.07, "rel_mse": 0.541, "gen_ppl": 7758, "entropy": 4.198, "word_rep": 13.5, "char_rep": 6.7, "note": "No char-collapse", "group": "hybrid"},
+    {"variant": "track_hybrid_signed_gen_wmt14 (EMA 0-7, signed OMP 8-11)", "s1_acc": 68.69, "s2_acc": 78.08, "rel_mse": 0.544, "gen_ppl": 8281, "entropy": 4.346, "word_rep": 11.3, "char_rep": 5.7, "note": "+6.7% vs abs(); no transfer", "group": "warn"},
+]
+
+
 class _Cfg:
     def __init__(self, **kw: Any):
         self.__dict__.update(kw)
@@ -672,6 +691,8 @@ class DemoRuntime:
             "variants": VARIANT_SPECS,
             "presets": self.presets,
             "results": RESULT_POINTS,
+            "seed_replication": SEED_REPLICATION,
+            "wmt14_results": WMT14_RESULTS,
             "flip_data": self.flip_data,
         }
 
@@ -900,6 +921,7 @@ HTML_PAGE = r"""<!doctype html>
     border: 1px solid var(--border); background: var(--panel);
   }
   .pill.win { border-color: rgba(52, 211, 153, 0.5); color: var(--accent); background: rgba(52, 211, 153, 0.08); }
+  .pill.warn { border-color: rgba(251, 191, 36, 0.5); color: var(--amber); background: rgba(251, 191, 36, 0.08); }
   nav {
     display: flex; gap: 6px; padding: 12px 28px; border-bottom: 1px solid var(--border);
     background: var(--panel); overflow-x: auto;
@@ -992,9 +1014,9 @@ HTML_PAGE = r"""<!doctype html>
     <p>Live side-by-side comparison of Baseline (EMA) vs. Pure abs() OMP vs. Hybrid abs() vs. <strong>Hybrid Signed (Ours)</strong></p>
   </div>
   <div class="hero-pills">
-    <span class="pill">TinyStories EMA: 87.4% S1 &middot; 1,119 PPL</span>
-    <span class="pill win">TinyStories Hybrid Signed: 93.0% S1 &middot; 1,123 PPL</span>
-    <span class="pill win">Large XSum BBC: Hybrid Signed 15.3 R1 &middot; 6.3% rep vs EMA 11.8 R1 &middot; 38.7% rep</span>
+    <span class="pill win">TinyStories (3-seed &sect;20): Hybrid Signed 1,132.9&plusmn;9.5 vs EMA 1,135.3&plusmn;19.7 (+5.4pp S1)</span>
+    <span class="pill warn">WMT14 Uncond (&sect;19): 8,281 vs EMA 4,951 (domain-specific)</span>
+    <span class="pill win">Large XSum BBC (Cond): Hybrid Signed 15.3 R1 &middot; 6.3% rep vs EMA 11.8 R1 &middot; 38.7% rep</span>
   </div>
 </header>
 
@@ -1002,7 +1024,7 @@ HTML_PAGE = r"""<!doctype html>
   <button class="active" data-tab="reconstruct">1. Reconstruction &amp; Hierarchy Slider</button>
   <button data-tab="perturb">2. Perturbation &amp; Flip-Rate Lab</button>
   <button data-tab="generate">3. Free-Running Generation</button>
-  <button data-tab="results">4. Full Study Results (RESULT2.md)</button>
+  <button data-tab="results">4. Full Study Results (&sect;1&ndash;&sect;20)</button>
   <button data-tab="xsum">5. Large XSum News Summarizer (BBC)</button>
 </nav>
 
@@ -1089,13 +1111,31 @@ HTML_PAGE = r"""<!doctype html>
     </div>
     <div class="card" style="margin-bottom:18px">
       <div class="card-head">
-        <div class="card-title">Per-Level Flip-Rate @ &epsilon;=0.05 (500 Held-Out TinyStories)</div>
-        <span class="status-line">EMA levels 0-7 + Signed OMP levels 8-11</span>
+        <div class="card-title">Per-Level Flip-Rate @ &epsilon;=0.05 (500 Held-Out TinyStories &middot; &sect;18.1)</div>
+        <span class="status-line">L7&rarr;L8 cliff persists (~3.0&times; vs ~3.1&times;), while signed OMP lowers flip-rate 3.7&ndash;18.3% within L8&ndash;L11</span>
       </div>
       <div class="chart-wrap" id="chart-flips"></div>
     </div>
+    <div class="grid-2" style="margin-bottom:18px">
+      <div class="card featured">
+        <div class="card-head">
+          <div class="card-title">3-Seed TinyStories Replication (&sect;20): Confirmed Parity, Not Seed Luck</div>
+          <span class="badge healthy">1,132.9 &plusmn; 9.5 vs 1,135.3 &plusmn; 19.7</span>
+        </div>
+        <div class="status-line">Full pipeline across seeds 0, 1, 2: sign of per-seed diff flips (+0.4%, &minus;2.0%, +1.1%); Hybrid Signed keeps +5.4pp S1 acc &amp; lower word-repeat every seed.</div>
+        <div style="overflow-x:auto"><table id="seed-rep-table"></table></div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">Domain Generalization Caveat (&sect;19): Unconditional WMT14 (3,003 docs)</div>
+          <span class="badge collapse">No transfer on WMT14</span>
+        </div>
+        <div class="status-line">Retrained identically on WMT14, signed hybrid moves +6.7% <em>away</em> from EMA (8,281 vs 7,758 vs 4,951), though EMA L0&ndash;L7 prevents &sect;15 char-repeat collapse (0.057 &lt; 0.15). Compare against Large Conditional XSum in Tab 5.</div>
+        <div style="overflow-x:auto"><table id="wmt14-table"></table></div>
+      </div>
+    </div>
     <div class="card">
-      <div class="card-head"><div class="card-title">Summary Table (RESULT2.md TinyStories Benchmarks)</div></div>
+      <div class="card-head"><div class="card-title">Summary Table (RESULT2.md &sect;1&ndash;&sect;18 Seed-0 TinyStories Benchmarks)</div></div>
       <div style="overflow-x:auto"><table id="results-table"></table></div>
     </div>
   </section>
@@ -1389,6 +1429,26 @@ function renderCharts() {
     });
     svg += `</svg>`;
     document.getElementById("chart-flips").innerHTML = svg;
+  }
+
+  // Table: SS20 3-seed replication
+  if (META.seed_replication) {
+    const sr = META.seed_replication;
+    document.getElementById("seed-rep-table").innerHTML =
+      `<thead><tr><th>Variant</th><th>Seed</th><th>S1 Acc</th><th>S2 Acc</th><th>rel-MSE</th><th>Gen. PPL</th><th>H</th><th>Rep</th></tr></thead><tbody>` +
+      sr.map(r => `<tr class="${r.group === "ours" ? "highlight-row" : ""}"><td>${esc(r.variant)}</td><td>${r.seed}</td><td>${r.s1_acc.toFixed(2)}%</td><td>${r.s2_acc.toFixed(2)}%</td><td>${r.rel_mse.toFixed(3)}</td><td><strong>${r.gen_ppl.toFixed(2)}</strong></td><td>${r.entropy.toFixed(3)}</td><td>${r.repeat != null ? r.repeat.toFixed(1) + "%" : "&mdash;"}</td></tr>`).join("") +
+      `<tr><td><strong>Mean &plusmn; std — baseline_gen</strong></td><td>0&ndash;2</td><td>87.49%</td><td>36.43%</td><td>0.682</td><td><strong>1,135.3 &plusmn; 19.7</strong></td><td>4.118</td><td>18.6%</td></tr>` +
+      `<tr class="highlight-row"><td><strong>Mean &plusmn; std — track_hybrid_signed</strong></td><td>0&ndash;2</td><td><strong>92.92%</strong></td><td>28.26%</td><td>0.696</td><td><strong>1,132.9 &plusmn; 9.5</strong></td><td>4.158</td><td><strong>14.3%</strong></td></tr>` +
+      `</tbody>`;
+  }
+
+  // Table: SS19 WMT14 domain-transfer check
+  if (META.wmt14_results) {
+    const wr = META.wmt14_results;
+    document.getElementById("wmt14-table").innerHTML =
+      `<thead><tr><th>Variant (WMT14)</th><th>S1 Acc</th><th>S2 Acc</th><th>Gen. PPL</th><th>H</th><th>Word-Rep</th><th>Char-Rep</th><th>Note</th></tr></thead><tbody>` +
+      wr.map(r => `<tr class="${r.group === "warn" ? "highlight-row" : ""}"><td>${esc(r.variant)}</td><td>${r.s1_acc != null ? r.s1_acc.toFixed(2) + "%" : "&mdash;"}</td><td>${r.s2_acc != null ? r.s2_acc.toFixed(2) + "%" : "&mdash;"}</td><td><strong>${r.gen_ppl.toLocaleString()}</strong></td><td>${r.entropy.toFixed(3)}</td><td>${r.word_rep.toFixed(1)}%</td><td>${r.char_rep != null ? r.char_rep.toFixed(1) + "%" : "&mdash;"}</td><td>${esc(r.note)}</td></tr>`).join("") +
+      `</tbody>`;
   }
 
   // Table
