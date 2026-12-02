@@ -1778,3 +1778,54 @@ on TinyStories' more templated sentences -- not tested here. Reinforces this doc
 running caveat (SS8, SS15) that a fix validated on TinyStories should not be assumed to
 transfer to a higher-entropy domain without checking directly, which is exactly what this
 section did.
+
+---
+
+## 20. 3-seed replication of §18's TinyStories near-parity result: confirmed, not seed luck
+
+§18 flagged its own headline number (1,123 vs. 1,119, a 0.4% Gen. PPL gap) as "single-seed...
+should not be read as 'fully closes the gap' without a multi-seed check." Per an independent
+review's suggested validation step, ran seeds 1 and 2 (seed 0 already existed) for both
+`baseline_gen` and `track_hybrid_signed_gen` on TinyStories, full pipeline: fresh Stage 1
+training for `track_hybrid_signed` at each seed (`phase1_train.py track_hybrid_signed 3000
+{1,2} 0.0`); `baseline`'s own seed-1/seed-2 Stage 1 checkpoints already existed from an earlier
+restart-threshold ablation (confirmed identical `common`/`vq_cfg` to the seed-0 checkpoint
+before reuse) so no retrain was needed there. Stage 2 training and Gen. PPL eval for all four
+new runs used new scratchpad scripts that reuse `phase2_train.py`/`phase2_train_hybrid.py`/
+`phase2_eval_genppl.py`/`phase2_eval_genppl_hybrid.py`'s own classes and functions directly,
+writing to explicitly seed-tagged filenames so the real seed-0 checkpoints and results were
+never at risk of being overwritten.
+
+| Variant | seed | Stage1 token acc. | Stage2 code acc. | Stage2 rel-MSE | Gen. PPL | Entropy H | word-repeat |
+| :--- | --: | --: | --: | --: | --: | --: | --: |
+| `baseline_gen` | 0 | 87.38% | 36.80% | 0.674 | 1,118.67 | 4.109 | -- |
+| `baseline_gen` | 1 | 87.59% | 36.44% | 0.685 | 1,157.04 | 4.120 | 18.6% |
+| `baseline_gen` | 2 | 87.50% | 36.04% | 0.686 | 1,130.07 | 4.124 | 18.5% |
+| `track_hybrid_signed_gen` | 0 | 92.96% | 28.35% | 0.700 | 1,123.06 | 4.153 | 15.0% |
+| `track_hybrid_signed_gen` | 1 | 92.90% | 28.21% | 0.698 | 1,133.66 | 4.164 | 14.2% |
+| `track_hybrid_signed_gen` | 2 | 92.90% | 28.22% | 0.690 | 1,142.03 | 4.158 | 13.6% |
+
+**Mean +/- sample std across the 3 seeds: `baseline_gen` 1,135.3 +/- 19.7, `track_hybrid_signed_gen`
+1,132.9 +/- 9.5.** The gap between the two means (-2.3, -0.2% relative) is an order of
+magnitude smaller than either variant's own seed-to-seed spread (std ~10-20), and the sign of
+the per-seed difference flips: `track_hybrid_signed_gen` is worse at seed 0 (+0.4%) and seed 2
+(+1.1%) but better at seed 1 (-2.0%). This is exactly the signature of genuine parity rather
+than a one-sided win or loss that happened to land favorably at seed 0 -- §18's headline number
+was not seed luck. Entropy is stable and healthy at every seed for both variants (`baseline_gen`
+4.109-4.124, `track_hybrid_signed_gen` 4.153-4.164, both tight, no collapse or outlier seed), and
+word-repeat-rate stays in the same healthy double-digit band at every seed for both (`baseline_gen`
+18.5-18.6%, `track_hybrid_signed_gen` 13.6-15.0%) -- none of the three new runs show this
+document's recurring entropy-collapse-as-fake-win pattern.
+
+The teacher-forced Stage 2 numbers are also stable and reproduce the same ordering at every
+seed: `baseline_gen`'s code accuracy (36.0-36.8%) and rel-MSE (0.674-0.686) are consistently
+better than `track_hybrid_signed_gen`'s (28.2-28.4% code acc., 0.690-0.700 rel-MSE) -- the same
+teacher-forced/free-running divergence §18 already noted (worse teacher-forced numbers, near-
+identical free-running Gen. PPL) holds at every seed, not just seed 0.
+
+**What this does and doesn't establish.** Confirms §18's specific numeric claim survives
+ordinary seed variation on TinyStories -- it does not extend to WMT14, where §19 already found
+`track_hybrid_signed`'s win does not transfer (and was not re-checked across seeds here, out of
+scope for this validation step). Three seeds bounds, but does not eliminate, remaining
+uncertainty about the true population mean; a larger seed count would narrow the interval
+further but was judged disproportionate to what's left to learn from this specific comparison.
