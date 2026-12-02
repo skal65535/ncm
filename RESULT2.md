@@ -1033,3 +1033,53 @@ end-to-end; that is the natural next step, not yet run. It also doesn't cleanly 
 of Control B's two changes (dropping `abs()`, or the margin hinge) does the work -- that would
 need a third control. Single seed, small scale, same caveats as everything else in this
 document.
+
+## 11. Does Control B's Stage 1 fix actually close the Gen. PPL gap? Substantially, not fully
+
+SS10 closed with an open question: does fixing Stage 1 selection fragility (dropping `abs()`,
+adding a margin hinge) actually improve *free-running* generation, or just the Stage 1 numbers
+used to diagnose it? Built a Stage 2 generator for Control B -- same architecture pattern as
+every other OMP-style generator in this document (per-level support-index head + an
+alpha-regression head predicted independently of the sampled support, same simplification
+`track_d0_gen`/`track_hybrid_gen` already make, kept identical here so only the Stage 1
+quantizer differs, not the Stage 2 architecture too) -- trained 3000 steps, same real
+TinyStories text, same methodology as every Gen. PPL number in this document (gpt2-124M
+reference, 256 unconditional samples, temperature 1.0).
+
+| Variant | Stage 1 token acc. | Stage 2 code acc. | Stage 2 rel-MSE | Gen. PPL | Entropy H | word-repeat |
+| :--- | --: | --: | --: | --: | --: | --: |
+| `baseline_gen` (EMA) | 87.4% | 36.8% | 0.674 | 1,119 | 4.109 | 15-17% |
+| `track_d0_gen` (pure OMP, s=1) | 92.6% | 21.4% | 0.661 | 4,960 | 4.057 | 10.5% |
+| `control_b_gen` (signed OMP + margin, s=1) | 92.7% | 21.6% | 0.760 | **1,941** | **4.433** | **3.3%** |
+
+**Gen. PPL drops more than 2.5x versus pure OMP (4,960 -> 1,941), closing roughly 63% of the
+log-scale gap to EMA** (log 4,960=8.51, log 1,119=7.02, log 1,941=7.57 -- (8.51-7.57)/
+(8.51-7.02) = 0.63). It doesn't fully close the gap -- 1,941 is still ~1.7x worse than
+`baseline_gen`'s 1,119 -- but this is not the kind of "improvement" SS6's corruption
+experiment turned out to be (`track_d0_gen_corr`'s apparent win from 4,960 to 228 was fake, a
+repetition/entropy-collapse artifact). Here entropy is *higher* than `baseline_gen`'s own
+(4.433 vs. 4.109) and word-repeat-rate is *lower* than every other variant in this entire
+document's tables (3.3% vs. `baseline_gen`'s 15-17% and `track_d0_gen`'s own 10.5%) -- the
+improvement is real text diversity, not degenerate looping. The samples themselves confirm
+this directly: ungrammatical ("Once upon a time, there was a a girl more.. wonderful Jane
+small...") but made of real, varied words, not the repeated-token loops seen elsewhere in
+this document when Gen. PPL improvements turned out to be fake.
+
+**Teacher-forced numbers diverge from the free-running result -- yet again.** Stage 2 code
+accuracy (21.6%) and rel-MSE (0.760) are statistically tied with or *worse* than
+`track_d0_gen`'s own (21.4% / 0.661) -- by the teacher-forced numbers alone, Control B's
+generator looks like a lateral move at best. The free-running Gen. PPL/entropy/repeat-rate
+tell a completely different, much more positive story. This is at least the third time in
+this document (SS6, SS9.1's WMT14 Stage 2 numbers, now this) that teacher-forced Stage 1/2
+quality and free-running generation quality move independently enough that neither can
+substitute for measuring the other directly.
+
+**What this does and doesn't establish.** It's strong evidence the SS10 mechanism (selection
+fragility, not dictionary geometry) is causally upstream of at least part of OMP's
+free-running generation problem -- fixing it with a cheap, targeted intervention recovers
+most, not all, of the gap to EMA, without the entropy-collapse signature that would flag a
+fake win. It does not establish parity with EMA, doesn't decouple which of Control B's two
+changes (dropping `abs()`, the margin hinge) drives the Gen. PPL recovery specifically (SS10
+already flagged this as open for the Stage 1 numbers; it's equally open here), and hasn't been
+tested on WMT14, at s>1, or wired into the real `BatchedCholeskyOMP` production code. Single
+seed, single Stage 2 architecture choice, same caveats as everywhere else in this document.
