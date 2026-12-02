@@ -1262,3 +1262,98 @@ what actually makes 512-way signed-correlation selection harder to learn than Eu
 argmin. A natural follow-up not run here: a per-*level* (not per-quartile) accuracy/entropy
 breakdown -- the quartile buckets above are normalized per level by construction, which would
 hide a level-structural effect (e.g. coarse vs. fine levels) rather than a magnitude effect.
+
+### 13.1 Re-reading Diagnostic 1's cross-term, and next-experiment proposal
+
+**Re-reading Diagnostic 1's table.** Looking at the gap between rows 3 and 4 of §13's
+Diagnostic 1 table flips the takeaway on the unconditioned `alpha` head:
+
+- `(idx_true, alpha_pred) - (idx_true, alpha_true)`: `0.5070 - 0.4905 = +0.0165`
+- `(idx_pred, alpha_oracle) - (idx_true, alpha_true)`: `0.6156 - 0.4905 = +0.1251`
+- **`(idx_pred, alpha_pred) - (idx_pred, alpha_oracle)`: `0.7673 - 0.6156 = +0.1517`** (**54.8%**
+  of the entire `+0.2768` gap above the `0.4905` floor, and *larger* than the `+0.1251`
+  support-only error itself).
+- Moreover, `(idx_pred, alpha_oracle)` = **`0.6156` already beats `baseline_gen`'s `0.674`
+  rel-MSE** even at `20.6%` support accuracy. It is specifically the unconditioned `alpha_pred`
+  cross-term (`0.6156 -> 0.7673`) that pushes `control_b0a_gen` worse than `baseline_gen`.
+
+**Why the `+0.1517` cross-term is so large (exact geometry).** When `idx_pred == idx_true`
+(20.6% of positions), the unconditioned `alpha_pred ≈ <u, d*>` matches `d*` and adds only
+`+0.0165`. When `idx_pred != idx_true` (79.4% of positions), the wrong atom `d_hat` is nearly
+orthogonal to `u` (`<u, d_hat> ≈ 0`), so `alpha_oracle(d_hat)` is small (`≈ 0`). Because
+`alpha_head(h)` is unconditioned on `idx_pred`, it still outputs the large magnitude
+`E[<u, d*> | h]` and multiplies it onto the nearly-orthogonal wrong atom `d_hat`, injecting
+`+alpha_pred^2` of pure orthogonal noise into `z_hat`:
+
+`||u - alpha_pred * d_hat||^2 - ||u - alpha_oracle(d_hat) * d_hat||^2 = (alpha_pred - <u, d_hat>)^2 ≈ alpha_pred^2`.
+
+During free-running generation, this unconditioned-alpha noise is injected at every level
+`0..11`. Note that naively conditioning `alpha_head(h, D[s_true])` during teacher-forced
+training does *not* cleanly fix this, because the head never sees `s != s_true` during training
+and can still over-predict `alpha` when handed a wrong sampled atom `s_sampled` at inference.
+
+**Proposal for next investigation (ordered, cheapest & sharpest first):**
+
+1. **Stage-2-only projection head on the existing `control_b0a` checkpoint (zero Stage 1
+   retrain, 3,000 Stage 2 steps):** replace the unconditioned scalar `alpha_head(h) -> R` with
+   a lightweight residual-vector head `u_pred(h) -> R^d` trained with `F.mse_loss(u_pred,
+   z_rest_level)` (or `u_hat_level`). At evaluation and free-running inference, given any
+   sampled atom `s_sampled`, compute:
+
+   `alpha_hat = clamp_min((u_pred(h) * D[s_sampled]).sum(dim=-1), 0.0)`
+
+   (and for `s >= 2`, call `BatchedCholeskyOMP.project_given_support(u_pred(h),
+   support_sampled)` directly -- already implemented in `tokenization/cholesky_omp.py`). When
+   `s_sampled == s_true`, this recovers `alpha_true`; when `s_sampled != s_true`, it
+   automatically projects `E[u | h]` onto the wrong atom and attenuates `alpha_hat` toward `0`
+   instead of injecting `+alpha_pred^2` of orthogonal noise. Target test: does Stage 2 rel-MSE
+   drop from `0.767` toward `~0.62`, and does free-running Gen. PPL move from `1,802` toward or
+   past `baseline_gen`'s `1,119`?
+2. **Per-level code entropy / accuracy diagnostic (zero retrain):** alongside step 1, log
+   per-level `H(code_k)` and support accuracy for `control_a` vs. `control_b0a` vs. `baseline`
+   to verify whether unit-sphere normalization flattens the code distribution across 512 atoms
+   (explaining the `20.6%` vs. `34.65%` exact-match difference despite `0.6156 < 0.674`
+   oracle-projected rel-MSE).
+3. **Cross-domain & multi-atom generalization of `B0a` + `u_pred` projection:**
+   - **WMT14 (native vocab):** verify whether signed OMP (`B0a`, no margin hinge) + `u_pred`
+     eliminates `track_d0_wmt14`'s `H=1.003` collapse and narrows/closes the gap to
+     `baseline_gen_wmt14` (`4,951`).
+   - **Port signed selection into production `BatchedCholeskyOMP` (`tokenization/cholesky_omp.py`)
+     and test `s=2` (and `s=4, K=6`):** when porting signed selection for `s >= 2`, change
+     `corr.masked_fill_(effective_mask, -1.0)` to `float("-inf")` (otherwise unmasked negative
+     correlations `< -1.0` lose to masked atoms) while *keeping* `.abs()` on `atom_sim` for
+     coherence masking so anti-parallel atoms (`d_j ≈ -d_i`) are still excluded from the Gram
+     matrix `G = D_S^T D_S`. Pair with `project_given_support(u_pred, support_sampled)` in
+     Stage 2.
+   - **3-seed replication** on `baseline_gen` vs. the best signed-OMP variant before updating
+     `PAPER.md` / `main.tex`.
+
+### 13.2 Verifying §13.1's cross-term mechanism directly: confirmed in direction, overstated
+in magnitude
+
+§13.1's explanation hinges on an approximation: "the wrong atom `d_hat` is nearly orthogonal
+to `u` (`<u, d_hat> ~ 0`)". Measured directly on the same held-out val set (extending
+`diag_control_b0a.py` to split `alpha_oracle(d_pred)` and `alpha_pred` by whether
+`idx_pred == idx_true`):
+
+| | n | mean \|alpha_oracle(d_pred)\| | mean \|alpha_pred\| | mean \|alpha_true\| |
+| :--- | --: | --: | --: | --: |
+| support correct (20.6%) | 264,073 | 3.196 | 3.022 | 3.196 |
+| support wrong (79.4%) | 1,017,927 | **0.675** | **1.516** | 1.466 |
+
+The mechanism's *direction* is confirmed: on wrong-support positions, the unconditioned
+`alpha_pred` (1.516) overshoots the true oracle value for that wrong atom (0.675) by ~2.25x,
+while on correct-support positions `alpha_pred` already tracks the true value closely (3.022
+vs. 3.196). This is exactly the asymmetry §13.1 needs for its mechanism to hold. But "`~0`"
+overstates it -- `alpha_oracle(d_pred)` on wrong positions (0.675) is reduced to under half of
+`alpha_true`'s typical magnitude in that regime (1.466), not driven to near-zero; the 512
+dictionary atoms are near-random but not exactly orthogonal to any given `u`, so a wrong atom
+still typically captures a non-trivial fraction of `u`'s projection. The qualitative
+conclusion survives (unconditioned `alpha_pred` is a real, large source of excess error
+specifically on wrong-support positions, motivating §13.1's `u_pred`-projection fix), but the
+"near-orthogonal noise injection" framing is stronger than the data supports -- it's closer to
+"roughly 2x overshoot" than "near-arbitrary injected noise."
+
+The production-wiring code references in §13.1 item 3 (`corr.masked_fill_`, `atom_sim`,
+`effective_mask`, `project_given_support`) were checked against the current
+`tokenization/cholesky_omp.py` and match real line content, not just plausible-sounding names.
