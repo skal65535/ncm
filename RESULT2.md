@@ -1106,3 +1106,96 @@ dictionary geometry, by itself, has no causal effect on generation quality -- th
 `baseline`-to-`track_d0` Gen. PPL gap (1,119 to 4,960) comes from OMP's specific selection
 rule (`abs()`-correlation, no margin incentive), not from gradient training, not from unit-
 sphere dictionaries in general, and not from the dictionary's geometric arrangement.
+
+*Correction, written before §12 below is read:* that last clause overstates it. Control B
+only closes 63% of the log-gap (4,960 -> 1,119 in log space), not all of it -- 37% remains
+(1,941 vs. 1,119), and the only remaining differences between `control_b_gen` (1,941) and
+`control_a_gen` (1,168) are exactly the unit-sphere projection and continuous alpha this
+paragraph just said weren't responsible. §12 decouples Control B's two changes and sharpens
+this further.
+
+---
+
+## 12. Control B0: decoupling Control B's two changes -- dropping `abs()` does essentially
+all of the work, the margin hinge does none
+
+§10/§11 left one thing open: Control B bundles two changes relative to plain OMP (signed
+correlation instead of `abs()`-correlation, *and* a margin hinge loss) and nothing so far
+isolates which one drives the Gen. PPL recovery. Control B0 splits them, reusing
+`ControlBQuantizer` unchanged except for two new constructor flags (`use_abs`, already-present
+`margin_weight` now set to 0 for one sub-variant):
+
+- **B0a** (drop `abs()` alone): signed correlation selection, `margin_weight=0` -- no margin
+  hinge at all.
+- **B0b** (margin alone): `abs()`-correlation selection (real OMP's own rule, unchanged), with
+  the margin hinge added on top -- `margin_weight=0.1`, same as Control B.
+
+Same Stage 1 (3000 steps) -> Stage 2 generator (3000 steps) -> Gen. PPL (256 samples, gpt2
+reference) pipeline as Control A/B, same seed, same code path, every number read directly from
+the written JSON files before being transcribed here.
+
+**Stage 1** (teacher-forced token accuracy/utilization -- not where the open question is, but
+confirms B0a/B0b aren't degenerate):
+
+| Variant | Stage 1 token acc. | Mean utilization |
+| :--- | --: | --: |
+| `control_b` (both changes) | 92.71% | 90.67% |
+| `control_b0a` (signed, no margin) | 92.78% | 91.59% |
+| `control_b0b` (`abs()`, margin only) | 92.58% | 90.95% |
+
+All three essentially tied -- as expected, since Stage 1 token accuracy was never the thing
+SS10's flip-rate numbers said distinguished these variants.
+
+**Stage 2 + Gen. PPL -- the decisive table:**
+
+| Variant | Stage 2 code acc. | Stage 2 rel-MSE | Gen. PPL | Entropy H | word-repeat | log-gap closed vs. track_d0_gen |
+| :--- | --: | --: | --: | --: | --: | --: |
+| `baseline_gen` (EMA) | 36.8% | 0.674 | 1,119 | 4.109 | 15-17% | 100% (reference) |
+| `track_d0_gen` (pure OMP, s=1) | 21.4% | 0.661 | 4,960 | 4.057 | 10.5% | 0% (reference) |
+| `control_b_gen` (signed + margin) | 21.6% | 0.760 | 1,941 | 4.433 | 3.3% | 63.0% |
+| `control_b0a_gen` (signed, no margin) | 20.6% | 0.767 | **1,802** | 4.394 | 3.4% | **68.0%** |
+| `control_b0b_gen` (`abs()`, margin only) | 18.7% | 0.736 | **6,082** | 3.843 | 7.1% | **-13.7%** |
+
+(log-gap-closed = `(log(track_d0_gen) - log(variant)) / (log(track_d0_gen) - log(baseline_gen))`,
+computed directly, not estimated -- 100% would mean exact parity with `baseline_gen`.)
+
+**B0a (drop `abs()`, no margin) alone closes *more* of the gap than Control B's full recipe**
+(68.0% vs. 63.0%) -- within single-seed noise of each other, but certainly not worse. **B0b
+(keep `abs()`, add the margin hinge alone) makes things worse than plain, unmodified OMP** --
+its Gen. PPL (6,082) is higher than `track_d0_gen`'s own (4,960), landing at -13.7% on the
+log-gap scale. The margin hinge was riding along in Control B's recipe, not doing the work;
+on its own, paired with the selection rule it was designed to fix the fragility of, it hurts.
+
+This isn't an entropy-collapse false win for B0a (entropy 4.394, higher than `baseline_gen`'s
+own 4.109; repeat-rate 3.4%, far below `baseline_gen`'s 15-17%) -- same clean pattern as
+Control B itself. B0b's worse Gen. PPL also isn't entropy collapse in the SS6 sense (entropy
+3.843 is only mildly below `baseline_gen`'s), but the five decoded samples show the same
+*shared lexical attractor* pattern SS9.2 found in WMT14's repeat-rate jump -- not the same
+token repeating back-to-back, but a small set of words (`practiced`, `books`, `message`,
+`cream`, `toes`) recurring across unrelated samples: `'...practiced books books practiced
+books books books books books books books'`, `'...Teddy chose shoes message shoes along
+practice cream calling shoes...'`. `abs()`-selection's sign-collision evidently still
+degrades generation even with a margin loss fighting it.
+
+**Revises §11's closing sentence** (flagged above): the margin hinge contributes essentially
+nothing to Control B's Gen. PPL recovery -- all of it, and then some, comes from dropping
+`abs()` alone. The simplest production-ready fix implied by this document is therefore
+*narrower* than Control B's full recipe: switch `BatchedCholeskyOMP`'s selection from
+`|<u, d_j>|` to signed `<u, d_j>`, and skip the margin-hinge loss entirely.
+
+**What this does and doesn't establish.** Single seed, same small-scale TinyStories setup as
+everything else in this document. Doesn't explain the remaining ~32% log-gap between
+`control_b0a_gen` (1,802) and `baseline_gen` (1,119) -- by construction, since B0a and
+Control A now differ *only* in the unit-sphere projection / continuous alpha, that remaining
+gap has to come from one or both of those, but this experiment doesn't decompose which.
+Two concrete, unverified-here hypotheses for a future session: (1) the Stage 2 alpha head
+predicts alpha independently of the sampled support atom (noted as a pre-existing pattern in
+§11's hybrid-generator code, not fixed here to keep the architecture identical across
+variants) -- sampling `s ~ p(s|h)` at T=1 and then using `E[alpha|h]` instead of
+`alpha|s` injects scale-mismatch noise into every level; (2) small-residual positions
+(`||u_k|| ~ 0`, already well-reconstructed by coarser levels) are forced onto one of 512
+near-arbitrary unit directions in Control B0a/B/`track_d0`'s S^63, whereas Control A/
+`baseline`'s Euclidean dictionaries can park those positions on a handful of predictable
+near-zero atoms -- consistent with B0a/control_b's own lower Stage 2 code accuracy (~20-22%)
+vs. Control A/baseline's (~35-37%) despite *higher* Stage 1 accuracy. Neither hypothesis is
+tested here; both are cheap (no retrain) diagnostics for next.
