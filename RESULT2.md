@@ -795,3 +795,101 @@ wasn't attempted here), and it only tests isotropic Gaussian perturbation at one
 training -- not, say, how the flip-rate curve evolves over the course of Stage 1 training, or
 under structured (non-Gaussian) error of the kind a real generator would actually produce.
 Single seed, as always.
+
+### 9.1 Correction: SS7.5's own fix introduced a second Hybrid gradient regression --
+    re-measured
+
+A second independent code review (not by this session) found that SS7.5's fix itself had a
+side effect: it added a single *global* straight-through estimator at the end of
+`HybridMultiscaleQuantizer.forward()` to restore the missing gradient to "ema" levels, but
+that blanket detach also cut the downstream decoder-loss gradient to the "omp" levels'
+dictionaries and `quant_resi` -- every `track_hybrid*` Stage 1 checkpoint measured in SS7.3
+through SS9 trained its OMP-kind dictionaries on the (weaker) commitment loss alone, not the
+real reconstruction signal. The fix moves the STE to be per-level (applied only to "ema"
+outputs), so "ema" levels keep their gradient path to the encoder while "omp" levels keep
+their naturally-differentiable path to the decoder loss. Verified directly before trusting
+it: `MultiscaleCholeskyOMPQuantizer` (pure OMP; `baseline`/`track_a`/`track_b_s1_k12` never
+used `HybridMultiscaleQuantizer` at all) and `RESTART_THRESHOLD=0.0` for every checkpoint in
+this document except the already-separately-corrected `*_revive` variants (SS7.5) mean none
+of this round's other fixes (autocast-disable, coherence-masking-exhaustion guard, DDP sync,
+revival grace-scaling in the top-level RVQ class) touch any checkpoint used here either --
+confirmed empirically below, not just by reading the code. Full suite: 84/84 passing.
+
+Retrained `track_hybrid`/`track_hybrid_gen` (TinyStories) and `track_hybrid_wmt14`/
+`track_hybrid_gen_wmt14` (WMT14) from scratch under the fixed code; re-ran Gen. PPL and the
+SS9 flip-sensitivity diagnostic on both. `baseline`/`track_d0` and their WMT14 counterparts
+were re-run too, as a sanity check, not because the fix touches them: their numbers came back
+bit-for-bit/rounding-identical to SS7.5/SS8.1/SS9 (e.g. WMT14 baseline flip-rate at eps=0.05:
+2.2% old vs. 2.24% new; `track_d0` 13.5% old vs. 13.50% new) -- confirming the "unaffected"
+claim rather than assuming it.
+
+| Variant | Stage 1 token acc. (old -> new) | Stage 2 code acc. (old -> new) | Stage 2 rel-MSE (old -> new) | Gen. PPL (old -> new) | entropy H (old -> new) | word-repeat (old -> new) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `track_hybrid_gen` (TinyStories) | 89.61% -> 93.00% | 29.53% -> 26.93% | 0.7326 -> 0.7370 | 1,841 -> 1,534 | 4.232 -> 4.194 | 17.0% -> 18.5% |
+| `track_hybrid_gen_wmt14` | 63.51% -> 69.49% | 80.45% -> 77.07% | 0.5356 -> 0.5414 | 8,078 -> 7,758 | 4.184 -> 4.198 | 3.2% -> 13.5% |
+
+Stage 1 token accuracy rose on both datasets -- exactly what restoring a real decoder-loss
+gradient to the OMP dictionaries should do, and the one number here that moved the direction
+the fix's own rationale predicts. Everything else moved the way SS7.5 already flagged as an
+open, unexplained pattern the first time this kind of fix was made: Stage 2 teacher-forced
+accuracy/rel-MSE got slightly *worse* on TinyStories, not better. Gen. PPL improved
+meaningfully on TinyStories (1,841 -> 1,534, ~17%) and slightly on WMT14 (8,078 -> 7,758), but
+WMT14's word-repeat-rate roughly quadrupled (3.2% -> 13.5%) even as entropy ticked up rather
+than down -- a genuine, measured result with no confident mechanistic story here either,
+flagged the same way SS7.5 flagged its own surprise rather than rationalized after the fact.
+Ranking is unchanged on both datasets: `baseline_gen` still beats `track_hybrid_gen` on
+TinyStories (1,119 vs. 1,534), and on WMT14 `track_hybrid_gen_wmt14`'s Gen. PPL is still worse
+than `baseline_gen_wmt14`'s (7,758 vs. 4,951) -- `track_d0_gen_wmt14`'s apparently-tiny 5.95
+remains the same degenerate-collapse artifact SS8.1 already identified, not a real win.
+
+**Flip-sensitivity re-measured.** TinyStories' aggregate mean flip-rate across all 12 levels
+barely moved (old -> new): 3.2%->2.8%, 5.6%->5.5%, 11.6%->11.7%, 18.9%->18.4%, 27.7%->27.2%
+(eps 0.01->0.20) -- but that stability is coincidental, not a sign nothing changed. The
+per-level breakdown at eps=0.05 (exact old numbers recovered from the pre-fix results file,
+not reconstructed from memory) shows two real, opposite shifts that happen to cancel in the
+mean:
+
+| Level (size) | 0 (1) | 1 (8) | 2 (16) | 3 (24) | 4 (32) | 5 (40) | 6 (52) | 7 (64) | 8 (76) | 9 (92) | 10 (108) | 11 (128) |
+| :--- | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: |
+| kind | ema | ema | ema | ema | ema | ema | ema | ema | omp | omp | omp | omp |
+| `baseline` (unchanged) | 0.022 | 0.026 | 0.041 | 0.066 | 0.072 | 0.114 | 0.140 | 0.107 | 0.178 | 0.227 | 0.263 | 0.072 |
+| `track_hybrid`, old STE | 0.008 | 0.019 | 0.037 | 0.060 | 0.068 | 0.100 | 0.122 | 0.093 | 0.232 | 0.263 | 0.289 | 0.106 |
+| `track_hybrid`, fixed STE | 0.010 | 0.007 | 0.028 | 0.043 | 0.053 | 0.075 | 0.092 | 0.076 | 0.237 | 0.294 | 0.357 | 0.126 |
+| `track_d0` (unchanged) | 0.000 | 0.018 | 0.063 | 0.110 | 0.164 | 0.230 | 0.280 | 0.282 | 0.405 | 0.463 | 0.515 | 0.157 |
+
+The hybrid's "ema" levels (0-7) got *more* stable under the fix, in most cases now even more
+stable than `baseline`'s own "ema" levels at the same depth (level 6: 0.092 vs. baseline's
+0.140). Its "omp" levels (8-11) got *less* stable (level 10: 0.357 vs. the old-STE run's
+0.289) -- so the gap between hybrid's OMP levels and `baseline` at the same depth *widened*
+under the fix (level 10: +0.026 old -> +0.094 new), not narrowed, even though those OMP
+dictionaries now train on the real reconstruction signal instead of commitment loss alone.
+That strengthens, rather than undermines, SS9's core claim: OMP's selection fragility isn't an
+artifact of those dictionaries being gradient-starved -- it persists, and if anything sharpens
+a little, once they're trained the same way everything else in this document is.
+
+WMT14 did not get the same cancellation: the aggregate mean flip-rate roughly doubled (old ->
+new, eps 0.01/0.05/0.20): 0.8%->1.6%, 3.3%->6.5%, 10.2%->18.3% (`baseline`/`track_d0`'s own
+WMT14 numbers reproduced old-published values almost exactly, per above, so this is a real
+`track_hybrid`-specific shift, not noise). Per-level breakdown at eps=0.05 (no old comparison
+published at this granularity for WMT14):
+
+| Level (size) | 0 (1) | 1 (8) | 2 (16) | 3 (24) | 4 (32) | 5 (40) | 6 (52) | 7 (64) | 8 (76) | 9 (92) | 10 (108) | 11 (128) |
+| :--- | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: |
+| kind | ema | ema | ema | ema | ema | ema | ema | ema | omp | omp | omp | omp |
+| `baseline_wmt14` | 0.008 | 0.007 | 0.007 | 0.012 | 0.013 | 0.027 | 0.023 | 0.019 | 0.032 | 0.044 | 0.056 | 0.020 |
+| `track_hybrid_wmt14` | 0.012 | 0.002 | 0.007 | 0.010 | 0.013 | 0.017 | 0.020 | 0.015 | 0.128 | 0.175 | 0.229 | 0.149 |
+| `track_d0_wmt14` | 0.000 | 0.000 | 0.189 | 0.041 | 0.055 | 0.076 | 0.124 | 0.099 | 0.178 | 0.265 | 0.331 | 0.262 |
+
+The same three-way ordering at every one of the 4 OMP-kind depths (`baseline` < hybrid-OMP
+< pure OMP: e.g. level 10: 0.056 < 0.229 < 0.331) holds here too, on less training data, where
+SS8.1/SS9 already found OMP's fragility to be most severe.
+
+**Bottom line.** Every qualitative claim in SS7-SS9 survives this correction: the EMA >
+hybrid > pure-OMP free-running ranking, the hybrid's OMP-kind levels sitting between EMA and
+pure OMP on flip-sensitivity at matched depth on both datasets, and the dictionary-geometry ->
+selection-fragility -> collapse causal chain. One number moved enough to matter on its own
+(TinyStories Gen. PPL improved ~17%) and one moved enough to flag as a genuinely open question
+(WMT14 repeat-rate roughly quadrupling despite Gen. PPL and entropy both improving slightly)
+-- a reminder that SS3's evaluation-hygiene point (never trust Gen. PPL alone, always check
+entropy + repeat-rate together) still earns its keep. Single seed throughout, same caveat as
+every number in this document.
