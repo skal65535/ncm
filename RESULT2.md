@@ -1357,3 +1357,64 @@ specifically on wrong-support positions, motivating §13.1's `u_pred`-projection
 The production-wiring code references in §13.1 item 3 (`corr.masked_fill_`, `atom_sim`,
 `effective_mask`, `project_given_support`) were checked against the current
 `tokenization/cholesky_omp.py` and match real line content, not just plausible-sounding names.
+
+---
+
+## 14. §13.1's `u_pred` fix, built and run: a negative result -- it collapses free-running
+generation instead of improving it
+
+§13.1 item 1's proposed fix, built as `phase2_train_control_b_upred.py` (Stage-2-only, zero
+Stage 1 retrain, reusing the existing `control_b0a` checkpoint): replace the unconditioned
+scalar `alpha_head(h) -> R` with a vector head `u_pred(h) -> R^64` trained with
+`F.mse_loss(u_pred, z_rest_level)`, then at generation time project it onto whichever atom
+actually gets sampled, `alpha_hat = clamp_min(<u_pred, D[s_sampled]>, 0)`.
+
+**Teacher-forced numbers barely move, nowhere near the ~0.62 target:**
+
+| Variant | Stage 2 code acc. | Stage 2 rel-MSE |
+| :--- | --: | --: |
+| `control_b0a_gen` (scalar alpha head) | 20.6% | 0.767 |
+| `control_b0a_upred_gen` (vector `u_pred`, projected onto sampled atom) | 21.1% | 0.758 |
+
+**Free-running generation gets dramatically worse, not better -- but it's an entropy-collapse
+fake win, not a real one, exactly the pattern SS6/SS12 warned about:**
+
+| Variant | Gen. PPL | Entropy H | word-repeat |
+| :--- | --: | --: | --: |
+| `baseline_gen` (EMA) | 1,119 | 4.109 | 15-17% |
+| `control_b0a_gen` (scalar alpha) | 1,802 | 4.394 | 3.4% |
+| `control_b0a_upred_gen` (`u_pred`, this fix) | **386** | **2.717** | **41.6%** |
+
+386 looks like a huge win on the raw number, but entropy collapses to 2.717 (well below
+`baseline_gen`'s own 4.109) and word-repeat-rate jumps to 41.6% -- the decoded samples are
+blatant repetition (`'...books books books books books books...'`, `'...arm arm arm arm arm
+arm...'`, `'...pebble pebble pebble pebble...'`). By this document's own entropy-collapse
+detector (SS6, applied again in SS12), this is a fake win, not a real one.
+
+**Root cause, verified directly (not guessed):** removing the `clamp_min(..., 0)` changes
+nothing (Gen. PPL 423, H=2.746, repeat 40.4%, same degenerate samples, negative-alpha fraction
+only 0-14% at 11 of 12 levels) -- the collapse isn't about the nonnegativity clamp. Measuring
+`alpha_hat`'s actual magnitude during generation (`diag_upred_magnitude.py`, same checkpoint,
+no retrain) shows why: `mean|alpha_hat|` is 0.22-0.47 at every level, roughly a fifth of
+`mean|u_pred|` itself (1.0-2.8) and far below SS13.2's established typical alpha scale
+(1.47-3.2). The fix's own intended mechanism -- attenuate the contribution toward 0 when the
+sampled atom is wrong -- works exactly as designed *per position*. But support accuracy is
+only ~21%, so ~79% of (level, position) pairs get attenuated this way, simultaneously, across
+all 12 levels of the same cascade. What was meant to suppress noise on individual wrong
+guesses instead starves the entire reconstruction, and because each level's conditioning input
+is the *generator's own* (now systematically under-scaled) running reconstruction, the
+starvation compounds across the cascade rather than averaging out -- collapsing free-running
+generation into a narrow, generic, high-frequency-word attractor instead of sharpening it.
+
+**What this does and doesn't establish.** Single checkpoint, single seed. Doesn't overturn
+SS13/SS13.1's diagnosis (unconditioned alpha really does overshoot on wrong-support positions,
+verified in SS13.2) -- it shows this *particular* fix (hard projection onto the single sampled
+atom) is the wrong implementation, because it's exactly as sensitive to the ~21% support-
+accuracy ceiling as the problem it was meant to patch around. A softer fix that doesn't fully
+collapse to 0 on every wrong guess (e.g. blending toward the unconditioned scalar prediction
+when the sampled atom's logit confidence is low, or only applying the projection when top-1
+confidence clears a threshold) might avoid this failure mode -- not tried here. This also
+reframes SS13's own closing question: patching the alpha head around a ~21%-accurate support
+predictor looks like the wrong lever regardless of how it's patched; improving support
+accuracy itself (still unexplained -- SS13's quartile check ruled out the simple residual-
+magnitude story) looks like the more load-bearing open problem.
