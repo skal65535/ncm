@@ -1634,3 +1634,63 @@ norm atoms has no such built-in "central" atom to collapse onto -- not tested he
 test whether *deliberately* skewing OMP's dictionary init or adding a usage-concentration
 penalty would recover some of the Stage 2 accuracy gap without sacrificing Stage 1 quality --
 a natural, untried next step if this thread is picked up again.
+
+---
+
+## 18. `track_hybrid_signed`: combining EMA's coarse-level strength with signed OMP's
+fine-level fix closes 98.8% of the log-gap -- Gen. PPL lands within 0.4% of `baseline_gen`
+
+SS7.3 found `track_hybrid` (EMA for levels 0-7, gradient-trained OMP restricted to the 4
+deepest/most-data-rich levels 8-11) beats plain OMP by putting each mechanism where this
+document's own per-level measurements say it wins, but §9.1's STE fix (re-measured in this
+document) still leaves `track_hybrid_gen` 1.37x worse than `baseline_gen` (1,534 vs. 1,119),
+with its OMP-kind levels' flip-rate 1.3-1.75x `baseline`'s at matched depth (levels 8-11,
+computed directly from SS9.1's fixed-STE table: 0.237/0.178, 0.294/0.227, 0.357/0.263,
+0.126/0.072). §16-17 then showed
+signed selection fixes most of OMP's own free-running fragility (SS12's 68% log-gap closure at
+s=1) and traced the residual gap to a flatter coarse-level code distribution specifically --
+exactly the levels `track_hybrid` already hands to EMA instead of OMP. Per an independent
+review's proposal: does combining both fixes -- EMA where it already wins (0-7), signed OMP
+where OMP is used at all (8-11) -- compound rather than just add?
+
+Added `track_hybrid_signed` to `phase1_train.py` (identical `vq_cfg` to `track_hybrid` --
+`kinds=["ema"]*8+["omp"]*4`, same `HybridMultiscaleQuantizer` -- plus `signed=True`, SS16's
+production flag). Reused `phase2_train_hybrid.py`/`phase2_eval_genppl_hybrid.py` completely
+unmodified -- both already take the Stage 1 variant name as a parameter rather than a
+hardcoded string, so no new code was needed for Stage 2 or Gen. PPL eval, only a new Stage 1
+config block. Same 3,000/3,000/256-sample recipe, seed 0, as every other variant in this
+document.
+
+| Variant | Stage1 token acc. | Stage2 code acc. | Stage2 rel-MSE | Gen. PPL | Entropy H | word-repeat |
+| :--- | --: | --: | --: | --: | --: | --: |
+| `baseline_gen` (EMA, all 12 levels) | 87.38% | 36.8% | 0.674 | 1,119 | 4.109 | 15-17% |
+| `track_hybrid_gen` (EMA 0-7, `abs()` OMP 8-11) | 92.996% | 26.9% | 0.737 | 1,534 | 4.194 | 18.5% |
+| `control_b0a_gen` (signed OMP, all 12 levels, s=1) | 92.76% | 20.5% | 0.770 | 1,697 | 4.355 | 4.1% |
+| `track_hybrid_signed_gen` (EMA 0-7, signed OMP 8-11) | 92.96% | 28.3% | 0.699 | **1,123** | 4.153 | **15.0%** |
+
+**This closes 98.8% of the log-gap to `baseline_gen`** (`(log(1,534) - log(1,123)) /
+(log(1,534) - log(1,119))`, computed directly, not estimated) -- `track_hybrid_signed_gen`'s
+Gen. PPL is only 0.4% above `baseline_gen`'s own number, well inside this document's
+single-seed noise floor (SS16's restored-`control_b0a_gen` re-measurement alone moved 1,802 ->
+1,697 on an *identical* recipe/seed, just from ordinary CPU floating-point run-to-run
+variation). It beats `control_b0a_gen`'s pure-signed-OMP-at-s=1 result by 34% and plain
+`track_hybrid_gen` by 27%. Entropy (4.153) and word-repeat-rate (15.0%, squarely inside
+`baseline_gen`'s own 15-17% band, not the suspiciously-low 3-4% this document's genuine signed-
+OMP wins tend to show, nor a collapse-range spike) both read as healthy, non-degenerate
+generation, not a fake win -- consistent with every other confirmed (non-entropy-collapse) win
+in this document. Teacher-forced Stage 2 numbers move in the same favorable direction here
+too (code acc. 26.9% -> 28.3%, rel-MSE 0.737 -> 0.699) -- unlike several earlier sections
+(SS11, SS16), there's no teacher-forced/free-running divergence to flag this time.
+
+**What this does and doesn't establish.** Single checkpoint, single seed, TinyStories only --
+not yet tried on WMT14, where §15 already showed signed OMP's own remaining failure mode
+(punctuation-run degeneracy) is domain-dependent and might reappear even inside a hybrid
+quantizer's OMP-kind levels. The near-total log-gap closure is consistent with (not proof of)
+the mechanism SS17 proposed -- removing OMP from exactly the levels where its code
+distribution is flattest (SS17's levels 0-1, closed off entirely here since EMA owns 0-7) while
+keeping it only where SS17 found the remaining flatness gap to be smallest (levels 8-11's
+9-35% spread, not 0-1's 260-570%) -- but this experiment doesn't itself measure whether
+`track_hybrid_signed`'s own level-8-11 code distribution is flatter than `baseline`'s matched
+levels the way `control_b0a`'s was; that would need the same zero-retrain diagnostic SS17 ran,
+not done here. Single-seed Gen. PPL differences this close (1,123 vs. 1,119) should not be
+read as "fully closes the gap" without a multi-seed check -- a natural next step, not yet run.
