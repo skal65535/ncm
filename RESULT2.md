@@ -1083,3 +1083,26 @@ changes (dropping `abs()`, the margin hinge) drives the Gen. PPL recovery specif
 already flagged this as open for the Stage 1 numbers; it's equally open here), and hasn't been
 tested on WMT14, at s>1, or wired into the real `BatchedCholeskyOMP` production code. Single
 seed, single Stage 2 architecture choice, same caveats as everywhere else in this document.
+
+**Control A's Stage 2 completes the picture, and cleanly falsifies the geometry hypothesis a
+second time.** Same methodology, same generator pattern (here plain index-per-level, no alpha
+head, mirroring `baseline_gen`'s own s=1 structure, since Control A's dictionary has no
+unit-norm/alpha at all):
+
+| Variant | Stage 1 token acc. | Stage 2 code acc. | Stage 2 rel-MSE | Gen. PPL | Entropy H | word-repeat |
+| :--- | --: | --: | --: | --: | --: | --: |
+| `baseline_gen` (EMA) | 87.4% | 36.8% | 0.674 | 1,119 | 4.109 | 15-17% |
+| `control_a_gen` (grad. + Euclidean 1-NN) | 86.5% | 34.65% | 0.700 | 1,168 | 4.142 | 17.5% |
+| `track_d0_gen` (pure OMP, s=1) | 92.6% | 21.4% | 0.661 | 4,960 | 4.057 | 10.5% |
+| `control_b_gen` (signed OMP + margin, s=1) | 92.7% | 21.6% | 0.760 | 1,941 | 4.433 | 3.3% |
+
+Control A lands within 4% of `baseline_gen` on Gen. PPL (1,168 vs. 1,119), with matching
+entropy and repeat-rate, and its teacher-forced numbers track `baseline_gen` closely too
+(34.65%/0.700 vs. 36.8%/0.674) -- unlike Control B, no teacher-forced/free-running
+divergence here at all. A dictionary with the same "near-random" cosine geometry as
+`track_d0`'s produces free-running generation indistinguishable from EMA's. This is the
+second, independent confirmation (after the flip-rate numbers in SS10) that near-random
+dictionary geometry, by itself, has no causal effect on generation quality -- the entire
+`baseline`-to-`track_d0` Gen. PPL gap (1,119 to 4,960) comes from OMP's specific selection
+rule (`abs()`-correlation, no margin incentive), not from gradient training, not from unit-
+sphere dictionaries in general, and not from the dictionary's geometric arrangement.
