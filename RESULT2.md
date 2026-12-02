@@ -1418,3 +1418,62 @@ reframes SS13's own closing question: patching the alpha head around a ~21%-accu
 predictor looks like the wrong lever regardless of how it's patched; improving support
 accuracy itself (still unexplained -- SS13's quartile check ruled out the simple residual-
 magnitude story) looks like the more load-bearing open problem.
+
+---
+
+## 15. WMT14 stress test of `control_b0a`: substantially better than pure OMP's collapse,
+but a different degenerate failure mode persists
+
+Extended `phase1_train_controls.py`/`phase2_train_control_b.py`/`phase2_eval_genppl_control_b.py`
+with explicit `dataset` support (SS8.1's own fix pattern -- an explicit parameter, never a
+frozen module-global, to avoid that exact bug class), then ran `control_b0a`'s full
+Stage 1 (3,000) -> Stage 2 (3,000) -> Gen. PPL (256) pipeline on WMT14's native BPE vocab,
+same recipe as every other WMT14 variant in SS8/SS8.1/SS9.1:
+
+| Variant | Gen. PPL | Entropy H | word-repeat | char-repeat (n=5) | punct-fraction (n=5) |
+| :--- | --: | --: | --: | --: | --: |
+| `baseline_gen_wmt14` (EMA) | 4,951 | 4.077 | 5.6% | 0.122 | 0.215 |
+| `track_hybrid_gen_wmt14` | 7,758 | 4.198 | 13.5% | 0.076 | 0.106 |
+| `track_d0_gen_wmt14` (pure OMP, s=1) | **5.95** | **1.003** | 42.9% | 0.059 | 0.723 |
+| `control_b0a_wmt14_gen` (signed OMP, no margin) | **1,158** | 3.627 | 4.0% | **0.275** | 0.437 |
+
+**Don't read the headline numbers as "the fix eliminates the collapse."** Gen. PPL drops
+from 5.95 to 1,158 and entropy nearly triples (1.003 -> 3.627) -- but word-repeat-rate (4.0%)
+looks healthy only because, exactly as SS8 already flagged for `track_d0_gen_wmt14`'s original
+(pre-native-vocab) result, this metric splits on whitespace and structurally can't see
+punctuation-run degeneracy. The stored samples are dominated by runs like
+`'...................."....................."....."...."..."."."........ ring"...'`. A
+char-level adjacent-repeat rate (computed directly over the full 256-sample run, not just the
+5 stored examples: mean 0.275, with **100% of all 256 samples** scoring above a 0.15
+threshold) shows `control_b0a_wmt14_gen`'s output is actually *more* character-repetitive
+than any other WMT14 variant in this document -- including `track_d0_gen_wmt14`'s own
+collapse (0.275 vs. 0.059). `track_d0`'s loop alternates between a couple of different sub-
+word fragments rather than repeating one literal character twice in a row, which this
+specific metric weights less. Punctuation fraction (43.7%) sits between `baseline_gen_wmt14`'s
+21.5% and `track_d0_gen_wmt14`'s 72.3%.
+
+**Reading this honestly: signed selection (dropping `abs()`) converts one failure mode into a
+different, milder one here, not into health.** `track_d0_gen_wmt14` collapses totally into a
+2-3-token repeating loop (H=1.003; Gen. PPL is artificially near-zero because a reference LM
+assigns near-zero surprisal to a token it has already seen dozens of times in the same
+sample -- the exact blind spot SS8 built the entropy/repeat checks to catch). `control_b0a_
+wmt14_gen`'s failure is different in character: a short, often plausible-looking opening
+clause, followed by a near-universal degeneration into punctuation runs for the rest of the
+sample (median example: `'The time of Germany reports first black the investmentual paper4 m
+pawn Mr ab thereThey., cardinals by research week! events?.........................'`). This
+is categorically less severe than total collapse -- entropy recovers to a mid-range value --
+but its Gen. PPL number isn't directly comparable to the healthy variants' either, since
+punctuation runs are also cheap for gpt2 to predict once established, the same mechanism that
+made `track_d0`'s number look deceptively good. It lands on the same order of magnitude as
+`baseline_gen_wmt14`'s and `track_hybrid_gen_wmt14`'s, not six orders of magnitude off like
+`track_d0`'s -- real progress -- but this is not the clean, baseline-level generation the
+same recipe produced on TinyStories (SS12/13).
+
+**What this does and doesn't establish.** Single run, single seed, WMT14-native vocab from
+the start (no SS8-style confound to correct here). Consistent with (not proof of) a domain-
+dependent residual failure mode: on TinyStories, dropping `abs()` alone is enough to get
+free-running generation close to healthy; on WMT14's higher-entropy text, the same fix clearly
+helps (closes most of the Gen. PPL/entropy gap to pure OMP's collapse) but leaves a distinct,
+still-universal punctuation-degeneracy failure mode unaddressed. Doesn't identify why
+punctuation runs specifically are where this variant's remaining fragility concentrates on
+WMT14 -- not investigated here.
