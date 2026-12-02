@@ -1558,3 +1558,79 @@ first one's already-fixed sign, but this is speculation, not measured here. This
 on top of the original SS13 open question (why is support selection itself ~20% accurate) --
 not investigated further in this section, which was the user's own explicitly deferred third
 priority after WMT14 and production wiring, both now done.
+
+---
+
+## 17. Zero-retrain diagnostic: `control_b0a`'s code distribution is flatter (higher-entropy)
+than `baseline`/`control_a`'s -- a plausible rate-distortion explanation for the Stage 2
+support-accuracy gap
+
+SS12 closed with two untested, cheap hypotheses for why `control_b0a_gen`'s Stage 2 code
+accuracy (20.46%) sits so far below `control_a_gen`'s (34.65%) and `baseline_gen`'s (36.80%)
+despite `control_b0a` having the *highest* Stage 1 token accuracy of the three (92.76% vs.
+86.46%/87.38%). This tests hypothesis (2): does unit-sphere normalization flatten the Stage 1
+code distribution across the 512-atom vocabulary, making the sequence inherently harder for a
+classifier to predict regardless of context, independent of alpha-head or support-selection
+mechanics?
+
+No retraining needed -- `phase1_train.py`/`phase1_train_controls.py` already compute and save
+per-level code perplexity (`exp(-sum(p log p))` over the held-out validation set's actually-
+selected code at each level, identical formula in both scripts, same `V=512`/`BASELINE_LEVELS`/
+`ts_val` set) into every `phase1_train_*_results.json` at original-training time. Pulled the
+existing numbers directly from the three already-written, already-verified JSON files (no new
+forward pass, no new computation beyond aggregation):
+
+| Variant | Stage1 token acc. | Mean per-level perplexity (as % of V=512) | Mean per-level entropy (bits, mean of `log2(ppl_k)` across the 12 levels -- not `log2` of the mean) | Stage2 code acc. |
+| :--- | --: | --: | --: | --: |
+| `baseline` (EMA) | 87.38% | 279.8 (54.7%) | 7.66 | 36.80% |
+| `control_a` (grad. + Euclidean) | 86.46% | 319.8 (62.5%) | 7.79 | 34.65% |
+| `control_b0a` (signed OMP, no margin) | 92.76% | 361.2 (70.6%) | 8.25 | 20.46% |
+
+Mean per-level perplexity and Stage 2 code accuracy are monotonically, inversely ordered
+across all three variants -- the one with the flattest code distribution (`control_b0a`,
+using 70.6% of the dictionary's maximum possible entropy on average) has the lowest Stage 2
+accuracy, and the one with the most concentrated distribution (`baseline`, 54.7%) has the
+highest, in exactly the reverse order of Stage 1 token accuracy.
+
+**The gap is concentrated at the coarsest (earliest-predicted, least-conditioned) levels, not
+spread evenly.** Per-level perplexity, `BASELINE_LEVELS = [1, 8, 16, 24, 32, 40, 52, 64, 76,
+92, 108, 128]`:
+
+| Level (size) | `baseline` | `control_a` | `control_b0a` |
+| :--- | --: | --: | --: |
+| 0 (1) | 5.5 | 3.6 | **24.4** |
+| 1 (8) | 64.8 | 90.9 | **235.6** |
+| 2 (16) | 258.4 | 229.2 | 355.2 |
+| 6 (52) | 357.1 | 431.9 | 432.9 |
+| 10 (108) | 376.1 | 460.7 | 457.4 |
+| 11 (128) | 246.8 | 256.1 | 234.5 |
+
+At level 0 -- a single position per sample, predicted with *zero* autoregressive context, the
+hardest possible classification target -- `control_b0a` spreads its selections across ~24.4
+effective codes vs. `baseline`'s ~5.5 (4.4x) and `control_a`'s ~3.6 (6.8x); at level 1 the
+spread between the three is still 263% (min 64.8, max 235.6). This narrows sharply by level 2
+(55%) and settles into a 21-35% min-to-max spread for levels 3-10 (computed directly: `(max -
+min) / min` per level, e.g. level 6: 357.1/431.9/432.9, 21.2%; level 10: 376.1/460.7/457.4,
+22.5%) -- real and consistent (`control_b0a` perplexity exceeds `baseline`'s at 11 of the 12
+levels, the sole exception being the very last, largest level: 234.5 vs. 246.8), but an order
+of magnitude smaller than levels 0-1's gap, not
+the "all within ~15%, converged" picture a coarser read might suggest. Only the very last,
+largest level (11, 128 positions) drops to a 9.2% spread. The *relative* gap is still clearly
+concentrated at the earliest, least-conditioned levels, even though it never fully closes --
+consistent with (not proof of) a genuine rate-distortion mechanism: a flatter marginal code
+distribution removes the "free" predictive signal an easy, skewed prior would otherwise give a
+weakly-conditioned classifier, and that signal matters most precisely when little else is
+available.
+
+**What this does and doesn't establish.** This is a correlational, 3-point, single-seed
+comparison, not a controlled experiment -- it doesn't rule out the alpha/support-selection-
+specific mechanisms SS13-14 already identified and measured directly (those remain real,
+independently-verified causes of part of the gap). It also doesn't explain why unit-sphere
+OMP selection produces a flatter distribution than Euclidean argmin in the first place (a
+reasonable guess: Euclidean distance to 512 random points lets a handful of atoms dominate as
+near-mean "default" picks for typical, low-residual inputs, the same way k-means codebooks
+develop population imbalance, whereas `|<u,d_j>|`/signed-`<u,d_j>` correlation against unit-
+norm atoms has no such built-in "central" atom to collapse onto -- not tested here). Doesn't
+test whether *deliberately* skewing OMP's dictionary init or adding a usage-concentration
+penalty would recover some of the Stage 2 accuracy gap without sacrificing Stage 1 quality --
+a natural, untried next step if this thread is picked up again.
