@@ -1,0 +1,1693 @@
+"""Interactive web playground comparing NCM Baseline (EMA) vs. OMP variants
+against our strongest result: `track_hybrid_signed` (EMA 0-7 + signed OMP 8-11).
+
+Runs 100% locally on CPU using only Python's standard library + the repo's PyTorch models.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+from typing import Any
+from urllib.parse import urlparse
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from omegaconf import OmegaConf
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from models.common import Block, LayerNorm, precompute_rope_cos_sin
+from models.vqvae import VQVAE
+from tokenization.bpe_tokenizer import BPETokenizer
+
+try:
+    from rouge_score import rouge_scorer
+    from transformers import GPT2Model
+    from scripts.train_xsum import (
+        LEVELS as XSUM_LEVELS,
+        PAD_ID as XSUM_PAD_ID,
+        PREFIX_LEN as XSUM_PREFIX_LEN,
+        XSumNextConceptGenerator,
+        decode_summary_ids,
+        generate_summaries_batch,
+        get_tokenizer as get_xsum_tokenizer,
+        load_stage1_checkpoint as load_xsum_s1,
+        pick_device as pick_xsum_device,
+        text_health_metrics as xsum_text_health,
+    )
+    _XSUM_DEPS_OK = True
+except Exception:
+    _XSUM_DEPS_OK = False
+
+DEFAULT_SCRATCH = (
+    "/private/tmp/claude-501/-Users-skal-gskal-ncm/"
+    "9b759aad-6732-4095-83fd-bfbc04f72708/scratchpad"
+)
+
+CONTEXT_LEN = 128
+CODEBOOK_V = 512
+N_EMBD, N_HEAD, N_LAYER = 128, 4, 3
+
+VARIANT_SPECS = [
+    {
+        "id": "baseline",
+        "label": "Baseline (EMA 0-11)",
+        "short": "Baseline EMA",
+        "kind": "rvq",
+        "color": "#38bdf8",
+        "stage1_ckpt": "phase1_train_baseline_ckpt.pt",
+        "stage2_ckpt": "phase2_train_baseline_gen_ckpt.pt",
+        "summary": "1-NN EMA codebook across all 12 levels (Stage 1: 87.38%, Gen. PPL: 1,119)",
+    },
+    {
+        "id": "track_d0",
+        "label": "Pure abs() OMP (0-11)",
+        "short": "Pure abs() OMP",
+        "kind": "omp",
+        "color": "#f87171",
+        "stage1_ckpt": "phase1_train_track_b_s1_k12_ckpt.pt",
+        "stage2_ckpt": "phase2_train_track_d0_gen_ckpt.pt",
+        "summary": "Unit-sphere abs() Cholesky-OMP s=1 on all 12 levels (Stage 1: 92.6%, Gen. PPL: 4,960)",
+    },
+    {
+        "id": "track_hybrid",
+        "label": "Hybrid abs() (EMA 0-7, OMP 8-11)",
+        "short": "Hybrid abs()",
+        "kind": "hybrid",
+        "color": "#fbbf24",
+        "stage1_ckpt": "phase1_train_track_hybrid_ckpt.pt",
+        "stage2_ckpt": "phase2_train_track_hybrid_gen_ckpt.pt",
+        "summary": "EMA 0-7 + abs() OMP 8-11 under fixed STE (Stage 1: 93.00%, Gen. PPL: 1,534)",
+    },
+    {
+        "id": "track_hybrid_signed",
+        "label": "Hybrid Signed (EMA 0-7, signed OMP 8-11)",
+        "short": "Hybrid Signed (Ours)",
+        "kind": "hybrid",
+        "color": "#34d399",
+        "stage1_ckpt": "phase1_train_track_hybrid_signed_ckpt.pt",
+        "stage2_ckpt": "phase2_train_track_hybrid_signed_gen_ckpt.pt",
+        "summary": "Strongest result: EMA 0-7 + signed=True OMP 8-11 (Stage 1: 92.96%, Gen. PPL: 1,123)",
+    },
+]
+
+# Verified benchmark table from RESULT2.md (SS1-SS18)
+RESULT_POINTS = [
+    {"id": "baseline_gen", "label": "Baseline (EMA)", "s1_acc": 87.38, "s2_acc": 36.8, "rel_mse": 0.674, "gen_ppl": 1119, "entropy": 4.109, "repeat": 16.0, "group": "baseline"},
+    {"id": "track_a_gen", "label": "Track A (ITAD)", "s1_acc": 88.00, "s2_acc": 36.7, "rel_mse": 0.611, "gen_ppl": 1153, "entropy": 4.111, "repeat": 17.0, "group": "itad"},
+    {"id": "control_a_gen", "label": "Control A (Grad. Euclid)", "s1_acc": 86.46, "s2_acc": 34.65, "rel_mse": 0.700, "gen_ppl": 1168, "entropy": 4.142, "repeat": 17.5, "group": "control"},
+    {"id": "track_d0_gen", "label": "Pure abs() OMP (s=1)", "s1_acc": 92.60, "s2_acc": 21.4, "rel_mse": 0.661, "gen_ppl": 4960, "entropy": 4.057, "repeat": 10.5, "group": "omp"},
+    {"id": "track_c1_gen", "label": "Pure abs() OMP (s=2)", "s1_acc": 95.97, "s2_acc": 13.8, "rel_mse": 0.668, "gen_ppl": 3940, "entropy": 3.721, "repeat": 17.5, "group": "omp"},
+    {"id": "track_c1_signed_gen", "label": "Signed OMP (s=2)", "s1_acc": 95.87, "s2_acc": 15.8, "rel_mse": 0.778, "gen_ppl": 3278, "entropy": 4.550, "repeat": 8.0, "group": "signed"},
+    {"id": "control_b0a_gen", "label": "Control B0a (Signed s=1)", "s1_acc": 92.76, "s2_acc": 20.5, "rel_mse": 0.770, "gen_ppl": 1697, "entropy": 4.355, "repeat": 4.1, "group": "signed"},
+    {"id": "control_b0b_gen", "label": "Control B0b (abs+margin)", "s1_acc": 92.58, "s2_acc": 18.7, "rel_mse": 0.736, "gen_ppl": 6082, "entropy": 3.843, "repeat": 7.1, "group": "omp"},
+    {"id": "track_hybrid_gen", "label": "Hybrid abs() (EMA+OMP)", "s1_acc": 93.00, "s2_acc": 26.9, "rel_mse": 0.737, "gen_ppl": 1534, "entropy": 4.194, "repeat": 18.5, "group": "hybrid"},
+    {"id": "track_hybrid_l11_gen", "label": "Hybrid L11 only", "s1_acc": 91.47, "s2_acc": 38.93, "rel_mse": 0.740, "gen_ppl": 1576, "entropy": 4.252, "repeat": 15.1, "group": "hybrid"},
+    {"id": "track_hybrid_signed_gen", "label": "Hybrid Signed (OURS)", "s1_acc": 92.96, "s2_acc": 28.3, "rel_mse": 0.699, "gen_ppl": 1123, "entropy": 4.153, "repeat": 15.0, "group": "ours"},
+    {"id": "track_d0_gen_corr", "label": "OMP + Corrupt (collapse)", "s1_acc": 92.60, "s2_acc": 21.4, "rel_mse": 0.678, "gen_ppl": 228, "entropy": 2.540, "repeat": 47.5, "group": "collapse"},
+    {"id": "track_c3_gen_corr", "label": "Coupled + Corrupt (collapse)", "s1_acc": 95.97, "s2_acc": 14.2, "rel_mse": 0.681, "gen_ppl": 455, "entropy": 2.740, "repeat": 50.5, "group": "collapse"},
+    {"id": "control_b0a_upred_gen", "label": "Signed + u_pred (collapse)", "s1_acc": 92.76, "s2_acc": 21.1, "rel_mse": 0.758, "gen_ppl": 386, "entropy": 2.717, "repeat": 41.6, "group": "collapse"},
+]
+
+
+class _Cfg:
+    def __init__(self, **kw: Any):
+        self.__dict__.update(kw)
+
+
+class MinimalGenerator(nn.Module):
+    def __init__(self, vqvae_embed_dim: int, levels: list[int], is_idx: bool, sparsity: int, V: int):
+        super().__init__()
+        self.levels = levels
+        self.is_idx = is_idx
+        self.sparsity = sparsity
+        self.V = V
+        n_levels = len(levels)
+
+        cfg = _Cfg(n_embd=N_EMBD, n_head=N_HEAD, bias=True, dropout=0.0, use_qk_norm=True)
+        self.wte = nn.Linear(vqvae_embed_dim, N_EMBD, bias=True)
+        self.blocks = nn.ModuleList([Block(cfg) for _ in range(N_LAYER)])
+        self.ln_f = LayerNorm(N_EMBD, bias=True)
+        self.wle = nn.Embedding(n_levels, N_EMBD)
+
+        head_dim = N_EMBD // N_HEAD
+        pos_full = torch.cat(
+            [torch.zeros(1, dtype=torch.long)]
+            + [torch.arange(l, dtype=torch.long) for l in levels]
+        )
+        cos_full, sin_full = precompute_rope_cos_sin(pos_full, head_dim, 100000)
+        self.register_buffer("rope_cos", cos_full, persistent=False)
+        self.register_buffer("rope_sin", sin_full, persistent=False)
+
+        level_id_target = torch.cat(
+            [torch.full((l,), i, dtype=torch.long) for i, l in enumerate(levels)]
+        )
+        level_id_full = torch.cat([torch.full((1,), -1, dtype=torch.long), level_id_target])
+        same_level = level_id_full[:, None] == level_id_full[None, :]
+        is_prefix_col = level_id_full == -1
+        can_attend = same_level | is_prefix_col[None, :]
+        attn_mask = torch.where(can_attend, torch.zeros(()), torch.full((), float("-inf")))
+        self.register_buffer("attn_mask", attn_mask.view(1, 1, *attn_mask.shape), persistent=False)
+        self.register_buffer("level_id_target", level_id_target, persistent=False)
+
+        self.l0_query = nn.Parameter(torch.zeros(1, levels[0], vqvae_embed_dim))
+        if is_idx:
+            self.heads = nn.ModuleList([nn.Linear(N_EMBD, V) for _ in levels])
+        else:
+            self.support_heads = nn.ModuleList(
+                [nn.ModuleList([nn.Linear(N_EMBD, V) for _ in range(sparsity)]) for _ in levels]
+            )
+            self.alpha_heads = nn.ModuleList([nn.Linear(N_EMBD, sparsity) for _ in levels])
+
+    def forward_partial(self, x_target_so_far: torch.Tensor, prefix: torch.Tensor) -> torch.Tensor:
+        t_partial = x_target_so_far.shape[1]
+        mask = self.attn_mask[:, :, : t_partial + 1, : t_partial + 1]
+        cos, sin = self.rope_cos[: t_partial + 1], self.rope_sin[: t_partial + 1]
+        h_target = self.wte(x_target_so_far) + self.wle(self.level_id_target[:t_partial])
+        h_prefix = self.wte(prefix)
+        h = torch.cat([h_prefix, h_target], dim=1)
+        for block in self.blocks:
+            h = block(h, attn_mask=mask, rope_cos_sin=(cos, sin))
+        return self.ln_f(h)[:, 1:, :]
+
+
+class HybridGenerator(nn.Module):
+    def __init__(self, vqvae_embed_dim: int, levels: list[int], level_kinds: list[str], sparsity: int, V: int):
+        super().__init__()
+        self.levels = levels
+        self.level_kinds = level_kinds
+        self.sparsity = sparsity
+        self.V = V
+        n_levels = len(levels)
+
+        cfg = _Cfg(n_embd=N_EMBD, n_head=N_HEAD, bias=True, dropout=0.0, use_qk_norm=True)
+        self.wte = nn.Linear(vqvae_embed_dim, N_EMBD, bias=True)
+        self.blocks = nn.ModuleList([Block(cfg) for _ in range(N_LAYER)])
+        self.ln_f = LayerNorm(N_EMBD, bias=True)
+        self.wle = nn.Embedding(n_levels, N_EMBD)
+
+        head_dim = N_EMBD // N_HEAD
+        pos_full = torch.cat(
+            [torch.zeros(1, dtype=torch.long)]
+            + [torch.arange(l, dtype=torch.long) for l in levels]
+        )
+        cos_full, sin_full = precompute_rope_cos_sin(pos_full, head_dim, 100000)
+        self.register_buffer("rope_cos", cos_full, persistent=False)
+        self.register_buffer("rope_sin", sin_full, persistent=False)
+
+        level_id_target = torch.cat(
+            [torch.full((l,), i, dtype=torch.long) for i, l in enumerate(levels)]
+        )
+        level_id_full = torch.cat([torch.full((1,), -1, dtype=torch.long), level_id_target])
+        same_level = level_id_full[:, None] == level_id_full[None, :]
+        is_prefix_col = level_id_full == -1
+        can_attend = same_level | is_prefix_col[None, :]
+        attn_mask = torch.where(can_attend, torch.zeros(()), torch.full((), float("-inf")))
+        self.register_buffer("attn_mask", attn_mask.view(1, 1, *attn_mask.shape), persistent=False)
+        self.register_buffer("level_id_target", level_id_target, persistent=False)
+
+        self.l0_query = nn.Parameter(torch.zeros(1, levels[0], vqvae_embed_dim))
+
+        self.heads = nn.ModuleList()
+        self.support_heads = nn.ModuleList()
+        self.alpha_heads = nn.ModuleList()
+        for kind in level_kinds:
+            if kind == "ema":
+                self.heads.append(nn.Linear(N_EMBD, V))
+                self.support_heads.append(None)
+                self.alpha_heads.append(None)
+            else:
+                self.heads.append(None)
+                self.support_heads.append(nn.ModuleList([nn.Linear(N_EMBD, V) for _ in range(sparsity)]))
+                self.alpha_heads.append(nn.Linear(N_EMBD, sparsity))
+
+    def forward_partial(self, x_target_so_far: torch.Tensor, prefix: torch.Tensor) -> torch.Tensor:
+        t_partial = x_target_so_far.shape[1]
+        mask = self.attn_mask[:, :, : t_partial + 1, : t_partial + 1]
+        cos, sin = self.rope_cos[: t_partial + 1], self.rope_sin[: t_partial + 1]
+        h_target = self.wte(x_target_so_far) + self.wle(self.level_id_target[:t_partial])
+        h_prefix = self.wte(prefix)
+        h = torch.cat([h_prefix, h_target], dim=1)
+        for block in self.blocks:
+            h = block(h, attn_mask=mask, rope_cos_sin=(cos, sin))
+        return self.ln_f(h)[:, 1:, :]
+
+
+def _sample_from_logits(logits: torch.Tensor, temperature: float, gen_rng: torch.Generator) -> torch.Tensor:
+    if temperature <= 0.0:
+        return logits.argmax(-1)
+    probs = F.softmax(logits / temperature, dim=-1)
+    orig_shape = probs.shape[:-1]
+    flat = probs.reshape(-1, probs.shape[-1])
+    idx = torch.multinomial(flat, 1, generator=gen_rng).squeeze(-1)
+    return idx.reshape(orig_shape)
+
+
+def _text_metrics(text: str, token_ids: list[int]) -> dict[str, Any]:
+    clean_ids = [t for t in token_ids if t not in (0, 1)]
+    if clean_ids:
+        counts = Counter(clean_ids)
+        n = len(clean_ids)
+        entropy = -sum((c / n) * math.log(c / n) for c in counts.values())
+    else:
+        entropy = 0.0
+
+    words = text.split()
+    if len(words) >= 2:
+        word_rep = sum(1 for a, b in zip(words, words[1:]) if a == b) / (len(words) - 1)
+    else:
+        word_rep = 0.0
+
+    stripped = text.strip()
+    if len(stripped) >= 2:
+        char_rep = sum(1 for a, b in zip(stripped, stripped[1:]) if a == b) / (len(stripped) - 1)
+    else:
+        char_rep = 0.0
+
+    collapsed = entropy < 3.0 or word_rep > 0.35 or char_rep > 0.22
+    return {
+        "entropy": round(entropy, 3),
+        "word_repeat_pct": round(word_rep * 100.0, 1),
+        "char_repeat_pct": round(char_rep * 100.0, 1),
+        "status": "collapse" if collapsed else "healthy",
+    }
+
+
+class DemoRuntime:
+    def __init__(self, ckpt_dir: Path):
+        self.ckpt_dir = ckpt_dir
+        tok_dir = ROOT / "artifacts" / "tinystories"
+        cfg = OmegaConf.load(tok_dir / "config.yaml").tokenizer.pre_tokenizer
+        cfg.vocab_file_path = str(tok_dir / cfg.vocab_file_path)
+        cfg.merges_file_path = str(tok_dir / cfg.merges_file_path)
+        self.pre_tok = BPETokenizer.from_config(cfg)
+
+        self.models: dict[str, dict[str, Any]] = {}
+        for spec in VARIANT_SPECS:
+            s1_path = ckpt_dir / spec["stage1_ckpt"]
+            s2_path = ckpt_dir / spec["stage2_ckpt"]
+            if not s1_path.exists() or not s2_path.exists():
+                raise FileNotFoundError(f"Missing checkpoint for {spec['id']}: {s1_path} / {s2_path}")
+
+            ckpt = torch.load(s1_path, map_location="cpu", weights_only=False)
+            s1 = VQVAE(
+                **ckpt["common"],
+                vqvae_vocab_size=ckpt["vqvae_vocab_size"],
+                vector_quantizer_config=OmegaConf.create(ckpt["vq_cfg"]),
+            )
+            missing, unexpected = s1.load_state_dict(ckpt["state_dict"], strict=False)
+            bad = [k for k in missing + unexpected if not k.endswith("ema_usage")]
+            if bad:
+                raise RuntimeError(f"State dict mismatch for {spec['id']}: {bad}")
+            s1.eval()
+            for p in s1.parameters():
+                p.requires_grad_(False)
+
+            levels = list(s1.vq.levels)
+            if spec["kind"] == "hybrid":
+                s2 = HybridGenerator(s1.embed_dim, levels, list(s1.vq.kinds), sparsity=1, V=CODEBOOK_V)
+            else:
+                s2 = MinimalGenerator(s1.embed_dim, levels, is_idx=(spec["kind"] == "rvq"), sparsity=1, V=CODEBOOK_V)
+            s2_state = torch.load(s2_path, map_location="cpu", weights_only=True)
+            s2.load_state_dict(s2_state)
+            s2.eval()
+            for p in s2.parameters():
+                p.requires_grad_(False)
+
+            self.models[spec["id"]] = {
+                "spec": spec,
+                "s1": s1,
+                "s2": s2,
+                "levels": levels,
+            }
+
+        self.presets = self._load_presets()
+        self.flip_data = self._load_flip_json()
+
+    def _load_presets(self) -> list[dict[str, str]]:
+        presets: list[dict[str, str]] = []
+        val_path = self.ckpt_dir / "ts_val_0.json"
+        if val_path.exists():
+            with open(val_path) as f:
+                rows = json.load(f).get("rows", [])
+            for i in [0, 3, 7, 12, 19, 25]:
+                if i < len(rows):
+                    txt = rows[i]["row"]["text"].strip().replace("\n", " ")
+                    presets.append({"title": f"TinyStories Val #{i}", "text": txt[:520]})
+        if not presets:
+            presets.append({
+                "title": "Sample Story",
+                "text": (
+                    "Once upon a time, there was a little girl named Lily who loved to play "
+                    "in the garden. One sunny morning she found a tiny blue bird sitting on "
+                    "the wooden fence."
+                ),
+            })
+        return presets
+
+    def _load_flip_json(self) -> dict[str, Any] | None:
+        p = self.ckpt_dir / "diag_flip_hybrid_signed_results.json"
+        if p.exists():
+            with open(p) as f:
+                return json.load(f)
+        return None
+
+    def _encode_text(self, text: str) -> tuple[torch.Tensor, int]:
+        raw_ids = self.pre_tok.encode(text)[:CONTEXT_LEN]
+        real_len = len(raw_ids)
+        padded = raw_ids + [self.pre_tok.pad_token_id] * (CONTEXT_LEN - real_len)
+        return torch.tensor([padded], dtype=torch.long), real_len
+
+    def _token_pieces(self, ids: list[int]) -> list[str]:
+        return [self.pre_tok.decode([t], skip_special_tokens=False) for t in ids]
+
+    @torch.no_grad()
+    def _encode_level_by_level(self, model_entry: dict[str, Any], z: torch.Tensor):
+        """Return per-level (codes_list, z_hats_cumulative, z_rests_clean, level_kinds)."""
+        s1 = model_entry["s1"]
+        vq = s1.vq
+        kind = model_entry["spec"]["kind"]
+        levels = model_entry["levels"]
+        L = levels[-1]
+        num_levels = len(levels)
+
+        z_rest = z.float().clone()
+        z_hat = torch.zeros_like(z_rest)
+        codes_per_level: list[list[int]] = []
+        z_hats: list[torch.Tensor] = []
+        z_rests: list[torch.Tensor] = []
+        level_kinds: list[str] = []
+
+        for i, level in enumerate(levels):
+            z_rests.append(z_rest.clone())
+            if kind == "rvq":
+                flat_in = vq._down_for_quant(z_rest, i, level) if i != num_levels - 1 else z_rest
+                cond = vq._align_cond(z_hat, i, level)
+                flat_in = vq._itad_forward(flat_in, cond, i)
+                emb_i = vq.embeddings[i]
+                idx = torch.argmin(vq._distances(flat_in.reshape(-1, s1.embed_dim), emb_i.weight), dim=1).view(1, level)
+                q_blc = vq._itad_inverse(emb_i(idx), cond, i)
+                quantized = vq._up_to_full(q_blc, i, L) if i != num_levels - 1 else q_blc
+                quantized = vq._apply_quant_resi(quantized, i)
+                codes_per_level.append(idx[0].tolist())
+                level_kinds.append("ema")
+            elif kind == "omp":
+                flat_in = vq._downsample(z_rest, level) if i != num_levels - 1 else z_rest
+                u_hat, support, _ = vq.quantizers[i](flat_in)
+                quantized = vq._upsample(u_hat, L) if i != num_levels - 1 else u_hat
+                quantized = vq._apply_quant_resi(quantized, i)
+                codes_per_level.append(support[0, :, 0].tolist())
+                level_kinds.append("omp")
+            else:
+                flat_in = vq._downsample(z_rest, level) if i != num_levels - 1 else z_rest
+                unit = vq.units[i]
+                if vq.kinds[i] == "ema":
+                    q_blc, idx = unit(flat_in, training=False)
+                    codes_per_level.append(idx[0].tolist())
+                    level_kinds.append("ema")
+                else:
+                    q_blc, support, _ = unit(flat_in)
+                    codes_per_level.append(support[0, :, 0].tolist())
+                    level_kinds.append("omp-signed" if unit.signed else "omp")
+                quantized = vq._upsample(q_blc, L) if i != num_levels - 1 else q_blc
+                quantized = vq._apply_quant_resi(quantized, i)
+
+            z_hat = z_hat + quantized
+            z_rest = z_rest - quantized
+            z_hats.append(z_hat.clone())
+
+        return codes_per_level, z_hats, z_rests, level_kinds
+
+    @torch.no_grad()
+    def reconstruct(self, text: str) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        x, real_len = self._encode_text(text)
+        target_ids = x[0, :real_len].tolist()
+        target_pieces = self._token_pieces(target_ids)
+
+        variants_out = []
+        for spec in VARIANT_SPECS:
+            entry = self.models[spec["id"]]
+            s1 = entry["s1"]
+            z = s1.encode_z(x)
+            sig_power = float(z.pow(2).mean().item()) + 1e-12
+            codes_per_level, z_hats, _, level_kinds = self._encode_level_by_level(entry, z)
+
+            trajectory = []
+            for lvl_idx, zh in enumerate(z_hats):
+                pred_ids = s1.decoder(zh).argmax(-1)[0, :real_len].tolist()
+                matches = [a == b for a, b in zip(target_ids, pred_ids)]
+                acc = sum(matches) / max(real_len, 1)
+                rel_mse = float((zh - z).pow(2).mean().item() / sig_power)
+                trajectory.append({
+                    "level": lvl_idx,
+                    "size": entry["levels"][lvl_idx],
+                    "kind": level_kinds[lvl_idx],
+                    "acc": round(acc * 100.0, 2),
+                    "rel_mse": round(rel_mse, 4),
+                    "text": self.pre_tok.decode(pred_ids, skip_special_tokens=True),
+                    "pieces": self._token_pieces(pred_ids),
+                    "matches": matches,
+                })
+
+            final = trajectory[-1]
+            variants_out.append({
+                "id": spec["id"],
+                "label": spec["label"],
+                "short": spec["short"],
+                "color": spec["color"],
+                "final_acc": final["acc"],
+                "final_rel_mse": final["rel_mse"],
+                "trajectory": trajectory,
+            })
+
+        return {
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "n_tokens": real_len,
+            "target_pieces": target_pieces,
+            "variants": variants_out,
+        }
+
+    @torch.no_grad()
+    def perturb(self, text: str, eps: float, seed: int, mode: str) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        x, real_len = self._encode_text(text)
+        target_ids = x[0, :real_len].tolist()
+        eps = float(max(0.0, min(eps, 0.5)))
+        mode = "isolated" if mode == "isolated" else "cascaded"
+
+        variants_out = []
+        for spec in VARIANT_SPECS:
+            entry = self.models[spec["id"]]
+            s1 = entry["s1"]
+            vq = s1.vq
+            kind = spec["kind"]
+            levels = entry["levels"]
+            z = s1.encode_z(x)
+            z_std = float(z.std().item())
+
+            clean_codes, clean_zhats, clean_zrests, level_kinds = self._encode_level_by_level(entry, z)
+
+            rng = torch.Generator().manual_seed(int(seed))
+            noise = torch.randn(z.shape, generator=rng) * (eps * z_std)
+
+            if mode == "cascaded":
+                noisy_codes, noisy_zhats, _, _ = self._encode_level_by_level(entry, z + noise)
+                final_noisy_zhat = noisy_zhats[-1]
+            else:
+                noisy_codes = []
+                for i, level in enumerate(levels):
+                    zr = clean_zrests[i]
+                    zr_std = float(zr.std().item())
+                    n_i = torch.randn(zr.shape, generator=rng) * (eps * zr_std)
+                    zr_noisy = zr + n_i
+                    if kind == "rvq":
+                        flat_in = vq._down_for_quant(zr_noisy, i, level) if i != len(levels) - 1 else zr_noisy
+                        cond = vq._align_cond(clean_zhats[i - 1] if i > 0 else torch.zeros_like(zr), i, level)
+                        flat_in = vq._itad_forward(flat_in, cond, i)
+                        idx = torch.argmin(
+                            vq._distances(flat_in.reshape(-1, s1.embed_dim), vq.embeddings[i].weight), dim=1
+                        ).view(1, level)
+                        noisy_codes.append(idx[0].tolist())
+                    elif kind == "omp":
+                        flat_in = vq._downsample(zr_noisy, level) if i != len(levels) - 1 else zr_noisy
+                        _, support, _ = vq.quantizers[i](flat_in)
+                        noisy_codes.append(support[0, :, 0].tolist())
+                    else:
+                        flat_in = vq._downsample(zr_noisy, level) if i != len(levels) - 1 else zr_noisy
+                        unit = vq.units[i]
+                        if vq.kinds[i] == "ema":
+                            _, idx = unit(flat_in, training=False)
+                            noisy_codes.append(idx[0].tolist())
+                        else:
+                            _, support, _ = unit(flat_in)
+                            noisy_codes.append(support[0, :, 0].tolist())
+                _, casc_zhats, _, _ = self._encode_level_by_level(entry, z + noise)
+                final_noisy_zhat = casc_zhats[-1]
+
+            per_level_flips = []
+            flip_rates = []
+            for c_clean, c_noisy in zip(clean_codes, noisy_codes):
+                flips = [1 if a != b else 0 for a, b in zip(c_clean, c_noisy)]
+                per_level_flips.append(flips)
+                flip_rates.append(round(sum(flips) / max(len(flips), 1) * 100.0, 1))
+
+            clean_pred = s1.decoder(clean_zhats[-1]).argmax(-1)[0, :real_len].tolist()
+            noisy_pred = s1.decoder(final_noisy_zhat).argmax(-1)[0, :real_len].tolist()
+            clean_acc = sum(a == b for a, b in zip(target_ids, clean_pred)) / max(real_len, 1)
+            noisy_acc = sum(a == b for a, b in zip(target_ids, noisy_pred)) / max(real_len, 1)
+
+            variants_out.append({
+                "id": spec["id"],
+                "label": spec["label"],
+                "short": spec["short"],
+                "color": spec["color"],
+                "levels": levels,
+                "level_kinds": level_kinds,
+                "mean_flip_pct": round(sum(flip_rates) / len(flip_rates), 1),
+                "flip_rates": flip_rates,
+                "flip_grid": per_level_flips,
+                "clean_acc": round(clean_acc * 100.0, 1),
+                "noisy_acc": round(noisy_acc * 100.0, 1),
+                "noisy_text": self.pre_tok.decode(noisy_pred, skip_special_tokens=True),
+            })
+
+        return {
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "eps": eps,
+            "mode": mode,
+            "variants": variants_out,
+        }
+
+    @torch.no_grad()
+    def generate(self, seed: int, temperature: float) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        temperature = float(max(0.0, min(temperature, 2.0)))
+
+        variants_out = []
+        for spec in VARIANT_SPECS:
+            entry = self.models[spec["id"]]
+            s1 = entry["s1"]
+            s2 = entry["s2"]
+            vq = s1.vq
+            kind = spec["kind"]
+            levels = entry["levels"]
+            L = levels[-1]
+
+            gen_rng = torch.Generator().manual_seed(int(seed))
+            prefix_id = torch.full((1, 1), self.pre_tok.pad_token_id, dtype=torch.long)
+            prefix = s1.encoder.wte(prefix_id).detach()
+            z_hat = torch.zeros(1, L, s1.embed_dim)
+            x_so_far = s2.l0_query.clone()
+
+            level_texts = []
+            level_kinds = []
+            for level_idx, level in enumerate(levels):
+                h = s2.forward_partial(x_so_far, prefix)
+                h_level = h[:, -level:, :]
+
+                if kind == "rvq":
+                    idx_level = _sample_from_logits(s2.heads[level_idx](h_level), temperature, gen_rng)
+                    z_q_level = vq.embeddings[level_idx](idx_level)
+                    cond = vq._align_cond(z_hat, level_idx, level)
+                    z_q_level = vq._itad_inverse(z_q_level, cond, level_idx)
+                    quantized = vq._up_to_full(z_q_level, level_idx, L) if level_idx != len(levels) - 1 else z_q_level
+                    quantized = vq._apply_quant_resi(quantized, level_idx)
+                    level_kinds.append("ema")
+                elif kind == "omp":
+                    D = F.normalize(vq.quantizers[level_idx].dictionary, p=2, dim=-1)
+                    alpha_pred = s2.alpha_heads[level_idx](h_level)
+                    support_logits = torch.stack(
+                        [head(h_level) for head in s2.support_heads[level_idx]], dim=2
+                    )
+                    support_pred = _sample_from_logits(support_logits, temperature, gen_rng)
+                    u_hat = (alpha_pred.unsqueeze(-1) * D[support_pred]).sum(dim=2)
+                    quantized = vq._upsample(u_hat, L) if level_idx != len(levels) - 1 else u_hat
+                    quantized = vq._apply_quant_resi(quantized, level_idx)
+                    level_kinds.append("omp")
+                else:
+                    unit = vq.units[level_idx]
+                    if vq.kinds[level_idx] == "ema":
+                        idx_level = _sample_from_logits(s2.heads[level_idx](h_level), temperature, gen_rng)
+                        z_q_level = unit.embedding(idx_level)
+                        level_kinds.append("ema")
+                    else:
+                        D = F.normalize(unit.dictionary, p=2, dim=-1)
+                        alpha_pred = s2.alpha_heads[level_idx](h_level)
+                        support_logits = torch.stack(
+                            [head(h_level) for head in s2.support_heads[level_idx]], dim=2
+                        )
+                        support_pred = _sample_from_logits(support_logits, temperature, gen_rng)
+                        z_q_level = (alpha_pred.unsqueeze(-1) * D[support_pred]).sum(dim=2)
+                        level_kinds.append("omp-signed" if unit.signed else "omp")
+                    quantized = vq._upsample(z_q_level, L) if level_idx != len(levels) - 1 else z_q_level
+                    quantized = vq._apply_quant_resi(quantized, level_idx)
+
+                z_hat = z_hat + quantized
+                if level_idx + 1 < len(levels):
+                    nxt = F.interpolate(
+                        z_hat.transpose(-1, -2), size=(levels[level_idx + 1],), mode="area"
+                    ).transpose(-1, -2)
+                    x_so_far = torch.cat([x_so_far, nxt], dim=1)
+
+                tok_ids = s1.decoder(z_hat).argmax(-1)[0].tolist()
+                level_texts.append(self.pre_tok.decode(tok_ids, skip_special_tokens=True))
+
+            final_ids = s1.decoder(z_hat).argmax(-1)[0].tolist()
+            final_text = level_texts[-1]
+            variants_out.append({
+                "id": spec["id"],
+                "label": spec["label"],
+                "short": spec["short"],
+                "color": spec["color"],
+                "levels": levels,
+                "level_kinds": level_kinds,
+                "level_texts": level_texts,
+                "text": final_text,
+                "metrics": _text_metrics(final_text, final_ids),
+            })
+
+        return {
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "seed": int(seed),
+            "temperature": temperature,
+            "variants": variants_out,
+        }
+
+    def metadata(self) -> dict[str, Any]:
+        return {
+            "variants": VARIANT_SPECS,
+            "presets": self.presets,
+            "results": RESULT_POINTS,
+            "flip_data": self.flip_data,
+        }
+
+
+XSUM_VARIANT_SPECS = [
+    {
+        "id": "baseline",
+        "label": "XSum Baseline (EMA 0-8)",
+        "short": "Baseline EMA",
+        "color": "#38bdf8",
+        "description": "All 9 levels EMA RVQ (33.8M S1 + 18.1M S2 + frozen GPT-2 124M)",
+    },
+    {
+        "id": "hybrid_signed",
+        "label": "XSum Hybrid Signed (EMA 0-5, signed OMP 6-8)",
+        "short": "Hybrid Signed (Ours)",
+        "color": "#34d399",
+        "description": "6 coarse EMA + 3 fine signed=True OMP s=1 (33.8M S1 + 18.1M S2 + frozen GPT-2 124M)",
+    },
+]
+
+
+class XSumRuntime:
+    """Thread-safe runtime for Large XSum conditional summarization (Baseline vs. Hybrid Signed)."""
+
+    def __init__(self, xsum_dir: Path):
+        self.xsum_dir = xsum_dir
+        self.available = False
+        self.device_name = "cpu"
+        self.variants: dict[str, dict[str, Any]] = {}
+        self.presets: list[dict[str, Any]] = []
+        self.benchmarks: dict[str, Any] = {}
+        self._lock = threading.Lock()
+
+        if not _XSUM_DEPS_OK:
+            return
+
+        required = [
+            xsum_dir / "stage1_baseline.pt",
+            xsum_dir / "stage1_hybrid_signed.pt",
+            xsum_dir / "stage2_baseline.pt",
+            xsum_dir / "stage2_hybrid_signed.pt",
+        ]
+        if not all(p.exists() for p in required):
+            return
+
+        self.device = pick_xsum_device()
+        self.device_name = str(self.device)
+        self.tok = get_xsum_tokenizer()
+        self.scorer = rouge_scorer.RougeScorer(["rouge1", "rouge2", "rougeL"], use_stemmer=True)
+        self.gpt2 = GPT2Model.from_pretrained("gpt2", local_files_only=True).to(self.device).eval()
+        for p in self.gpt2.parameters():
+            p.requires_grad_(False)
+
+        for spec in XSUM_VARIANT_SPECS:
+            vid = spec["id"]
+            s1, _ = load_xsum_s1(str(xsum_dir / f"stage1_{vid}.pt"), self.device)
+            s2_ckpt = torch.load(xsum_dir / f"stage2_{vid}.pt", map_location="cpu", weights_only=False)
+            gen = XSumNextConceptGenerator(
+                vqvae_embed_dim=s2_ckpt["vqvae_embed_dim"],
+                levels=s2_ckpt["levels"],
+                level_kinds=s2_ckpt["level_kinds"],
+                codebook_v=s2_ckpt["codebook_v"],
+                prefix_len=s2_ckpt["prefix_len"],
+                n_embd=s2_ckpt["n_embd"],
+                n_layer=s2_ckpt["n_layer"],
+                n_head=s2_ckpt["n_head"],
+                dropout=0.0,
+            )
+            gen.load_state_dict(s2_ckpt["state_dict"])
+            gen.to(self.device).eval()
+            for p in gen.parameters():
+                p.requires_grad_(False)
+            self.variants[vid] = {
+                "spec": spec,
+                "s1": s1,
+                "s2": gen,
+                "level_kinds": list(s2_ckpt["level_kinds"]),
+            }
+
+            s1_m_path = xsum_dir / f"stage1_{vid}_metrics.json"
+            s2_r_path = xsum_dir / f"stage2_{vid}_results.json"
+            s1_m = json.loads(s1_m_path.read_text())["final"] if s1_m_path.exists() else {}
+            s2_r = json.loads(s2_r_path.read_text()) if s2_r_path.exists() else {}
+            self.benchmarks[vid] = {
+                "stage1": s1_m,
+                "greedy": s2_r.get("final_greedy", {}),
+                "sampled": s2_r.get("final_sampled", {}),
+            }
+
+        samples_path = xsum_dir / "test_samples_500.json"
+        if samples_path.exists():
+            raw = json.loads(samples_path.read_text())
+            for i, row in enumerate(raw[:24]):
+                summ = row["summary"].strip()
+                title = f"BBC Test #{i}: {summ[:68]}{'...' if len(summ) > 68 else ''}"
+                self.presets.append({
+                    "idx": i,
+                    "id": row.get("id", str(i)),
+                    "title": title,
+                    "document": row["document"].strip(),
+                    "summary": summ,
+                })
+
+        self.available = True
+
+    def metadata(self) -> dict[str, Any]:
+        return {
+            "available": self.available,
+            "device": self.device_name,
+            "levels": list(XSUM_LEVELS) if _XSUM_DEPS_OK else [],
+            "variants": XSUM_VARIANT_SPECS,
+            "benchmarks": self.benchmarks,
+            "presets": self.presets,
+        }
+
+    def _encode_article(self, article: str) -> tuple[torch.Tensor, int]:
+        ids = self.tok.encode(article.strip(), add_special_tokens=False)[:XSUM_PREFIX_LEN]
+        n_tok = len(ids)
+        if n_tok < XSUM_PREFIX_LEN:
+            ids = ids + [XSUM_PAD_ID] * (XSUM_PREFIX_LEN - n_tok)
+        return torch.tensor([ids], dtype=torch.long), n_tok
+
+    @torch.no_grad()
+    def summarize(
+        self,
+        article: str,
+        reference: str = "",
+        temperature: float = 0.0,
+        top_p: float = 0.9,
+        seed: int = 42,
+    ) -> dict[str, Any]:
+        if not self.available:
+            raise RuntimeError("XSum checkpoints are not loaded.")
+        t0 = time.perf_counter()
+        temperature = float(max(0.0, min(temperature, 1.5)))
+        top_p = float(max(0.1, min(top_p, 1.0)))
+        prefix_ids, n_doc_tokens = self._encode_article(article)
+
+        variants_out = []
+        with self._lock:
+            for spec in XSUM_VARIANT_SPECS:
+                entry = self.variants[spec["id"]]
+                stage_tensors = generate_summaries_batch(
+                    entry["s2"],
+                    entry["s1"],
+                    self.gpt2,
+                    prefix_ids,
+                    self.device,
+                    temperature=temperature,
+                    top_p=top_p,
+                    return_stages=True,
+                    seed=int(seed),
+                )
+                stage_texts = [decode_summary_ids(self.tok, t[0]) for t in stage_tensors]
+                final_text = stage_texts[-1]
+                health = xsum_text_health([final_text])
+                rouge = None
+                if reference.strip():
+                    sc = self.scorer.score(reference.strip(), final_text)
+                    rouge = {
+                        "rouge1": round(sc["rouge1"].fmeasure * 100.0, 2),
+                        "rouge2": round(sc["rouge2"].fmeasure * 100.0, 2),
+                        "rougeL": round(sc["rougeL"].fmeasure * 100.0, 2),
+                    }
+                variants_out.append({
+                    "id": spec["id"],
+                    "label": spec["label"],
+                    "short": spec["short"],
+                    "color": spec["color"],
+                    "levels": list(XSUM_LEVELS),
+                    "level_kinds": [
+                        "omp-signed" if k == "omp" else "ema" for k in entry["level_kinds"]
+                    ],
+                    "stage_texts": stage_texts,
+                    "summary": final_text,
+                    "rouge": rouge,
+                    "health": health,
+                })
+
+        return {
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "device": self.device_name,
+            "n_doc_tokens": n_doc_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+            "seed": int(seed),
+            "variants": variants_out,
+        }
+
+
+HTML_PAGE = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>NCM Sparse Coding Playground — Baseline vs. Signed Hybrid OMP</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --panel: #131a2e;
+    --panel-2: #19233d;
+    --border: #263459;
+    --text: #e6edf7;
+    --muted: #8fa1c7;
+    --accent: #34d399;
+    --blue: #38bdf8;
+    --amber: #fbbf24;
+    --red: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    background: var(--bg); color: var(--text); line-height: 1.5;
+  }
+  header {
+    padding: 20px 28px; border-bottom: 1px solid var(--border);
+    background: linear-gradient(180deg, #111830 0%, #0b1020 100%);
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px;
+  }
+  header h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.01em; }
+  header p { margin: 4px 0 0; font-size: 13px; color: var(--muted); }
+  .hero-pills { display: flex; gap: 10px; flex-wrap: wrap; }
+  .pill {
+    padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    border: 1px solid var(--border); background: var(--panel);
+  }
+  .pill.win { border-color: rgba(52, 211, 153, 0.5); color: var(--accent); background: rgba(52, 211, 153, 0.08); }
+  nav {
+    display: flex; gap: 6px; padding: 12px 28px; border-bottom: 1px solid var(--border);
+    background: var(--panel); overflow-x: auto;
+  }
+  nav button {
+    border: 1px solid transparent; background: transparent; color: var(--muted);
+    padding: 8px 14px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600;
+    white-space: nowrap; transition: 0.15s ease;
+  }
+  nav button:hover { color: var(--text); background: var(--panel-2); }
+  nav button.active {
+    color: var(--text); background: var(--panel-2); border-color: var(--accent);
+  }
+  main { max-width: 1400px; margin: 0 auto; padding: 22px 28px 60px; }
+  .tab { display: none; }
+  .tab.active { display: block; }
+  .controls {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    padding: 16px; margin-bottom: 18px; display: flex; flex-direction: column; gap: 12px;
+  }
+  .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+  textarea {
+    width: 100%; min-height: 78px; background: #0c1224; color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; resize: vertical;
+  }
+  select, input[type="number"] {
+    background: #0c1224; color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 7px 10px; font-size: 13px;
+  }
+  input[type="range"] { accent-color: var(--accent); cursor: pointer; }
+  .btn {
+    background: var(--accent); color: #052216; border: none; border-radius: 8px;
+    padding: 8px 16px; font-size: 13px; font-weight: 700; cursor: pointer;
+  }
+  .btn:hover { filter: brightness(1.08); }
+  .btn.secondary { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr)); gap: 16px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    padding: 16px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .card.featured { border-color: rgba(52, 211, 153, 0.6); box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.18); }
+  .card-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .card-title { font-weight: 700; font-size: 14px; display: flex; align-items: center; gap: 8px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+  .metrics { display: flex; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+  .metric-val { color: var(--text); font-weight: 700; font-family: ui-monospace, Menlo, monospace; }
+  .badge {
+    font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px;
+    text-transform: uppercase; letter-spacing: 0.03em;
+  }
+  .badge.healthy { background: rgba(52, 211, 153, 0.15); color: var(--accent); }
+  .badge.collapse { background: rgba(248, 113, 113, 0.18); color: var(--red); }
+  .badge.ema { background: rgba(56, 189, 248, 0.16); color: var(--blue); }
+  .badge.omp { background: rgba(248, 113, 113, 0.16); color: var(--red); }
+  .badge.omp-signed { background: rgba(52, 211, 153, 0.18); color: var(--accent); }
+  .text-box {
+    background: #0c1224; border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 13px; line-height: 1.65; white-space: pre-wrap; word-break: break-word;
+    min-height: 92px;
+  }
+  .tok-ok { color: #dbeafe; }
+  .tok-err {
+    background: rgba(248, 113, 113, 0.28); color: #fecaca;
+    border-bottom: 2px solid var(--red); border-radius: 3px; padding: 0 1px;
+  }
+  .heatmap { display: flex; flex-direction: column; gap: 3px; background: #0c1224; padding: 10px; border-radius: 8px; border: 1px solid var(--border); }
+  .hm-row { display: flex; align-items: center; gap: 8px; font-size: 11px; font-family: ui-monospace, Menlo, monospace; }
+  .hm-lbl { width: 92px; color: var(--muted); flex-shrink: 0; }
+  .hm-cells { flex: 1; display: flex; height: 11px; gap: 1px; }
+  .hm-cell { flex: 1; border-radius: 1px; background: #1e293b; }
+  .hm-cell.flip { background: #f87171; }
+  .hm-pct { width: 44px; text-align: right; color: var(--text); flex-shrink: 0; }
+  .status-line { font-size: 12px; color: var(--muted); }
+  .chart-wrap { background: #0c1224; border: 1px solid var(--border); border-radius: 10px; padding: 12px; overflow-x: auto; }
+  svg text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--muted); font-weight: 600; }
+  tr.highlight-row { background: rgba(52, 211, 153, 0.08); }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>NCM Sparse Coding Playground</h1>
+    <p>Live side-by-side comparison of Baseline (EMA) vs. Pure abs() OMP vs. Hybrid abs() vs. <strong>Hybrid Signed (Ours)</strong></p>
+  </div>
+  <div class="hero-pills">
+    <span class="pill">TinyStories EMA: 87.4% S1 &middot; 1,119 PPL</span>
+    <span class="pill win">TinyStories Hybrid Signed: 93.0% S1 &middot; 1,123 PPL</span>
+    <span class="pill win">Large XSum BBC: Hybrid Signed 15.3 R1 &middot; 6.3% rep vs EMA 11.8 R1 &middot; 38.7% rep</span>
+  </div>
+</header>
+
+<nav>
+  <button class="active" data-tab="reconstruct">1. Reconstruction &amp; Hierarchy Slider</button>
+  <button data-tab="perturb">2. Perturbation &amp; Flip-Rate Lab</button>
+  <button data-tab="generate">3. Free-Running Generation</button>
+  <button data-tab="results">4. Full Study Results (RESULT2.md)</button>
+  <button data-tab="xsum">5. Large XSum News Summarizer (BBC)</button>
+</nav>
+
+<main>
+  <!-- TAB 1 -->
+  <section id="tab-reconstruct" class="tab active">
+    <div class="controls">
+      <div class="row">
+        <label style="font-size:13px;color:var(--muted)">Preset text:</label>
+        <select id="rec-preset"></select>
+        <button class="btn" id="rec-run">Encode &amp; Reconstruct</button>
+        <span class="status-line" id="rec-status"></span>
+      </div>
+      <textarea id="rec-text"></textarea>
+      <div class="row">
+        <label style="font-size:13px;font-weight:600">Hierarchy Level: <span id="rec-lvl-label" style="color:var(--accent)">11 (size 128 — Full)</span></label>
+        <input type="range" id="rec-slider" min="0" max="11" value="11" style="flex:1;min-width:220px" />
+        <button class="btn secondary" id="rec-play">&#9654; Animate L0 &rarr; L11</button>
+      </div>
+    </div>
+    <div id="rec-grid" class="grid-2"></div>
+  </section>
+
+  <!-- TAB 2 -->
+  <section id="tab-perturb" class="tab">
+    <div class="controls">
+      <div class="row">
+        <label style="font-size:13px;color:var(--muted)">Preset:</label>
+        <select id="pert-preset"></select>
+        <label style="font-size:13px">Noise &epsilon;: <strong id="pert-eps-lbl" style="color:var(--accent)">0.05</strong> &times; std(z)</label>
+        <input type="range" id="pert-eps" min="0" max="0.25" step="0.01" value="0.05" style="width:180px" />
+        <label style="font-size:13px">Mode:</label>
+        <select id="pert-mode">
+          <option value="cascaded">Cascaded (perturb z once)</option>
+          <option value="isolated">Isolated per-level (no cascade)</option>
+        </select>
+        <label style="font-size:13px">Seed:</label>
+        <input type="number" id="pert-seed" value="0" min="0" max="9999" style="width:74px" />
+        <button class="btn" id="pert-run">Measure Flips</button>
+        <span class="status-line" id="pert-status"></span>
+      </div>
+      <textarea id="pert-text"></textarea>
+    </div>
+    <div id="pert-grid" class="grid-2"></div>
+  </section>
+
+  <!-- TAB 3 -->
+  <section id="tab-generate" class="tab">
+    <div class="controls">
+      <div class="row">
+        <label style="font-size:13px">Seed:</label>
+        <input type="number" id="gen-seed" value="42" min="0" max="99999" style="width:88px" />
+        <label style="font-size:13px">Temperature: <strong id="gen-temp-lbl" style="color:var(--accent)">1.00</strong></label>
+        <input type="range" id="gen-temp" min="0.5" max="1.4" step="0.05" value="1.0" style="width:160px" />
+        <button class="btn" id="gen-run">Generate Side-by-Side</button>
+        <button class="btn secondary" id="gen-random">Random Seed</button>
+        <span class="status-line" id="gen-status"></span>
+      </div>
+      <div class="row">
+        <label style="font-size:13px;font-weight:600">Inspect Generation Level: <span id="gen-lvl-label" style="color:var(--accent)">11 (size 128 — Final)</span></label>
+        <input type="range" id="gen-slider" min="0" max="11" value="11" style="flex:1;min-width:220px" />
+      </div>
+    </div>
+    <div id="gen-grid" class="grid-2"></div>
+  </section>
+
+  <!-- TAB 4 -->
+  <section id="tab-results" class="tab">
+    <div class="grid-2" style="margin-bottom:18px">
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">Pareto Frontier: Stage 1 Accuracy vs. Free-Running Gen. PPL</div>
+          <span class="status-line">Lower PPL + Higher Acc = Better</span>
+        </div>
+        <div class="chart-wrap" id="chart-pareto"></div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">Collapse Detector: Unigram Entropy H vs. Word-Repeat %</div>
+          <span class="status-line">Shaded = Fake-win repetition collapse zone</span>
+        </div>
+        <div class="chart-wrap" id="chart-collapse"></div>
+      </div>
+    </div>
+    <div class="card" style="margin-bottom:18px">
+      <div class="card-head">
+        <div class="card-title">Per-Level Flip-Rate @ &epsilon;=0.05 (500 Held-Out TinyStories)</div>
+        <span class="status-line">EMA levels 0-7 + Signed OMP levels 8-11</span>
+      </div>
+      <div class="chart-wrap" id="chart-flips"></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><div class="card-title">Summary Table (RESULT2.md TinyStories Benchmarks)</div></div>
+      <div style="overflow-x:auto"><table id="results-table"></table></div>
+    </div>
+  </section>
+
+  <!-- TAB 5: LARGE XSUM NEWS SUMMARIZER -->
+  <section id="tab-xsum" class="tab">
+    <div class="controls">
+      <div class="row">
+        <label style="font-size:13px;color:var(--muted)">Held-out BBC Article:</label>
+        <select id="xsum-preset" style="max-width:540px"></select>
+        <label style="font-size:13px">Temp: <strong id="xsum-temp-lbl" style="color:var(--accent)">0.00</strong></label>
+        <input type="range" id="xsum-temp" min="0.0" max="1.0" step="0.05" value="0.0" style="width:130px" />
+        <label style="font-size:13px">Seed:</label>
+        <input type="number" id="xsum-seed" value="42" min="0" max="99999" style="width:76px" />
+        <button class="btn" id="xsum-run">Summarize Side-by-Side</button>
+        <span class="status-line" id="xsum-status"></span>
+      </div>
+      <div class="grid-2">
+        <div>
+          <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px">BBC News Article (first 256 BPE tokens fed to frozen GPT-2 prefix encoder)</label>
+          <textarea id="xsum-article" style="min-height:130px"></textarea>
+        </div>
+        <div>
+          <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px">Gold BBC Reference Summary (optional — used for live ROUGE-1/2/L)</label>
+          <textarea id="xsum-ref" style="min-height:130px"></textarea>
+        </div>
+      </div>
+      <div class="row">
+        <label style="font-size:13px;font-weight:600">Coarse-to-Fine Crystallization: <span id="xsum-lvl-label" style="color:var(--accent)">L8 (size 48 — Final)</span></label>
+        <input type="range" id="xsum-slider" min="0" max="8" value="8" style="flex:1;min-width:220px" />
+        <button class="btn secondary" id="xsum-play">&#9654; Animate L0 (4) &rarr; L8 (48)</button>
+      </div>
+    </div>
+    <div id="xsum-grid" class="grid-2" style="margin-bottom:18px"></div>
+    <div class="card">
+      <div class="card-head">
+        <div class="card-title">Large XSum Held-Out Benchmark (204k train &middot; 256 test BBC articles &middot; 50,304 GPT-2 BPE vocab)</div>
+        <span class="status-line">33.8M Stage 1 VQ-VAE (5k steps) + 18.1M Stage 2 Next-Concept Generator (3k steps) + frozen GPT-2 124M</span>
+      </div>
+      <div style="overflow-x:auto"><table id="xsum-bench-table"></table></div>
+    </div>
+  </section>
+</main>
+
+<script>
+let META = null;
+let XSUM_META = null;
+let lastRec = null;
+let lastGen = null;
+let lastXsum = null;
+let animTimer = null;
+let xsumAnimTimer = null;
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+document.querySelectorAll("nav button").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("nav button").forEach(b => b.classList.remove("active"));
+    document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
+    btn.classList.add("active");
+    document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
+  });
+});
+
+async function api(path, body = null) {
+  const opts = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
+  const res = await fetch(path, opts);
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+
+function renderRecLevel(lvl) {
+  if (!lastRec) return;
+  const sizes = [1, 8, 16, 24, 32, 40, 52, 64, 76, 92, 108, 128];
+  document.getElementById("rec-lvl-label").textContent = `${lvl} (size ${sizes[lvl]}${lvl === 11 ? " — Full" : ""})`;
+  const grid = document.getElementById("rec-grid");
+  grid.innerHTML = lastRec.variants.map(v => {
+    const step = v.trajectory[lvl];
+    const featured = v.id === "track_hybrid_signed" ? " featured" : "";
+    const diffHtml = step.pieces.map((p, idx) => {
+      const ok = step.matches[idx];
+      const tgt = lastRec.target_pieces[idx] || "";
+      return ok
+        ? `<span class="tok-ok">${esc(p)}</span>`
+        : `<span class="tok-err" title="Expected: ${esc(tgt)}">${esc(p)}</span>`;
+    }).join("");
+    return `
+      <div class="card${featured}">
+        <div class="card-head">
+          <div class="card-title"><span class="dot" style="background:${v.color}"></span>${esc(v.label)}</div>
+          <span class="badge ${step.kind}">${step.kind}</span>
+        </div>
+        <div class="metrics">
+          <span>Level ${lvl} Acc: <span class="metric-val">${step.acc.toFixed(1)}%</span></span>
+          <span>Rel-MSE: <span class="metric-val">${step.rel_mse.toFixed(4)}</span></span>
+          <span>Final L11 Acc: <span class="metric-val">${v.final_acc.toFixed(1)}%</span></span>
+        </div>
+        <div class="text-box">${diffHtml}</div>
+      </div>
+    `;
+  }).join("");
+}
+
+async function runReconstruct() {
+  const text = document.getElementById("rec-text").value;
+  document.getElementById("rec-status").textContent = "Running all 4 Stage 1 models...";
+  lastRec = await api("/api/reconstruct", { text });
+  document.getElementById("rec-status").textContent = `${lastRec.n_tokens} tokens decoded in ${lastRec.elapsed_ms} ms`;
+  renderRecLevel(Number(document.getElementById("rec-slider").value));
+}
+
+async function runPerturb() {
+  const text = document.getElementById("pert-text").value;
+  const eps = Number(document.getElementById("pert-eps").value);
+  const mode = document.getElementById("pert-mode").value;
+  const seed = Number(document.getElementById("pert-seed").value);
+  document.getElementById("pert-status").textContent = "Measuring flips...";
+  const data = await api("/api/perturb", { text, eps, seed, mode });
+  document.getElementById("pert-status").textContent = `Done in ${data.elapsed_ms} ms (${data.mode}, eps=${data.eps})`;
+
+  const grid = document.getElementById("pert-grid");
+  grid.innerHTML = data.variants.map(v => {
+    const featured = v.id === "track_hybrid_signed" ? " featured" : "";
+    const rows = v.flip_grid.map((flips, i) => {
+      const cells = flips.map(f => `<div class="hm-cell${f ? " flip" : ""}"></div>`).join("");
+      return `<div class="hm-row"><span class="hm-lbl">L${String(i).padStart(2,"0")} (${v.levels[i]}) ${v.level_kinds[i] === "ema" ? "EMA" : "OMP"}</span><div class="hm-cells">${cells}</div><span class="hm-pct">${v.flip_rates[i].toFixed(1)}%</span></div>`;
+    }).join("");
+    return `
+      <div class="card${featured}">
+        <div class="card-head">
+          <div class="card-title"><span class="dot" style="background:${v.color}"></span>${esc(v.label)}</div>
+          <span class="metrics">Mean flip: <span class="metric-val">${v.mean_flip_pct.toFixed(1)}%</span> &middot; Acc: <span class="metric-val">${v.clean_acc}% &rarr; ${v.noisy_acc}%</span></span>
+        </div>
+        <div class="heatmap">${rows}</div>
+        <div class="text-box" style="min-height:60px;font-size:12px">${esc(v.noisy_text)}</div>
+      </div>
+    `;
+  }).join("");
+}
+
+function renderGenLevel(lvl) {
+  if (!lastGen) return;
+  const sizes = [1, 8, 16, 24, 32, 40, 52, 64, 76, 92, 108, 128];
+  document.getElementById("gen-lvl-label").textContent = `${lvl} (size ${sizes[lvl]}${lvl === 11 ? " — Final" : ""})`;
+  const grid = document.getElementById("gen-grid");
+  grid.innerHTML = lastGen.variants.map(v => {
+    const featured = v.id === "track_hybrid_signed" ? " featured" : "";
+    const m = v.metrics;
+    return `
+      <div class="card${featured}">
+        <div class="card-head">
+          <div class="card-title"><span class="dot" style="background:${v.color}"></span>${esc(v.label)}</div>
+          <span class="badge ${m.status}">${m.status}</span>
+        </div>
+        <div class="metrics">
+          <span>Entropy H: <span class="metric-val">${m.entropy}</span></span>
+          <span>Word-rep: <span class="metric-val">${m.word_repeat_pct}%</span></span>
+          <span>Char-rep: <span class="metric-val">${m.char_repeat_pct}%</span></span>
+          <span class="badge ${v.level_kinds[lvl]}">L${lvl}: ${v.level_kinds[lvl]}</span>
+        </div>
+        <div class="text-box">${esc(v.level_texts[lvl])}</div>
+      </div>
+    `;
+  }).join("");
+}
+
+async function runGenerate() {
+  const seed = Number(document.getElementById("gen-seed").value);
+  const temperature = Number(document.getElementById("gen-temp").value);
+  document.getElementById("gen-status").textContent = "Sampling all 4 Stage 2 generators...";
+  lastGen = await api("/api/generate", { seed, temperature });
+  document.getElementById("gen-status").textContent = `Generated in ${lastGen.elapsed_ms} ms (seed=${lastGen.seed}, T=${lastGen.temperature})`;
+  renderGenLevel(Number(document.getElementById("gen-slider").value));
+}
+
+function renderCharts() {
+  const pts = META.results;
+  const colors = { baseline: "#38bdf8", itad: "#a78bfa", control: "#94a3b8", omp: "#f87171", signed: "#fb923c", hybrid: "#fbbf24", ours: "#34d399", collapse: "#64748b" };
+
+  // Chart 1: Stage 1 Acc vs log10(Gen. PPL)
+  {
+    const W = 560, H = 310, pad = { l: 58, r: 22, t: 22, b: 44 };
+    const xMin = 85.5, xMax = 97.0;
+    const yMin = Math.log10(180), yMax = Math.log10(7500);
+    const sx = x => pad.l + (x - xMin) / (xMax - xMin) * (W - pad.l - pad.r);
+    const sy = p => pad.t + (1 - (Math.log10(p) - yMin) / (yMax - yMin)) * (H - pad.t - pad.b);
+    const yTicks = [250, 500, 1000, 2000, 4000, 6000];
+    const xTicks = [86, 88, 90, 92, 94, 96];
+
+    let svg = `<svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}">`;
+    yTicks.forEach(t => {
+      const y = sy(t);
+      svg += `<line x1="${pad.l}" y1="${y}" x2="${W-pad.r}" y2="${y}" stroke="#1f2d4d" stroke-dasharray="3,3"/>`;
+      svg += `<text x="${pad.l-8}" y="${y+4}" text-anchor="end" fill="#8fa1c7" font-size="11">${t}</text>`;
+    });
+    xTicks.forEach(t => {
+      const x = sx(t);
+      svg += `<line x1="${x}" y1="${pad.t}" x2="${x}" y2="${H-pad.b}" stroke="#1f2d4d" stroke-dasharray="3,3"/>`;
+      svg += `<text x="${x}" y="${H-pad.b+16}" text-anchor="middle" fill="#8fa1c7" font-size="11">${t}%</text>`;
+    });
+    svg += `<text x="${W/2}" y="${H-8}" text-anchor="middle" fill="#8fa1c7" font-size="12">Stage 1 Reconstruction Token Accuracy (%)</text>`;
+    svg += `<text x="16" y="${H/2}" text-anchor="middle" fill="#8fa1c7" font-size="12" transform="rotate(-90 16 ${H/2})">Gen. PPL (log scale)</text>`;
+    pts.forEach(p => {
+      const cx = sx(p.s1_acc), cy = sy(p.gen_ppl);
+      const r = p.group === "ours" ? 8 : (p.group === "baseline" ? 7 : 5);
+      const stroke = p.group === "ours" ? "#ffffff" : "none";
+      const op = p.group === "collapse" ? 0.55 : 0.95;
+      svg += `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${colors[p.group]}" stroke="${stroke}" stroke-width="2" opacity="${op}"><title>${esc(p.label)}: S1=${p.s1_acc}%, PPL=${p.gen_ppl}, H=${p.entropy}</title></circle>`;
+      if (["baseline_gen", "track_d0_gen", "track_hybrid_gen", "track_hybrid_signed_gen", "control_b0a_gen", "track_d0_gen_corr"].includes(p.id)) {
+        const dx = p.id === "track_hybrid_signed_gen" ? -6 : 8;
+        const anchor = p.id === "track_hybrid_signed_gen" ? "end" : "start";
+        const dy = p.id === "track_hybrid_signed_gen" ? 16 : 4;
+        svg += `<text x="${cx+dx}" y="${cy+dy}" text-anchor="${anchor}" fill="${p.group === "ours" ? "#34d399" : "#cbd5e1"}" font-size="10.5" font-weight="${p.group === "ours" ? "700" : "500"}">${esc(p.label)}</text>`;
+      }
+    });
+    svg += `</svg>`;
+    document.getElementById("chart-pareto").innerHTML = svg;
+  }
+
+  // Chart 2: Entropy vs Word-Repeat %
+  {
+    const W = 560, H = 310, pad = { l: 54, r: 22, t: 22, b: 44 };
+    const xMin = 2.2, xMax = 4.75, yMin = 0, yMax = 55;
+    const sx = x => pad.l + (x - xMin) / (xMax - xMin) * (W - pad.l - pad.r);
+    const sy = y => pad.t + (1 - (y - yMin) / (yMax - yMin)) * (H - pad.t - pad.b);
+    let svg = `<svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}">`;
+    // Shaded collapse zone (H < 3.0 or repeat > 35%)
+    svg += `<rect x="${pad.l}" y="${pad.t}" width="${sx(3.0)-pad.l}" height="${H-pad.t-pad.b}" fill="rgba(248,113,113,0.10)"/>`;
+    svg += `<rect x="${pad.l}" y="${pad.t}" width="${W-pad.l-pad.r}" height="${sy(35)-pad.t}" fill="rgba(248,113,113,0.08)"/>`;
+    svg += `<text x="${pad.l+8}" y="${pad.t+16}" fill="#f87171" font-size="11" font-weight="600">Repetition Collapse Zone</text>`;
+    [0, 10, 20, 30, 40, 50].forEach(t => {
+      const y = sy(t);
+      svg += `<line x1="${pad.l}" y1="${y}" x2="${W-pad.r}" y2="${y}" stroke="#1f2d4d" stroke-dasharray="3,3"/>`;
+      svg += `<text x="${pad.l-8}" y="${y+4}" text-anchor="end" fill="#8fa1c7" font-size="11">${t}%</text>`;
+    });
+    [2.5, 3.0, 3.5, 4.0, 4.5].forEach(t => {
+      const x = sx(t);
+      svg += `<line x1="${x}" y1="${pad.t}" x2="${x}" y2="${H-pad.b}" stroke="#1f2d4d" stroke-dasharray="3,3"/>`;
+      svg += `<text x="${x}" y="${H-pad.b+16}" text-anchor="middle" fill="#8fa1c7" font-size="11">${t.toFixed(1)}</text>`;
+    });
+    svg += `<text x="${W/2}" y="${H-8}" text-anchor="middle" fill="#8fa1c7" font-size="12">Mean Unigram Entropy H</text>`;
+    svg += `<text x="16" y="${H/2}" text-anchor="middle" fill="#8fa1c7" font-size="12" transform="rotate(-90 16 ${H/2})">Word-Repeat Rate (%)</text>`;
+    pts.forEach(p => {
+      const cx = sx(p.entropy), cy = sy(p.repeat);
+      const r = p.group === "ours" ? 8 : (p.group === "baseline" ? 7 : 5);
+      svg += `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${colors[p.group]}" stroke="${p.group === "ours" ? "#fff" : "none"}" stroke-width="2"><title>${esc(p.label)}: H=${p.entropy}, repeat=${p.repeat}%, PPL=${p.gen_ppl}</title></circle>`;
+      if (["baseline_gen", "track_hybrid_signed_gen", "control_b0a_gen", "track_d0_gen_corr", "control_b0a_upred_gen"].includes(p.id)) {
+        const anchor = cx > W - 140 ? "end" : "start";
+        const dx = anchor === "end" ? -10 : 9;
+        svg += `<text x="${cx+dx}" y="${cy+4}" text-anchor="${anchor}" fill="${p.group === "ours" ? "#34d399" : "#cbd5e1"}" font-size="10.5" font-weight="${p.group === "ours" ? "700" : "500"}">${esc(p.label)}</text>`;
+      }
+    });
+    svg += `</svg>`;
+    document.getElementById("chart-collapse").innerHTML = svg;
+  }
+
+  // Chart 3: Per-level flip-rate from diag_flip_hybrid_signed_results.json
+  if (META.flip_data) {
+    const fd = META.flip_data;
+    const W = 1080, H = 250, pad = { l: 54, r: 24, t: 24, b: 42 };
+    const lvls = fd.levels;
+    const series = [
+      { name: "Baseline (EMA 0-11)", color: "#38bdf8", vals: fd.baseline_per_level["0.05"] },
+      { name: "Hybrid abs() (EMA 0-7, abs OMP 8-11)", color: "#fbbf24", vals: fd.hybrid_per_level["0.05"] },
+      { name: "Hybrid Signed (EMA 0-7, signed OMP 8-11)", color: "#34d399", vals: fd.hybrid_signed_per_level["0.05"] },
+    ];
+    const sx = i => pad.l + (i / (lvls.length - 1)) * (W - pad.l - pad.r);
+    const sy = v => pad.t + (1 - v / 0.40) * (H - pad.t - pad.b);
+    let svg = `<svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}">`;
+    // Shade OMP region (levels 8-11)
+    svg += `<rect x="${sx(7.5)}" y="${pad.t}" width="${sx(11)-sx(7.5)+12}" height="${H-pad.t-pad.b}" fill="rgba(52,211,153,0.06)"/>`;
+    svg += `<text x="${sx(9.5)}" y="${pad.t+14}" text-anchor="middle" fill="#34d399" font-size="11" font-weight="600">OMP Levels (8-11)</text>`;
+    [0, 0.1, 0.2, 0.3, 0.4].forEach(t => {
+      const y = sy(t);
+      svg += `<line x1="${pad.l}" y1="${y}" x2="${W-pad.r}" y2="${y}" stroke="#1f2d4d" stroke-dasharray="3,3"/>`;
+      svg += `<text x="${pad.l-8}" y="${y+4}" text-anchor="end" fill="#8fa1c7" font-size="11">${Math.round(t*100)}%</text>`;
+    });
+    lvls.forEach((sz, i) => {
+      svg += `<text x="${sx(i)}" y="${H-pad.b+18}" text-anchor="middle" fill="#8fa1c7" font-size="11">L${i} (${sz})</text>`;
+    });
+    series.forEach((s, si) => {
+      const d = s.vals.map((v, i) => `${i === 0 ? "M" : "L"}${sx(i).toFixed(1)},${sy(v).toFixed(1)}`).join(" ");
+      svg += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="2.5"/>`;
+      s.vals.forEach((v, i) => {
+        svg += `<circle cx="${sx(i)}" cy="${sy(v)}" r="4" fill="${s.color}"><title>${s.name} L${i}: ${(v*100).toFixed(1)}%</title></circle>`;
+      });
+      svg += `<rect x="${pad.l + 10 + si * 280}" y="${pad.t+2}" width="12" height="4" fill="${s.color}"/>`;
+      svg += `<text x="${pad.l + 28 + si * 280}" y="${pad.t+8}" fill="#e6edf7" font-size="11">${s.name}</text>`;
+    });
+    svg += `</svg>`;
+    document.getElementById("chart-flips").innerHTML = svg;
+  }
+
+  // Table
+  const tbl = document.getElementById("results-table");
+  tbl.innerHTML = `<thead><tr><th>Variant</th><th>Stage 1 Acc</th><th>Stage 2 Code Acc</th><th>Stage 2 rel-MSE</th><th>Gen. PPL</th><th>Entropy H</th><th>Word-Repeat</th></tr></thead><tbody>` +
+    pts.map(p => `<tr class="${p.group === "ours" ? "highlight-row" : ""}"><td>${esc(p.label)}</td><td>${p.s1_acc.toFixed(2)}%</td><td>${p.s2_acc.toFixed(1)}%</td><td>${p.rel_mse.toFixed(3)}</td><td><strong>${p.gen_ppl.toLocaleString()}</strong></td><td>${p.entropy.toFixed(3)}</td><td>${p.repeat.toFixed(1)}%</td></tr>`).join("") +
+    `</tbody>`;
+}
+
+async function init() {
+  META = await api("/api/meta");
+  for (const selId of ["rec-preset", "pert-preset"]) {
+    const sel = document.getElementById(selId);
+    sel.innerHTML = META.presets.map((p, i) => `<option value="${i}">${esc(p.title)}</option>`).join("");
+  }
+  document.getElementById("rec-text").value = META.presets[0].text;
+  document.getElementById("pert-text").value = META.presets[0].text;
+
+  document.getElementById("rec-preset").addEventListener("change", e => {
+    document.getElementById("rec-text").value = META.presets[Number(e.target.value)].text;
+    runReconstruct();
+  });
+  document.getElementById("pert-preset").addEventListener("change", e => {
+    document.getElementById("pert-text").value = META.presets[Number(e.target.value)].text;
+    runPerturb();
+  });
+
+  document.getElementById("rec-run").addEventListener("click", runReconstruct);
+  document.getElementById("rec-slider").addEventListener("input", e => renderRecLevel(Number(e.target.value)));
+  document.getElementById("rec-play").addEventListener("click", () => {
+    if (animTimer) { clearInterval(animTimer); animTimer = null; return; }
+    let l = 0;
+    const slider = document.getElementById("rec-slider");
+    slider.value = 0; renderRecLevel(0);
+    animTimer = setInterval(() => {
+      l += 1;
+      if (l > 11) { clearInterval(animTimer); animTimer = null; return; }
+      slider.value = l; renderRecLevel(l);
+    }, 320);
+  });
+
+  document.getElementById("pert-eps").addEventListener("input", e => {
+    document.getElementById("pert-eps-lbl").textContent = Number(e.target.value).toFixed(2);
+  });
+  document.getElementById("pert-run").addEventListener("click", runPerturb);
+
+  document.getElementById("gen-temp").addEventListener("input", e => {
+    document.getElementById("gen-temp-lbl").textContent = Number(e.target.value).toFixed(2);
+  });
+  document.getElementById("gen-run").addEventListener("click", runGenerate);
+  document.getElementById("gen-random").addEventListener("click", () => {
+    document.getElementById("gen-seed").value = Math.floor(Math.random() * 10000);
+    runGenerate();
+  });
+  document.getElementById("gen-slider").addEventListener("input", e => renderGenLevel(Number(e.target.value)));
+
+  renderCharts();
+  await Promise.all([runReconstruct(), runPerturb(), runGenerate()]);
+  await initXsum();
+}
+
+function renderXsumLevel(lvl) {
+  if (!lastXsum) return;
+  const sizes = (XSUM_META && XSUM_META.levels) || [4, 6, 10, 14, 20, 26, 32, 40, 48];
+  document.getElementById("xsum-lvl-label").textContent = `L${lvl} (size ${sizes[lvl]}${lvl === sizes.length - 1 ? " — Final" : ""})`;
+  const grid = document.getElementById("xsum-grid");
+  grid.innerHTML = lastXsum.variants.map(v => {
+    const featured = v.id === "hybrid_signed" ? " featured" : "";
+    const kind = v.level_kinds[lvl];
+    const r = v.rouge;
+    const h = v.health;
+    const rougeHtml = r
+      ? `<span>ROUGE-1: <span class="metric-val">${r.rouge1.toFixed(1)}</span></span>
+         <span>ROUGE-2: <span class="metric-val">${r.rouge2.toFixed(1)}</span></span>
+         <span>ROUGE-L: <span class="metric-val">${r.rougeL.toFixed(1)}</span></span>`
+      : "";
+    const repPct = (h.word_repeat_rate * 100).toFixed(1);
+    const repBadge = h.word_repeat_rate > 0.25 ? "collapse" : "healthy";
+    return `
+      <div class="card${featured}">
+        <div class="card-head">
+          <div class="card-title"><span class="dot" style="background:${v.color}"></span>${esc(v.label)}</div>
+          <div style="display:flex;gap:6px;align-items:center">
+            <span class="badge ${kind}">L${lvl}: ${kind}</span>
+            <span class="badge ${repBadge}">rep ${repPct}%</span>
+          </div>
+        </div>
+        <div class="metrics">
+          ${rougeHtml}
+          <span>Entropy H: <span class="metric-val">${h.word_entropy_H.toFixed(2)}</span></span>
+          <span>Words: <span class="metric-val">${h.avg_words}</span></span>
+        </div>
+        <div class="text-box">${esc(v.stage_texts[lvl] || "(empty)")}</div>
+      </div>
+    `;
+  }).join("");
+}
+
+async function runXsum() {
+  if (!XSUM_META || !XSUM_META.available) return;
+  const article = document.getElementById("xsum-article").value;
+  const reference = document.getElementById("xsum-ref").value;
+  const temperature = Number(document.getElementById("xsum-temp").value);
+  const seed = Number(document.getElementById("xsum-seed").value);
+  document.getElementById("xsum-status").textContent = `Running both XSum models on ${XSUM_META.device}...`;
+  lastXsum = await api("/api/xsum/summarize", { article, reference, temperature, top_p: 0.9, seed });
+  document.getElementById("xsum-status").textContent =
+    `${lastXsum.n_doc_tokens} article tokens summarized in ${lastXsum.elapsed_ms} ms (${lastXsum.device}, T=${lastXsum.temperature.toFixed(2)})`;
+  renderXsumLevel(Number(document.getElementById("xsum-slider").value));
+}
+
+function renderXsumBenchTable() {
+  if (!XSUM_META || !XSUM_META.available) return;
+  const b = XSUM_META.benchmarks;
+  const rows = [];
+  for (const spec of XSUM_META.variants) {
+    const entry = b[spec.id] || {};
+    const s1 = entry.stage1 || {};
+    const g = entry.greedy || {};
+    const s = entry.sampled || {};
+    rows.push({
+      highlight: spec.id === "hybrid_signed",
+      label: spec.label + " — Greedy (T=0.0)",
+      s1_acc: s1.content_token_acc != null ? (s1.content_token_acc * 100).toFixed(2) + "%" : "—",
+      s1_mse: s1.rel_mse != null ? s1.rel_mse.toFixed(4) : "—",
+      tf_mse: g.teacher_forced_rel_mse != null ? g.teacher_forced_rel_mse.toFixed(4) : "—",
+      r1: g.rouge1 != null ? g.rouge1.toFixed(2) : "—",
+      r2: g.rouge2 != null ? g.rouge2.toFixed(2) : "—",
+      rL: g.rougeL != null ? g.rougeL.toFixed(2) : "—",
+      rep: g.word_repeat_rate != null ? (g.word_repeat_rate * 100).toFixed(1) + "%" : "—",
+      H: g.word_entropy_H != null ? g.word_entropy_H.toFixed(3) : "—",
+    });
+    rows.push({
+      highlight: false,
+      label: spec.label + " — Sampled (T=0.7, top_p=0.9)",
+      s1_acc: s1.content_token_acc != null ? (s1.content_token_acc * 100).toFixed(2) + "%" : "—",
+      s1_mse: s1.rel_mse != null ? s1.rel_mse.toFixed(4) : "—",
+      tf_mse: s.teacher_forced_rel_mse != null ? s.teacher_forced_rel_mse.toFixed(4) : "—",
+      r1: s.rouge1 != null ? s.rouge1.toFixed(2) : "—",
+      r2: s.rouge2 != null ? s.rouge2.toFixed(2) : "—",
+      rL: s.rougeL != null ? s.rougeL.toFixed(2) : "—",
+      rep: s.word_repeat_rate != null ? (s.word_repeat_rate * 100).toFixed(1) + "%" : "—",
+      H: s.word_entropy_H != null ? s.word_entropy_H.toFixed(3) : "—",
+    });
+  }
+  document.getElementById("xsum-bench-table").innerHTML =
+    `<thead><tr><th>Variant &amp; Decode</th><th>S1 Content Acc</th><th>S1 rel-MSE</th><th>S2 TF rel-MSE</th><th>ROUGE-1</th><th>ROUGE-2</th><th>ROUGE-L</th><th>Word-Repeat</th><th>Entropy H</th></tr></thead><tbody>` +
+    rows.map(r => `<tr class="${r.highlight ? "highlight-row" : ""}"><td>${esc(r.label)}</td><td>${r.s1_acc}</td><td>${r.s1_mse}</td><td>${r.tf_mse}</td><td><strong>${r.r1}</strong></td><td>${r.r2}</td><td><strong>${r.rL}</strong></td><td>${r.rep}</td><td>${r.H}</td></tr>`).join("") +
+    `</tbody>`;
+}
+
+async function initXsum() {
+  XSUM_META = await api("/api/xsum/meta");
+  if (!XSUM_META.available) {
+    document.getElementById("xsum-status").textContent = "XSum checkpoints not found in artifacts/xsum_exp/.";
+    return;
+  }
+  const sel = document.getElementById("xsum-preset");
+  sel.innerHTML = XSUM_META.presets.map((p, i) => `<option value="${i}">${esc(p.title)}</option>`).join("");
+  if (XSUM_META.presets.length > 0) {
+    // Default to preset #1 (police/Edinburgh) which showcases a clean contrast
+    const defIdx = XSUM_META.presets.length > 1 ? 1 : 0;
+    sel.value = String(defIdx);
+    document.getElementById("xsum-article").value = XSUM_META.presets[defIdx].document;
+    document.getElementById("xsum-ref").value = XSUM_META.presets[defIdx].summary;
+  }
+  sel.addEventListener("change", e => {
+    const p = XSUM_META.presets[Number(e.target.value)];
+    document.getElementById("xsum-article").value = p.document;
+    document.getElementById("xsum-ref").value = p.summary;
+    runXsum();
+  });
+  document.getElementById("xsum-temp").addEventListener("input", e => {
+    document.getElementById("xsum-temp-lbl").textContent = Number(e.target.value).toFixed(2);
+  });
+  document.getElementById("xsum-run").addEventListener("click", runXsum);
+  document.getElementById("xsum-slider").addEventListener("input", e => renderXsumLevel(Number(e.target.value)));
+  document.getElementById("xsum-play").addEventListener("click", () => {
+    if (xsumAnimTimer) { clearInterval(xsumAnimTimer); xsumAnimTimer = null; return; }
+    let l = 0;
+    const slider = document.getElementById("xsum-slider");
+    slider.value = 0; renderXsumLevel(0);
+    xsumAnimTimer = setInterval(() => {
+      l += 1;
+      if (l > 8) { clearInterval(xsumAnimTimer); xsumAnimTimer = null; return; }
+      slider.value = l; renderXsumLevel(l);
+    }, 360);
+  });
+  renderXsumBenchTable();
+  await runXsum();
+}
+init();
+</script>
+</body>
+</html>
+"""
+
+
+def make_handler(runtime: DemoRuntime, xsum_runtime: XSumRuntime):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, obj: Any, status: int = HTTPStatus.OK) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> dict[str, Any]:
+            n = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(n) if n > 0 else b"{}"
+            return json.loads(raw.decode("utf-8"))
+
+        def do_GET(self) -> None:
+            path = urlparse(self.path).path
+            if path == "/" or path == "/index.html":
+                raw = HTML_PAGE.encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            elif path == "/api/meta":
+                self._send_json(runtime.metadata())
+            elif path == "/api/xsum/meta":
+                self._send_json(xsum_runtime.metadata())
+            else:
+                self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+
+        def do_POST(self) -> None:
+            path = urlparse(self.path).path
+            try:
+                body = self._read_json()
+                if path == "/api/reconstruct":
+                    self._send_json(runtime.reconstruct(str(body.get("text", ""))))
+                elif path == "/api/perturb":
+                    self._send_json(
+                        runtime.perturb(
+                            str(body.get("text", "")),
+                            float(body.get("eps", 0.05)),
+                            int(body.get("seed", 0)),
+                            str(body.get("mode", "cascaded")),
+                        )
+                    )
+                elif path == "/api/generate":
+                    self._send_json(
+                        runtime.generate(
+                            int(body.get("seed", 42)),
+                            float(body.get("temperature", 1.0)),
+                        )
+                    )
+                elif path == "/api/xsum/summarize":
+                    self._send_json(
+                        xsum_runtime.summarize(
+                            str(body.get("article", "")),
+                            reference=str(body.get("reference", "")),
+                            temperature=float(body.get("temperature", 0.0)),
+                            top_p=float(body.get("top_p", 0.9)),
+                            seed=int(body.get("seed", 42)),
+                        )
+                    )
+                else:
+                    self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+
+    return Handler
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Interactive NCM Sparse Coding Playground")
+    parser.add_argument("--ckpt-dir", type=Path, default=Path(DEFAULT_SCRATCH))
+    parser.add_argument("--xsum-dir", type=Path, default=ROOT / "artifacts" / "xsum_exp")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+
+    t0 = time.perf_counter()
+    print(f"Loading 4 TinyStories Stage 1 + 4 Stage 2 checkpoints from {args.ckpt_dir}...", flush=True)
+    runtime = DemoRuntime(args.ckpt_dir)
+    print(f"Loading Large XSum checkpoints from {args.xsum_dir}...", flush=True)
+    xsum_runtime = XSumRuntime(args.xsum_dir)
+    print(
+        f"Ready in {time.perf_counter() - t0:.2f}s (XSum={'ON on ' + xsum_runtime.device_name if xsum_runtime.available else 'OFF'}). "
+        f"Open http://{args.host}:{args.port}",
+        flush=True,
+    )
+
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(runtime, xsum_runtime))
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
