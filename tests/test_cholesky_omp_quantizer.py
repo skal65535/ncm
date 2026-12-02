@@ -224,3 +224,11 @@ def test_restart_threshold_revives_cold_atoms_only_in_training_mode():
     assert not torch.equal(omp.dictionary.detach(), dict_before)
     norms = omp.dictionary.detach().norm(dim=-1)
     assert torch.allclose(norms, torch.ones_like(norms), atol=1e-4)
+
+
+def test_single_level_ncm_input_returns_empty_sequence():
+    vq = _make_quantizer([4], [12], embed_dim=8, sparsity=2)
+    z = torch.randn(2, 4, 8)
+    support, alpha = vq.z_to_support_alpha(z)
+    ncm_in = vq.support_alpha_to_ncm_input(support, alpha)
+    assert ncm_in.shape == (2, 0, 8)

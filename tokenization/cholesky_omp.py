@@ -1,4 +1,5 @@
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -55,79 +56,98 @@ class BatchedCholeskyOMP(nn.Module):
         device = x.device
         dtype = torch.float32  # Keep Cholesky updates in FP32 for stability
 
-        x_fp32 = x.to(dtype)
-        D_fp32 = D_norm.to(dtype)
+        with torch.autocast(device_type=device.type, enabled=False):
+            x_fp32 = x.to(dtype)
+            D_fp32 = D_norm.to(dtype)
 
-        residual = x_fp32.clone()
-        support = torch.empty((N, s), dtype=torch.long, device=device)
-        selected_mask = torch.zeros((N, V), dtype=torch.bool, device=device)
+            residual = x_fp32.clone()
+            support = torch.empty((N, s), dtype=torch.long, device=device)
+            chosen_mask = torch.zeros((N, V), dtype=torch.bool, device=device)
+            selected_mask = torch.zeros((N, V), dtype=torch.bool, device=device)
 
-        L = torch.zeros((N, s, s), dtype=dtype, device=device)
-        D_S = torch.zeros((N, s, d), dtype=dtype, device=device)
-        p0 = torch.matmul(x_fp32, D_fp32.t())  # (N, V)
+            L = torch.zeros((N, s, s), dtype=dtype, device=device)
+            D_S = torch.zeros((N, s, d), dtype=dtype, device=device)
+            p0 = torch.matmul(x_fp32, D_fp32.t())  # (N, V)
 
-        for k in range(s):
-            corr = torch.matmul(residual, D_fp32.t()).abs()
-            corr.masked_fill_(selected_mask, -1.0)
+            for k in range(s):
+                corr = torch.matmul(residual, D_fp32.t()).abs()
+                # If coherence masking exhausts every atom for a row, fall back to
+                # unchosen atoms so support never silently duplicates atom 0.
+                exhausted = selected_mask.all(dim=-1, keepdim=True)
+                effective_mask = torch.where(exhausted, chosen_mask, selected_mask)
+                corr.masked_fill_(effective_mask, -1.0)
 
-            idx = corr.argmax(dim=-1)  # (N,)
-            support[:, k] = idx
-            selected_mask.scatter_(1, idx.unsqueeze(1), True)
+                idx = corr.argmax(dim=-1)  # (N,)
+                support[:, k] = idx
+                chosen_mask.scatter_(1, idx.unsqueeze(1), True)
+                selected_mask.scatter_(1, idx.unsqueeze(1), True)
 
-            new_atom = D_fp32[idx]  # (N, d)
-            D_S[:, k, :] = new_atom
+                if k + 1 < s:
+                    new_atom = D_fp32[idx]  # (N, d)
+                    D_S[:, k, :] = new_atom
 
-            if k == 0:
-                diag0 = (new_atom * new_atom).sum(dim=-1) + self.eps
-                L[:, 0, 0] = torch.sqrt(diag0)
-            else:
-                g = torch.bmm(D_S[:, :k, :], new_atom.unsqueeze(-1)).squeeze(-1)
-                w = torch.linalg.solve_triangular(
-                    L[:, :k, :k], g.unsqueeze(-1), upper=False
-                ).squeeze(-1)
+                    if k == 0:
+                        diag0 = (new_atom * new_atom).sum(dim=-1) + self.eps
+                        L[:, 0, 0] = torch.sqrt(diag0)
+                    else:
+                        g = torch.bmm(D_S[:, :k, :], new_atom.unsqueeze(-1)).squeeze(-1)
+                        w = torch.linalg.solve_triangular(
+                            L[:, :k, :k], g.unsqueeze(-1), upper=False
+                        ).squeeze(-1)
 
-                diag_sq = (
-                    (new_atom * new_atom).sum(dim=-1)
-                    + self.eps
-                    - (w * w).sum(dim=-1)
-                ).clamp(min=1e-6)
+                        diag_sq = (
+                            (new_atom * new_atom).sum(dim=-1)
+                            + self.eps
+                            - (w * w).sum(dim=-1)
+                        ).clamp(min=1e-12)
 
-                L[:, k, :k] = w
-                L[:, k, k] = torch.sqrt(diag_sq)
+                        L[:, k, :k] = w
+                        L[:, k, k] = torch.sqrt(diag_sq)
 
-            p0_S = p0.gather(1, support[:, : k + 1]).unsqueeze(-1)
-            alpha = torch.cholesky_solve(p0_S, L[:, : k + 1, : k + 1], upper=False)
+                    p0_S = p0.gather(1, support[:, : k + 1]).unsqueeze(-1)
+                    alpha = torch.cholesky_solve(p0_S, L[:, : k + 1, : k + 1], upper=False)
 
-            approx = torch.bmm(alpha.transpose(1, 2), D_S[:, : k + 1, :]).squeeze(1)
-            residual = x_fp32 - approx
+                    approx = torch.bmm(alpha.transpose(1, 2), D_S[:, : k + 1, :]).squeeze(1)
+                    residual = x_fp32 - approx
 
-            if self.coherence_thresh < 1.0 and k + 1 < s:
-                atom_sim = torch.matmul(new_atom, D_fp32.t()).abs()
-                selected_mask |= atom_sim >= self.coherence_thresh
+                    if self.coherence_thresh < 1.0:
+                        atom_sim = torch.matmul(new_atom, D_fp32.t()).abs()
+                        selected_mask |= atom_sim >= self.coherence_thresh
 
         return support
 
-    def project_given_support(self, u: torch.Tensor, support: torch.Tensor):
+    def project_given_support(
+        self, u: torch.Tensor, support: torch.Tensor, _D_norm: torch.Tensor | None = None
+    ):
         """Differentiable closed-form projection onto an already-chosen support (e.g. from
         a trained predictor rather than this module's own greedy selection): Gram matrix,
         Cholesky factor, ridge-stabilized solve, reconstruction. `u` is (..., dim), `support`
         is (..., s) atom indices; both leading shapes must match. Returns (u_hat, alpha)."""
+        assert u.shape[:-1] == support.shape[:-1], (
+            f"Leading shapes must match: u.shape[:-1]={u.shape[:-1]} vs support.shape[:-1]={support.shape[:-1]}"
+        )
         orig_shape = u.shape
         orig_dtype = u.dtype
         d = orig_shape[-1]
         s = support.shape[-1]
-        x = u.reshape(-1, d).to(torch.float32)
-        support_flat = support.reshape(-1, s)
 
-        D_norm = F.normalize(self.dictionary.to(torch.float32), p=2, dim=-1)
-        D_S = D_norm[support_flat]  # (N, s, d)
-        G = torch.bmm(D_S, D_S.transpose(1, 2))
-        eye = torch.eye(s, device=x.device, dtype=torch.float32).unsqueeze(0)
-        L = torch.linalg.cholesky(G + self.eps * eye)
+        with torch.autocast(device_type=u.device.type, enabled=False):
+            x = u.reshape(-1, d).to(torch.float32)
+            support_flat = support.reshape(-1, s)
 
-        b = torch.bmm(D_S, x.unsqueeze(-1))
-        alpha = torch.cholesky_solve(b, L, upper=False).squeeze(-1)  # (N, s)
-        u_hat = torch.bmm(alpha.unsqueeze(1), D_S).squeeze(1)  # (N, d)
+            D_norm = (
+                _D_norm
+                if _D_norm is not None
+                else F.normalize(self.dictionary.to(torch.float32), p=2, dim=-1)
+            )
+            D_S = D_norm[support_flat]  # (N, s, d)
+            G = torch.bmm(D_S, D_S.transpose(1, 2))
+            eye = torch.eye(s, device=x.device, dtype=torch.float32).unsqueeze(0)
+            L = torch.linalg.cholesky(G + self.eps * eye)
+
+            b = torch.bmm(D_S, x.unsqueeze(-1))
+            alpha = torch.cholesky_solve(b, L, upper=False).squeeze(-1)  # (N, s)
+            u_hat = torch.bmm(alpha.unsqueeze(1), D_S).squeeze(1)  # (N, d)
 
         return (
             u_hat.to(orig_dtype).reshape(*orig_shape),
@@ -152,15 +172,25 @@ class BatchedCholeskyOMP(nn.Module):
         if self.restart_threshold <= 0:
             return
         counts = torch.bincount(support.reshape(-1), minlength=self.num_atoms).to(self.ema_usage.dtype)
+        if dist.is_available() and dist.is_initialized():
+            dist.all_reduce(counts, op=dist.ReduceOp.SUM)
         self.ema_usage.mul_(self.restart_decay).add_(counts, alpha=1 - self.restart_decay)
 
         dead = self.ema_usage < self.restart_threshold
         n_dead = int(dead.sum().item())
-        if n_dead == 0 or flat_input.shape[0] == 0:
+        if n_dead == 0:
             return
-        src = torch.randint(0, flat_input.shape[0], (n_dead,), device=flat_input.device)
-        new_atoms = F.normalize(flat_input[src].detach(), p=2, dim=-1).to(self.dictionary.dtype)
-        self.dictionary.data[dead] = new_atoms
+        if flat_input.shape[0] > 0:
+            if n_dead <= flat_input.shape[0]:
+                src = torch.randperm(flat_input.shape[0], device=flat_input.device)[:n_dead]
+            else:
+                src = torch.randint(0, flat_input.shape[0], (n_dead,), device=flat_input.device)
+            new_atoms = F.normalize(flat_input[src].detach(), p=2, dim=-1).to(self.dictionary.dtype)
+            self.dictionary.data[dead] = new_atoms
+        if dist.is_available() and dist.is_initialized():
+            dist.broadcast(self.dictionary.data, src=0)
+        elif flat_input.shape[0] == 0:
+            return
         # Grace value must scale with restart_threshold itself, not a fixed constant: a
         # caller that scales restart_threshold by level size (MultiscaleCholeskyOMPQuantizer,
         # HybridMultiscaleQuantizer) can push the effective threshold for deep/large levels
@@ -175,12 +205,12 @@ class BatchedCholeskyOMP(nn.Module):
     def forward(self, u: torch.Tensor):
         orig_shape = u.shape
         d = orig_shape[-1]
-        x = u.reshape(-1, d).to(torch.float32)
-
-        D_norm = F.normalize(self.dictionary.to(torch.float32), p=2, dim=-1)
+        with torch.autocast(device_type=u.device.type, enabled=False):
+            x = u.reshape(-1, d).to(torch.float32)
+            D_norm = F.normalize(self.dictionary.to(torch.float32), p=2, dim=-1)
         support = self._omp_support_selection(x, D_norm)  # (N, s)
         support = support.reshape(*orig_shape[:-1], self.sparsity)
 
-        u_hat, alpha = self.project_given_support(u, support)
+        u_hat, alpha = self.project_given_support(u, support, _D_norm=D_norm)
 
         return (u_hat, support, alpha)

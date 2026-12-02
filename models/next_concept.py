@@ -416,7 +416,10 @@ class NextConceptTransformer(Transformer):
 
     def build_l0_ar_input(self, l0_idx, dtype=None):
         B = l0_idx.shape[0]
-        prev = self.vqvae_local[0].vq.embeddings[0](l0_idx[:, :self.levels[0] - 1])
+        _vq = self.vqvae_local[0].vq
+        prev = _vq.embeddings[0](l0_idx[:, :self.levels[0] - 1])
+        if getattr(_vq, 'itad_enabled', False):
+            prev = _vq._itad_inverse(prev, torch.zeros_like(prev), 0)
         x = torch.cat([self.l0_queries[:, :1].expand(B, -1, -1).to(prev.dtype), prev], dim=1)
         return x if dtype is None else x.to(dtype)
 
@@ -674,6 +677,8 @@ class NextConceptTransformer(Transformer):
                     if t + 1 < l0:
                         known = torch.cat(codes, dim=1)
                         known_embedding = torch.cat(soft_codes, dim=1) if soft_decisions else _E0(known)
+                        if getattr(vq, 'itad_enabled', False):
+                            known_embedding = vq._itad_inverse(known_embedding, torch.zeros_like(known_embedding), 0)
                         x_in = torch.cat([base_q[:, :1], known_embedding.to(base_q.dtype),
                                           base_q[:, t + 2:]], dim=1)
                 idx = torch.cat(codes, dim=1)

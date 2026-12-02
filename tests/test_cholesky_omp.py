@@ -164,3 +164,49 @@ def test_revive_dead_atoms_does_not_immediately_thrash():
 
     assert torch.equal(omp.dictionary.detach()[1:], revived), \
         "revived atoms were re-randomized again on the very next quiet step"
+
+
+def test_omp_autocast_bfloat16_preserves_fp32_precision():
+    torch.manual_seed(10)
+    omp = BatchedCholeskyOMP(num_atoms=8, dim=64, sparsity=4, eps=1e-4, coherence_thresh=0.98)
+    with torch.no_grad():
+        base = torch.nn.functional.normalize(torch.randn(64), dim=-1)
+        for k in range(8):
+            noise = torch.nn.functional.normalize(torch.randn(64), dim=-1)
+            omp.dictionary[k] = torch.nn.functional.normalize(base + 0.22 * noise, dim=-1)
+
+    u = torch.randn(16, 64)
+    u_hat_fp32, sup_fp32, alpha_fp32 = omp(u)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        u_hat_amp, sup_amp, alpha_amp = omp(u)
+
+    assert torch.equal(sup_fp32, sup_amp)
+    assert torch.allclose(alpha_fp32, alpha_amp, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(u_hat_fp32, u_hat_amp, atol=1e-4, rtol=1e-4)
+
+
+def test_omp_coherence_exhaustion_keeps_distinct_support():
+    torch.manual_seed(11)
+    V, d, s = 6, 16, 3
+    omp = BatchedCholeskyOMP(num_atoms=V, dim=d, sparsity=s, coherence_thresh=0.98)
+    with torch.no_grad():
+        base = torch.nn.functional.normalize(torch.randn(d), dim=-1)
+        # All atoms are within >= 0.98 cosine similarity of `base`, so k=0 masks every atom.
+        for k in range(V):
+            noise = torch.nn.functional.normalize(torch.randn(d), dim=-1)
+            omp.dictionary[k] = torch.nn.functional.normalize(base + 0.01 * noise, dim=-1)
+
+    u = torch.randn(4, d)
+    _, support, _ = omp(u)
+    for row in support:
+        assert len(set(row.tolist())) == s, f"duplicate atom in support: {row.tolist()}"
+
+
+def test_project_given_support_rejects_mismatched_leading_shape():
+    import pytest
+
+    omp = BatchedCholeskyOMP(num_atoms=8, dim=4, sparsity=2)
+    u = torch.randn(2, 3, 4)
+    support = torch.zeros(2, 4, 2, dtype=torch.long)
+    with pytest.raises((AssertionError, ValueError)):
+        omp.project_given_support(u, support)

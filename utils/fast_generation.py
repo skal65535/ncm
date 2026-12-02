@@ -17,9 +17,13 @@ def fuse_token_picker(picker, frequency, deficit, adjacency, allowance):
 def enable_resize_matmuls(vq):
     if vq.training:
         raise ValueError("Resize matrices are for an eval-mode codec")
+    if not hasattr(vq, "embeddings") or not hasattr(vq, "get_next_autoregressive_input"):
+        raise TypeError(
+            f"enable_resize_matmuls requires an autoregressive RVQ quantizer with embeddings, got {type(vq).__name__}"
+        )
     if getattr(vq, '_fast_resize_enabled', False):
         return
-    device = vq.embeddings[0].weight.device
+    device = next(vq.parameters()).device
     length = int(vq.levels[-1])
     last = len(vq.levels) - 1
     original_up = vq._up_to_full
@@ -50,8 +54,13 @@ def enable_resize_matmuls(vq):
     def next_input(level, z, q):
         if level == last:
             return original_next(level, z, q)
-        cond = vq._align_cond(z, level, int(vq.levels[level]))
-        q = vq._itad_inverse(q, cond, level)
+        if getattr(vq, 'itad_enabled', False):
+            if level == 0:
+                cond = vq._align_cond(z, level, int(vq.levels[level]))
+            else:
+                with torch.autocast(device_type=z.device.type, enabled=False):
+                    cond = down[level].to(z.dtype) @ z
+            q = vq._itad_inverse(q, cond, level)
         z.add_(vq._apply_quant_resi(vq._up_to_full(q, level, length), level))
         # Preserve the interpolation input dtype even under BF16 autocast.
         with torch.autocast(device_type=z.device.type, enabled=False):

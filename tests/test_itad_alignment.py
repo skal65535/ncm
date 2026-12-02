@@ -170,3 +170,109 @@ def test_itad_aligner_receives_gradient():
         for p in aligner.net.parameters()
     ]
     assert any(grads_seen)
+
+
+def test_rvq_restart_dead_codes_preserves_scale_and_avoids_thrash():
+    torch.manual_seed(6)
+    vq = _make_vq([16], [8], 8, restart_threshold=5.0, decay=0.99)
+    vq.train()
+    emb = vq.embeddings[0]
+    ema_cs = vq.ema_cluster_size_0
+    ema_w = vq.ema_w_0
+
+    with torch.no_grad():
+        z = torch.ones(2, 16, 8) * 0.7
+        emb.weight.fill_(100.0)
+        emb.weight[0] = z[0, 0]
+        ema_cs.fill_(100.0)
+        ema_w.copy_(emb.weight * 100.0)
+        ema_cs[1] = 0.0
+        ema_w[1] = 0.0
+
+        vq(z)
+        revived = emb.weight[1].clone()
+        assert torch.allclose(revived, z[0, 0], atol=1e-4)
+        # Code 0 tie-breaks argmin ahead of code 1, so code 1 is unselected on step 2;
+        # its weight must stay at z[0, 0] rather than shrinking by 1/restart_threshold.
+        vq(z)
+        assert ema_cs[1] > vq.restart_threshold
+        assert torch.allclose(emb.weight[1], revived, atol=1e-4)
+
+
+def test_enable_resize_matmuls_rejects_non_rvq_quantizer():
+    import pytest
+    from models.quant import MultiscaleCholeskyOMPQuantizer, HybridMultiscaleQuantizer
+
+    omp_vq = MultiscaleCholeskyOMPQuantizer(
+        vqvae_vocab_size=[8, 8], embed_dim=4, levels=_manual_levels([2, 4]), sparsity=1
+    ).eval()
+    hyb_vq = HybridMultiscaleQuantizer(
+        vqvae_vocab_size=[8, 8], embed_dim=4, levels=_manual_levels([2, 4]), kinds=["ema", "omp"], sparsity=1
+    ).eval()
+
+    with pytest.raises(TypeError):
+        enable_resize_matmuls(omp_vq)
+    with pytest.raises(TypeError):
+        enable_resize_matmuls(hyb_vq)
+
+
+def test_l0_ar_input_applies_itad_inverse_at_level_zero():
+    from models.next_concept import NextConceptTransformer
+    from models.vqvae import VQVAE
+
+    torch.manual_seed(7)
+    levels = [4, 8]
+    vocab = [12, 12]
+    embed_dim = 8
+    vqvae = VQVAE(
+        in_vocab_size=32,
+        context_length=32,
+        embed_dim=embed_dim,
+        vqvae_vocab_size=vocab,
+        n_layers=1,
+        compression_factor=4,
+        vector_quantizer_config=OmegaConf.create({
+            "clss": "multiscale_residual_vector_quantizer",
+            "levels": {"use_manual_levels": True, "manual_levels": levels},
+            "quant_resi": {"enabled": False},
+            "aux": {"itad": {"enabled": True, "num_reflections": 1}},
+        }),
+    ).eval()
+
+    ncm_cfg = OmegaConf.create({
+        "n_embd": 16,
+        "n_layer": 1,
+        "n_head": 2,
+        "dropout": 0.0,
+        "bias": True,
+        "vocab_size": vocab,
+        "prefix_len": 4,
+        "use_level_encoding": True,
+        "query_level0": True,
+        "l0_autoregressive": True,
+    })
+    ncm = NextConceptTransformer(vqvae_local=vqvae, config=ncm_cfg).eval()
+
+    l0_idx = torch.randint(0, vocab[0], (2, levels[0]))
+    l0_in = ncm.build_l0_ar_input(l0_idx)
+
+    raw_prev = vqvae.vq.embeddings[0](l0_idx[:, : levels[0] - 1])
+    expected_prev = vqvae.vq._itad_inverse(raw_prev, torch.zeros_like(raw_prev), 0)
+    assert not torch.allclose(raw_prev, expected_prev, atol=1e-4)
+    assert torch.allclose(l0_in[:, 1:, :], expected_prev, atol=1e-5)
+
+    # Also check generate()'s l0_ar loop feeds the same ITAD-inverted level-0 embeddings into wte.
+    wte_l0_inputs = []
+    handle = ncm.transformer.wte.register_forward_pre_hook(
+        lambda _m, args: wte_l0_inputs.append(args[0].detach().clone())
+    )
+    try:
+        prefix = torch.randint(0, 32, (2, 32))
+        gen_idx = ncm.generate(None, prefix, temperature=0.0, use_kv_cache=False)
+    finally:
+        handle.remove()
+
+    # wte_l0_inputs[0] is prefix_emb, [1] is pre-branch _q0, [2..levels[0]+1] are l0_ar steps.
+    final_l0_x_in = wte_l0_inputs[levels[0] + 1]
+    expected_gen_l0_in = ncm.build_l0_ar_input(gen_idx[:, : levels[0]], dtype=final_l0_x_in.dtype)
+    assert torch.allclose(final_l0_x_in, expected_gen_l0_in, atol=1e-5)

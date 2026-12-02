@@ -212,3 +212,59 @@ def test_registry_and_vqvae_integration():
     assert vqvae.vq.units[2].dictionary.grad is not None
     assert torch.isfinite(vqvae.vq.units[2].dictionary.grad).all()
     assert vqvae.encoder.wte.weight.grad is not None
+
+
+def test_ema_revived_codes_keep_input_scale_over_subsequent_steps():
+    torch.manual_seed(12)
+    embed_dim = 8
+    levels = [64]
+    # effective unit.restart_threshold = 0.3 * 64 = 19.2 -> grace = 38.4
+    vq = _make_hybrid(levels, ["ema"], [16], embed_dim, sparsity=1,
+                      restart_threshold=0.3, decay=0.99)
+    vq.train()
+    unit = vq.units[0]
+    with torch.no_grad():
+        # Force code 1 to be dead and revive from ~unit-scale inputs, then run quiet steps.
+        unit.ema_cluster_size.fill_(100.0)
+        unit.ema_cluster_size[1] = 0.0
+        unit.ema_w[1] = 0.0
+        unit.embedding.weight[1] = 0.0
+
+        z = F.normalize(torch.randn(2, 64, embed_dim), dim=-1) * 2.0
+        # Keep code 0 far closer than random init so code 1 isn't immediately reselected.
+        unit.embedding.weight.zero_()
+        unit.embedding.weight[0] = z.mean(dim=(0, 1))
+        unit.ema_w[0] = unit.embedding.weight[0] * 100.0
+
+        vq(z)  # triggers revival on dead codes including code 1 (and others < 19.2)
+        revived_norm = unit.embedding.weight[1].norm().item()
+        assert revived_norm > 0.5
+
+        # Next step where code 1 is not selected: its norm must not collapse by 1/grace.
+        vq(z)
+        after_norm = unit.embedding.weight[1].norm().item()
+        assert after_norm > 0.5 * revived_norm, f"revived code collapsed from {revived_norm} to {after_norm}"
+
+
+def test_downstream_loss_on_z_hat_trains_omp_dictionary_and_reaches_z():
+    torch.manual_seed(13)
+    B, embed_dim = 2, 8
+    levels = [2, 4]
+    vq = _make_hybrid(levels, ["ema", "omp"], [12, 12], embed_dim, sparsity=2)
+
+    z = torch.randn(B, levels[-1], embed_dim, requires_grad=True)
+    z_hat, _, _, _, _ = vq(z)
+    (z_hat ** 2).mean().backward()
+
+    assert z.grad is not None and z.grad.norm() > 0.0
+    assert vq.units[1].dictionary.grad is not None and vq.units[1].dictionary.grad.norm() > 0.0
+
+
+def test_hybrid_accepts_per_level_decay_list_and_single_level_ncm_input():
+    vq = _make_hybrid([4, 8], ["ema", "omp"], [10, 10], embed_dim=8, sparsity=2, decay=[0.95, 0.99])
+    assert vq.units[0].decay == pytest.approx(0.95)
+
+    vq1 = _make_hybrid([4], ["ema"], [10], embed_dim=8, sparsity=1)
+    mixed = vq1.z_to_mixed(torch.randn(2, 4, 8))
+    ncm_in = vq1.mixed_to_ncm_input(mixed)
+    assert ncm_in.shape == (2, 0, 8)
