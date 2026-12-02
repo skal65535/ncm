@@ -947,3 +947,77 @@ the isolated number is that level's bare, uncontaminated base rate. Both are now
 they answer two different, equally real questions -- how fragile is this level's own
 selection rule, and how much does that fragility actually compound once it's embedded in the
 real multiscale cascade.
+
+## 10. Decomposing OMP's three bundled differences from EMA: geometry isn't the lever after
+    all -- the selection rule itself is
+
+Per an independent review's proposal: `track_d0`/`track_b_s1_k12` differs from `baseline` in
+three bundled ways simultaneously -- (i) gradient-trained dictionary vs. EMA update, (ii)
+unit-sphere `|<u,d_j>|` selection vs. Euclidean `||u-e_j||^2`, (iii) continuous `alpha` vs.
+fixed code vectors. Every number in SS7-SS9.2 was measured on a checkpoint where all three are
+confounded together. Two cheap controls, built self-contained in the scratchpad (same reason
+Stage 2 generator work never touches `models/next_concept.py`: this isn't production code,
+and `models/quant.py` just went through a careful review this session) -- reusing the real
+`VQVAE` encoder/decoder so capacity matches `baseline` exactly, with only the quantization
+step swapped for a custom module:
+
+- **Control A -- gradient-trained Euclidean 1-NN.** Standard VQ-VAE codebook (no unit-norm,
+  no `abs()`, no alpha): a plain `nn.Parameter` dictionary trained end-to-end via the usual
+  dual loss (codebook + commitment, straight-through estimator). Isolates (i) alone; (ii)/(iii)
+  stay at `baseline`'s values.
+- **Control B -- signed, margin-regularized OMP at s=1.** Same as the real `BatchedCholeskyOMP`
+  at sparsity=1 (unit-sphere dictionary, continuous alpha, naturally differentiable) except
+  selection uses signed `<u,d_j>` directly instead of `|<u,d_j>|` -- the existing code's
+  `abs()` lets two near-opposite atoms collide at the same selection score, which could cancel
+  their gradient -- plus a hinge loss on the signed top-1-vs-top-2 margin, directly optimizing
+  for decisive selection during training instead of leaving it as a side effect of pure
+  reconstruction MSE.
+
+Same 3000 steps/seed/architecture as every other checkpoint in this document; smoke-tested at
+20 steps before committing to the full run.
+
+| Variant | Token acc. | Utilization | Dictionary geometry (mean \|cos\|, trained vs. random) | Mean flip-rate @ eps=0.05 |
+| :--- | --: | --: | :--- | --: |
+| `baseline` (EMA) | 87.4% | 75.9% | *(not measured here)* | 11.1% |
+| `track_d0`/`track_b_s1_k12` (real OMP) | 92.6% | 85.4% | 0.10 vs. 0.10 (SS7.1) | 22.4% |
+| Control A (grad. + Euclidean 1-NN) | 86.5% | 88.4% | 0.10-0.13 vs. 0.10 | 3.6% |
+| Control B (signed OMP + margin) | 92.7% | 90.7% | 0.10-0.11 vs. 0.10 | 7.2% |
+
+**Control A rules out "gradient training in general."** Its accuracy (86.5%) sits at/below
+`baseline`'s own 87.4%, nowhere near `track_d0`'s 92.6% -- so none of `track_d0`'s accuracy
+gain over `baseline` comes from gradient descent replacing the EMA update rule by itself. And
+its dictionary geometry is just as "near-random" as `track_d0`'s (mean \|cos\| 0.10-0.13, same
+as a fresh random dictionary of the same shape) -- confirming SS7.1's finding generalizes:
+gradient descent through *any* hard-argmax selection, not just OMP's, fails to pull a codebook
+away from its random initialization. But its flip-rate (3.6% at eps=0.05) is *lower* than
+`baseline`'s own EMA flip-rate (11.1%), not higher.
+
+**That result alone overturns the geometry-as-root-cause framing in SS7.1/SS9/SS9.1/SS9.2.**
+Near-random cosine geometry does not, by itself, predict flip-sensitivity: Control A has it
+and is more stable than EMA; `track_d0` has the same degree of it and is 2-6x less stable.
+Something about the *selection rule itself* -- not the dictionary's geometric arrangement --
+is the actual lever. Control B tests this directly: same near-random geometry (0.10-0.11, as
+random as the others), same strong accuracy (92.7%, matching/beating `track_d0`'s 92.6%), but
+dropping `abs()` and adding the margin hinge cuts the flip-rate to 7.2% -- roughly a third of
+`track_d0`'s 22.4%, and below or near `baseline`'s own 11.1% at most individual levels (e.g.
+level 10 @ eps=0.05: `baseline` 26.3%, Control B 8.9%, `track_d0` 51.5%; full per-level numbers
+in `verify_controls_geometry_flip.py`'s output). Control B matches OMP's accuracy advantage
+*and* EMA's stability, without touching dictionary geometry at all.
+
+**Revised mechanistic read.** SS7.1's dictionary-geometry measurement was real and
+reproducible (Control A proves it generalizes beyond OMP), but it was never the right causal
+explanation for the flip-sensitivity gap -- it's a shared symptom of gradient descent through
+any hard argmax, present in a checkpoint (Control A) that has none of the fragility problem.
+The actual cause is specific to OMP's own selection rule: `abs()`-correlation lets two
+near-opposite atoms tie at the same score and likely cancels their gradient (consistent with
+neither ever specializing), and nothing in the original training objective rewards a decisive
+(large-margin) win, so ties stay common. Removing both fixes the fragility at the Stage 1
+level without sacrificing OMP's accuracy edge.
+
+**What this doesn't yet establish.** This is a Stage 1-only result -- Control B hasn't been
+taken through a Stage 2 generator and a free-running Gen. PPL measurement, so it isn't yet
+confirmed that fixing Stage 1 selection fragility this way closes the actual Gen. PPL gap
+end-to-end; that is the natural next step, not yet run. It also doesn't cleanly separate which
+of Control B's two changes (dropping `abs()`, or the margin hinge) does the work -- that would
+need a third control. Single seed, small scale, same caveats as everything else in this
+document.
