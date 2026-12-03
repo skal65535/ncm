@@ -580,6 +580,8 @@ async function runTsLarge() {
   }
 }
 
+let tslHierMetric = "util";
+
 function renderTsLargeFlipChart() {
   const el = document.getElementById("chart-tsl-flips");
   if (!el || !TSL_META || !TSL_META.available) return;
@@ -595,31 +597,83 @@ function renderTsLargeFlipChart() {
     }
   }
   if (!series.length) return;
-  const W = 1080, H = 250, pad = { l: 54, r: 24, t: 24, b: 42 };
+  const W = 560, H = 260, pad = { l: 44, r: 16, t: 38, b: 36 };
   const maxVal = Math.max(0.40, ...series.flatMap(s => s.vals));
   const yTop = Math.ceil(maxVal * 10) / 10;
   const sx = i => pad.l + (i / (lvls.length - 1)) * (W - pad.l - pad.r);
   const sy = v => pad.t + (1 - v / yTop) * (H - pad.t - pad.b);
   let svg = `<svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}">`;
-  svg += `<rect x="${sx(7.5)}" y="${pad.t}" width="${sx(11)-sx(7.5)+12}" height="${H-pad.t-pad.b}" fill="rgba(52,211,153,0.06)"/>`;
-  svg += `<text x="${sx(9.5)}" y="${pad.t+14}" text-anchor="middle" fill="#34d399" font-size="11" font-weight="600">OMP Levels (L8&ndash;L11)</text>`;
+  svg += `<rect x="${sx(7.5)}" y="${pad.t}" width="${sx(11)-sx(7.5)+8}" height="${H-pad.t-pad.b}" fill="rgba(52,211,153,0.06)"/>`;
+  svg += `<text x="${sx(9.5)}" y="${pad.t+14}" text-anchor="middle" fill="#34d399" font-size="10" font-weight="600">OMP (L8&ndash;L11)</text>`;
   for (let t = 0; t <= yTop + 1e-6; t += 0.1) {
     const y = sy(t);
     svg += `<line x1="${pad.l}" y1="${y}" x2="${W-pad.r}" y2="${y}" stroke="#1f2d4d" stroke-dasharray="3,3"/>`;
-    svg += `<text x="${pad.l-8}" y="${y+4}" text-anchor="end" fill="#8fa1c7" font-size="11">${Math.round(t*100)}%</text>`;
+    svg += `<text x="${pad.l-6}" y="${y+3}" text-anchor="end" fill="#8fa1c7" font-size="10">${Math.round(t*100)}%</text>`;
   }
   lvls.forEach((sz, i) => {
-    svg += `<text x="${sx(i)}" y="${H-pad.b+18}" text-anchor="middle" fill="#8fa1c7" font-size="11">L${i} (${sz})</text>`;
+    svg += `<text x="${sx(i)}" y="${H-pad.b+15}" text-anchor="middle" fill="#8fa1c7" font-size="10">L${i}</text>`;
   });
-  const stepX = Math.min(255, Math.floor((W - pad.l - pad.r) / Math.max(series.length, 1)));
   series.forEach((s, si) => {
     const d = s.vals.map((v, i) => `${i === 0 ? "M" : "L"}${sx(i).toFixed(1)},${sy(v).toFixed(1)}`).join(" ");
-    svg += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="2.5"/>`;
+    svg += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="2.2"/>`;
     s.vals.forEach((v, i) => {
-      svg += `<circle cx="${sx(i)}" cy="${sy(v)}" r="4" fill="${s.color}"><title>${esc(s.name)} L${i}: ${(v*100).toFixed(2)}%</title></circle>`;
+      svg += `<circle cx="${sx(i)}" cy="${sy(v)}" r="3.5" fill="${s.color}"><title>${esc(s.name)} L${i} (${lvls[i]}): ${(v*100).toFixed(2)}%</title></circle>`;
     });
-    svg += `<rect x="${pad.l + 10 + si * stepX}" y="${pad.t+2}" width="12" height="4" fill="${s.color}"/>`;
-    svg += `<text x="${pad.l + 28 + si * stepX}" y="${pad.t+8}" fill="#e6edf7" font-size="11">${esc(s.name)}</text>`;
+    const col = si % 2, row = Math.floor(si / 2);
+    const lx = pad.l + col * 245, ly = 10 + row * 14;
+    svg += `<rect x="${lx}" y="${ly}" width="10" height="4" fill="${s.color}"/>`;
+    svg += `<text x="${lx + 15}" y="${ly + 5}" fill="#e6edf7" font-size="10">${esc(s.name)}</text>`;
+  });
+  svg += `</svg>`;
+  el.innerHTML = svg;
+}
+
+function renderTsLargeHierChart() {
+  const el = document.getElementById("chart-tsl-hier");
+  if (!el || !TSL_META || !TSL_META.available) return;
+  const b = TSL_META.benchmarks || {};
+  const specs = TSL_META.all_specs || TSL_META.variants || [];
+  const lvls = TSL_META.levels || [];
+  if (!lvls.length) return;
+  const key = tslHierMetric === "acc" ? "per_level_content_acc" : "per_level_util";
+  const series = [];
+  for (const spec of specs) {
+    const vals = b[spec.id] && b[spec.id].stage1 && b[spec.id].stage1[key];
+    if (Array.isArray(vals) && vals.length === lvls.length) {
+      series.push({ name: spec.short || spec.label, color: spec.color, vals });
+    }
+  }
+  if (!series.length) return;
+  const W = 560, H = 240, pad = { l: 44, r: 16, t: 38, b: 36 };
+  const sx = i => pad.l + (i / (lvls.length - 1)) * (W - pad.l - pad.r);
+  const sy = v => pad.t + (1 - v) * (H - pad.t - pad.b);
+  let svg = `<svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}">`;
+  if (tslHierMetric === "util") {
+    svg += `<rect x="${sx(1.6)}" y="${pad.t}" width="${sx(4.4)-sx(1.6)}" height="${H-pad.t-pad.b}" fill="rgba(248,113,113,0.08)"/>`;
+    svg += `<text x="${sx(3)}" y="${pad.t+14}" text-anchor="middle" fill="#f87171" font-size="10" font-weight="600">L2&ndash;L4 Collapse</text>`;
+  } else {
+    svg += `<rect x="${sx(9.6)}" y="${pad.t}" width="${sx(11)-sx(9.6)+8}" height="${H-pad.t-pad.b}" fill="rgba(251,191,36,0.08)"/>`;
+    svg += `<text x="${sx(10.3)}" y="${pad.t+14}" text-anchor="middle" fill="#fbbf24" font-size="10" font-weight="600">L11 Burden</text>`;
+  }
+  [0, 0.25, 0.5, 0.75, 1.0].forEach(t => {
+    const y = sy(t);
+    svg += `<line x1="${pad.l}" y1="${y}" x2="${W-pad.r}" y2="${y}" stroke="#1f2d4d" stroke-dasharray="3,3"/>`;
+    svg += `<text x="${pad.l-6}" y="${y+3}" text-anchor="end" fill="#8fa1c7" font-size="10">${Math.round(t*100)}%</text>`;
+  });
+  lvls.forEach((sz, i) => {
+    svg += `<text x="${sx(i)}" y="${H-pad.b+15}" text-anchor="middle" fill="#8fa1c7" font-size="10">L${i}</text>`;
+  });
+  series.forEach((s, si) => {
+    const d = s.vals.map((v, i) => `${i === 0 ? "M" : "L"}${sx(i).toFixed(1)},${sy(v).toFixed(1)}`).join(" ");
+    svg += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="2.2"/>`;
+    s.vals.forEach((v, i) => {
+      svg += `<circle cx="${sx(i)}" cy="${sy(v)}" r="3.5" fill="${s.color}"><title>${esc(s.name)} L${i} (${lvls[i]}): ${(v*100).toFixed(1)}%</title></circle>`;
+    });
+    const col = si % 2, row = Math.floor(si / 2);
+    const lx = pad.l + col * 245, ly = 10 + row * 14;
+    svg += `<rect x="${lx}" y="${ly}" width="10" height="4" fill="${s.color}"/>`;
+    const suffix = tslHierMetric === "acc" ? ` (L11 +${((s.vals[11]-s.vals[10])*100).toFixed(1)}pp)` : "";
+    svg += `<text x="${lx + 15}" y="${ly + 5}" fill="#e6edf7" font-size="10">${esc(s.name + suffix)}</text>`;
   });
   svg += `</svg>`;
   el.innerHTML = svg;
@@ -628,6 +682,7 @@ function renderTsLargeFlipChart() {
 function renderTsLargeBenchTable() {
   if (!TSL_META || !TSL_META.available) return;
   renderTsLargeFlipChart();
+  renderTsLargeHierChart();
   const b = TSL_META.benchmarks || {};
   const specs = TSL_META.all_specs || TSL_META.variants || [];
   const rows = [
@@ -982,6 +1037,14 @@ async function initTsLarge() {
   });
   document.getElementById("tsl-slider").addEventListener("input", e => renderTsLargeLevel(Number(e.target.value)));
   bindAnimator("tsl-play", "tsl-slider", renderTsLargeLevel, 320);
+  const setHierMetric = m => {
+    tslHierMetric = m;
+    document.getElementById("tsl-hier-util").className = m === "util" ? "btn" : "btn secondary";
+    document.getElementById("tsl-hier-acc").className = m === "acc" ? "btn" : "btn secondary";
+    renderTsLargeHierChart();
+  };
+  document.getElementById("tsl-hier-util").addEventListener("click", () => setHierMetric("util"));
+  document.getElementById("tsl-hier-acc").addEventListener("click", () => setHierMetric("acc"));
   renderTsLargeBenchTable();
 }
 

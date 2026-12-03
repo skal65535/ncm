@@ -202,12 +202,25 @@
       </div>
     </div>
     <div id="tsl-grid" class="grid-2" style="margin-bottom:18px"></div>
-    <div class="card" style="margin-bottom:18px">
-      <div class="card-head">
-        <div class="card-title">Per-Level Flip-Rate @ &epsilon;=0.05 Across OMP Codebook Sizes (RESULT2.md &sect;22)</div>
-        <span class="status-line">Shrinking OMP V (2048 &rarr; 1024/512) erases the L8&ndash;L11 cliff, yet V=1024 beats EMA on flip &amp; TF acc while trailing V=512 on Gen. PPL (exposure bias)</span>
+    <div class="grid-2" style="margin-bottom:18px">
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">Per-Level Flip-Rate @ &epsilon;=0.05 (&sect;22.1&ndash;22.3)</div>
+          <span class="status-line">OMP V=1024/512 erases the L8&ndash;L11 cliff, yet V=1024 trails V=512 on Gen. PPL</span>
+        </div>
+        <div class="chart-wrap" id="chart-tsl-flips"></div>
       </div>
-      <div class="chart-wrap" id="chart-tsl-flips"></div>
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">Coarse-Level Collapse &amp; Effective Depth (&sect;22.4)</div>
+          <div style="display:flex;gap:6px">
+            <button class="btn" id="tsl-hier-util" style="padding:4px 10px;font-size:11px">Codebook Util %</button>
+            <button class="btn secondary" id="tsl-hier-acc" style="padding:4px 10px;font-size:11px">Token Acc %</button>
+          </div>
+        </div>
+        <div class="status-line" id="tsl-hier-note">Hybrids collapse on L2&ndash;L4 (1&ndash;6% util vs EMA 25&ndash;84%), pushing 37&ndash;50pp of token resolution onto L11 alone (vs 13.6pp for EMA)</div>
+        <div class="chart-wrap" id="chart-tsl-hier"></div>
+      </div>
     </div>
     <div class="card">
       <div class="card-head">
