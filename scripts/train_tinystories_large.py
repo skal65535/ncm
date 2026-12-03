@@ -54,6 +54,7 @@ LEVELS = [1, 8, 16, 24, 32, 40, 52, 64, 76, 92, 108, 128]  # K=12, sum=641
 # Stage 1 ("Large" Mac MPS config)
 S1_EMBED_DIM = 256
 S1_CODEBOOK_V = 2048
+S1_OMP_CODEBOOK_V = 512  # smaller per-level dict for "omp"-kind levels in hybrid_signed_omp512
 S1_N_LAYERS = 4
 S1_DEC_LAYERS = 4
 
@@ -177,6 +178,27 @@ def build_stage1_vqvae(variant: str):
             "quant_resi": {"enabled": True, "ratio": 0.5, "share_mode": 0, "learnable_ratio": False},
             "levels": {"use_manual_levels": True, "manual_levels": list(LEVELS)},
         }
+    elif variant in ("hybrid_signed_omp512", "hybrid_signed_omp1024"):
+        # Same as hybrid_signed, but the 4 "omp" levels get a smaller per-level dictionary
+        # (512 or 1024 instead of 2048) to test whether the TS-L EMA/OMP flip-rate cliff
+        # (RESULT2.md SS21.3) is an argmax-over-V order-statistics effect: with sparsity=1,
+        # signed correlation selection is argmax over V candidate atoms, and the top-1/top-2
+        # margin among V noisy correlation values shrinks as V grows, making the OMP levels
+        # disproportionately more flip-sensitive to small input perturbations at V=2048 than
+        # at the V=512 regime where the signed+hybrid fix was found to close 98.8% of the gap.
+        vq_cfg = {
+            "clss": "hybrid_multiscale_quantizer",
+            "kinds": ["ema"] * 8 + ["omp"] * 4,
+            "sparsity": 1,
+            "signed": True,
+            "clean_ste": True,
+            "decay": 0.99,
+            "epsilon": 1e-5,
+            "commitment_cost": 0.25,
+            "restart_threshold": 0.0,
+            "quant_resi": {"enabled": True, "ratio": 0.5, "share_mode": 0, "learnable_ratio": False},
+            "levels": {"use_manual_levels": True, "manual_levels": list(LEVELS)},
+        }
     else:
         raise ValueError(f"Unknown variant: {variant}")
 
@@ -191,7 +213,12 @@ def build_stage1_vqvae(variant: str):
         pre_quant_groupnorm=8,
         use_qk_norm=True,
     )
-    vocab_sizes = [S1_CODEBOOK_V] * len(LEVELS)
+    if variant == "hybrid_signed_omp512":
+        vocab_sizes = [S1_CODEBOOK_V] * 8 + [S1_OMP_CODEBOOK_V] * 4
+    elif variant == "hybrid_signed_omp1024":
+        vocab_sizes = [S1_CODEBOOK_V] * 8 + [1024] * 4
+    else:
+        vocab_sizes = [S1_CODEBOOK_V] * len(LEVELS)
     model = VQVAE(
         **common,
         vqvae_vocab_size=vocab_sizes,
@@ -454,7 +481,10 @@ class LargeTSNextConceptGenerator(nn.Module):
         super().__init__()
         self.levels = list(levels)
         self.level_kinds = list(level_kinds)
-        self.codebook_v = int(codebook_v)
+        self.codebook_vs = (
+            [int(v) for v in codebook_v] if isinstance(codebook_v, (list, tuple))
+            else [int(codebook_v)] * len(self.levels)
+        )
         self.n_embd = int(n_embd)
         self.n_layer = int(n_layer)
         self.n_head = int(n_head)
@@ -493,7 +523,7 @@ class LargeTSNextConceptGenerator(nn.Module):
         attn_mask = torch.where(can_attend, torch.zeros(()), torch.full((), float("-inf")))
         self.register_buffer("attn_mask", attn_mask.view(1, 1, *attn_mask.shape).contiguous(), persistent=False)
 
-        self.code_heads = nn.ModuleList([nn.Linear(n_embd, self.codebook_v) for _ in self.levels])
+        self.code_heads = nn.ModuleList([nn.Linear(n_embd, v) for v in self.codebook_vs])
         self.alpha_heads = nn.ModuleList([
             nn.Linear(n_embd, 1) if kind == "omp" else nn.Identity()
             for kind in self.level_kinds
@@ -747,15 +777,16 @@ def cmd_stage2(args):
     train_ids, val_ids = data["train_ids"], data["val_ids"]
 
     s1_path = os.path.join(OUT_DIR, f"stage1_{args.variant}.pt")
-    frozen_s1, _ = load_stage1_checkpoint(s1_path, device)
+    frozen_s1, s1_ckpt = load_stage1_checkpoint(s1_path, device)
     level_kinds = vq_level_kinds(frozen_s1.vq)
-    print(f"[ts-stage2] Loaded frozen Stage 1 {s1_path}, kinds={level_kinds}", flush=True)
+    codebook_vs = list(s1_ckpt["vqvae_vocab_size"])
+    print(f"[ts-stage2] Loaded frozen Stage 1 {s1_path}, kinds={level_kinds}, codebook_vs={codebook_vs}", flush=True)
 
     gen = LargeTSNextConceptGenerator(
         vqvae_embed_dim=frozen_s1.embed_dim,
         levels=LEVELS,
         level_kinds=level_kinds,
-        codebook_v=S1_CODEBOOK_V,
+        codebook_v=codebook_vs,
     ).to(device)
     print(f"[ts-stage2] Trainable params: {sum(p.numel() for p in gen.parameters())/1e6:.2f}M", flush=True)
 
@@ -799,12 +830,12 @@ def cmd_stage2(args):
                 if level_kinds[li] == "omp":
                     logits, alpha_pred = outputs[li]
                     tgt_sup, tgt_alp = targets[li]
-                    ce_loss = ce_loss + F.cross_entropy(logits.reshape(-1, S1_CODEBOOK_V), tgt_sup.reshape(-1))
+                    ce_loss = ce_loss + F.cross_entropy(logits.reshape(-1, logits.shape[-1]), tgt_sup.reshape(-1))
                     alpha_loss = alpha_loss + F.mse_loss(alpha_pred.float(), tgt_alp.float())
                 else:
                     logits = outputs[li]
                     tgt_idx = targets[li]
-                    ce_loss = ce_loss + F.cross_entropy(logits.reshape(-1, S1_CODEBOOK_V), tgt_idx.reshape(-1))
+                    ce_loss = ce_loss + F.cross_entropy(logits.reshape(-1, logits.shape[-1]), tgt_idx.reshape(-1))
             loss = ce_loss + alpha_loss
         loss.backward()
         torch.nn.utils.clip_grad_norm_(gen.parameters(), 1.0)
@@ -856,7 +887,7 @@ def cmd_stage2(args):
         "stage1_ckpt": s1_path,
         "levels": list(LEVELS),
         "level_kinds": level_kinds,
-        "codebook_v": S1_CODEBOOK_V,
+        "codebook_v": codebook_vs,
         "n_embd": S2_N_EMBD,
         "n_layer": S2_N_LAYER,
         "n_head": S2_N_HEAD,
@@ -891,7 +922,7 @@ def main():
     pp.add_argument("--max-train", type=int, default=200000)
 
     p1 = sub.add_parser("stage1")
-    p1.add_argument("--variant", choices=["baseline", "hybrid_signed"], required=True)
+    p1.add_argument("--variant", choices=["baseline", "hybrid_signed", "hybrid_signed_omp512", "hybrid_signed_omp1024"], required=True)
     p1.add_argument("--steps", type=int, default=5000)
     p1.add_argument("--batch-size", type=int, default=64)
     p1.add_argument("--lr", type=float, default=5e-4)
@@ -900,7 +931,7 @@ def main():
     p1.add_argument("--eval-every", type=int, default=1000)
 
     p2 = sub.add_parser("stage2")
-    p2.add_argument("--variant", choices=["baseline", "hybrid_signed"], required=True)
+    p2.add_argument("--variant", choices=["baseline", "hybrid_signed", "hybrid_signed_omp512", "hybrid_signed_omp1024"], required=True)
     p2.add_argument("--steps", type=int, default=5000)
     p2.add_argument("--batch-size", type=int, default=32)
     p2.add_argument("--lr", type=float, default=5e-4)

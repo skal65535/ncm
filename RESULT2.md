@@ -1920,3 +1920,244 @@ sampling) and sharpens the exact structural trade-off:
   (`clean_ste=True`) outperforms EMA on end-to-end ROUGE-1/2/L while cutting parallel-decoding
   repetition roughly in half. Single-seed runs on both scale benchmarks; multi-seed replication
   at 36M--52M scale remains future work.
+
+---
+
+## 22. Diagnosing the Large TinyStories EMA/OMP cliff
+
+### 22.1 Root cause: the cliff is an argmax-over-`V` order-statistics effect, not a TinyStories
+
+Per-level eps=0.05 flip-rate (`scripts/train_tinystories_large.py`'s `compute_flip` path) pins the
+`SS21.3` cliff to the exact EMA/OMP boundary:
+
+| Level | L7 (EMA) | L8 (OMP) | L9 | L10 | L11 |
+| :--- | --: | --: | --: | --: | --: |
+| `baseline` | 3.68% | 7.30% | 10.23% | 12.55% | 3.09% |
+| `hybrid_signed` (`V=2048`) | 6.10% | 15.45% | 20.61% | **37.65%** | 8.84% |
+
+`BatchedCholeskyOMP` (`tokenization/cholesky_omp.py`) selects via `argmax` over signed
+correlation against all `V` dictionary atoms (`sparsity=1`). As `V` grows, the top-1/top-2
+margin among `V` roughly-independent correlation values shrinks (order statistics of a
+widening pool), so a small input perturbation flips the arg-max winner more often -- and this
+should get *relatively* worse as `V` grows, not just worse in absolute terms. Checking this
+against the small-scale (`V=512`) `diag_flip_hybrid_signed_results.json` diagnostic confirms it
+directly: the hybrid/baseline flip-rate ratio at the OMP levels is `1.3--1.7x` at `V=512` but
+`2.0--3.0x` at `V=2048` -- quadrupling the per-level codebook roughly doubles OMP's *relative*
+fragility penalty over EMA at the same levels. This gives Future-Direction item 2 (SS"Future
+Directions" in `main.tex`) a concrete, scale-dependent answer.
+
+### 22.2 Fix attempt: shrink only the OMP levels' codebook (`V` 2048 -> 512)
+
+Added `hybrid_signed_omp512` to `scripts/train_tinystories_large.py`: identical recipe to
+`hybrid_signed` (8 EMA + 4 signed OMP, `clean_ste=True`), except the 4 OMP levels get a 4x
+smaller per-level dictionary (`512` instead of `2048`) while EMA levels keep `2048`. Required
+generalizing `LargeTSNextConceptGenerator` from one global `codebook_v` to a per-level list
+(`code_heads`, loss reshape, checkpoint metadata) -- smoke-tested end to end before the full run.
+
+| | S1 rel-MSE | Flip mean (L8/L9/L10/L11) | S2 TF acc / rel-MSE | `T=1.0` Gen.PPL (124M/Med) | `T=1.0` H / w-rep | `T=0.85,p=0.9` Gen.PPL (124M/Med) |
+| :--- | --: | --: | --: | --: | --: | --: |
+| `baseline` | 0.1730 | 4.15% (7.3/10.2/12.6/3.1%) | 60.48% / 0.3325 | 258.55 / 225.73 | 3.994 / 9.7% | 124.90 / 110.11 |
+| `hybrid_signed` (`V=2048`) | **0.0375** | 8.61% (15.5/20.6/**37.7**/8.8%) | 54.56% / 0.0798 | 342.98 / 300.28 | 4.010 / 9.2% | 200.00 / 174.01 |
+| `hybrid_signed_omp512` (`V=512`) | 0.2721 | **4.06%** (6.3/12.1/20.4/3.9%) | 59.32% / 0.3296 | 345.79 / 301.29 | 4.050 / **7.8%** | **152.09** / **132.55** |
+
+Shrinking the OMP codebook nearly erases the flip-rate cliff (mean flip-rate `8.61% -> 4.06%`,
+essentially `baseline`'s `4.15%`), confirming SS22.1's mechanism directly. But it is a trade,
+not a free win: it also erases almost all of `hybrid_signed`'s reconstruction edge (teacher-
+forced `rel_mse` `0.0798 -> 0.3296`, back to essentially `baseline`'s `0.3325`) -- the smaller
+dictionary that stabilizes selection also removes most of the extra precision OMP was winning
+on. The net effect on Gen. PPL is sampling-regime-dependent:
+- At `T=1.0` (unconstrained sampling), it does **not** help (`345.8` vs. `342.98`, no
+  meaningful change) -- sampling noise outside any nucleus truncation swamps the stability gain.
+- Under nucleus sampling (`T=0.85, top_p=0.9` -- closer to how the model would actually be
+  used), it closes **~64%** of the gap to `baseline` (`200.0 -> 152.1`, vs. `baseline`'s
+  `124.9`; gap `75.1 -> 27.2` points), with healthy entropy (`3.920` vs. `baseline`'s `3.872`)
+  and the *lowest* word-repeat-rate of all three variants (`9.3%` vs. `baseline`'s `11.0%` and
+  `hybrid_signed`'s `11.7%`) -- ruling out a repetition-collapse artifact as the explanation.
+
+### 22.3 Completing the sweep: `V=1024` has *better* training metrics than `V=512`, yet *worse* generation -- the cliff is not simply a `V` dial
+
+Added `hybrid_signed_omp1024` (same recipe, OMP levels at `V=1024` instead of `512`) to check
+whether an intermediate size finds a better point on the `V=2048` -> `V=512` trade-off curve:
+
+| | S1 rel-MSE | Flip mean (L8/L9/L10/L11) | S2 TF acc / rel-MSE | `T=1.0` Gen.PPL (124M/Med) | `T=1.0` H / w-rep | `T=0.85,p=0.9` Gen.PPL (124M/Med) |
+| :--- | --: | --: | --: | --: | --: | --: |
+| `baseline` | 0.1730 | 4.15% (7.3/10.2/12.6/3.1%) | 60.48% / 0.3325 | 258.55 / 225.73 | 3.994 / 9.7% | 124.90 / 110.11 |
+| `hybrid_signed` (`V=2048`) | **0.0375** | 8.61% (15.5/20.6/37.7/8.8%) | 54.56% / 0.0798 | 342.98 / 300.28 | 4.010 / 9.2% | 200.00 / 174.01 |
+| `hybrid_signed_omp1024` | 0.1953 | 3.64% (6.8/10.3/16.5/3.2%) | **62.66%** / 0.2584 | 355.70 / 310.40 | 4.059 / 8.4% | 178.91 / 156.93 |
+| `hybrid_signed_omp512` | 0.2721 | 4.06% (6.3/12.1/20.4/3.9%) | 59.32% / 0.3296 | 345.79 / 301.29 | 4.050 / 7.8% | **152.09** / **132.55** |
+
+This is not the clean trade-off curve SS22.2 anticipated. By every *training-time* metric,
+`V=1024` is the best variant of the four, full stop -- not just "best among the OMP-shrink
+variants":
+- **Lowest mean flip-rate of all four** (`3.64%`), beating even `baseline`'s `4.15%`.
+- **Highest Stage-2 teacher-forced accuracy** (`62.66%`), beating `baseline`'s `60.48%`.
+- Teacher-forced `rel_mse` (`0.2584`) better than both `baseline` (`0.3325`) and `omp512`
+  (`0.3296`).
+
+Yet its free-running Gen.PPL is the *worst* of the three OMP variants at both sampling
+settings -- worse than `omp512` at `T=1.0` (`355.7` vs. `345.8`, i.e. the opposite of what
+SS22.2 found: shrinking further from `1024` to `512` makes `T=1.0` generation slightly
+*better*, not worse) and closes only `~28%` of the nucleus-sampling gap to `baseline`
+(`200.0 -> 178.9` vs. `baseline`'s `124.9`), well short of `omp512`'s `~64%`. Entropy and
+word-repeat-rate are unremarkable (`H=3.948`, `w-rep=10.8%` at nucleus) -- not a collapse
+artifact, the samples are just as fragmented as the other hybrid variants (see decoded samples
+in `stage2_hybrid_signed_omp1024_results.json`).
+
+So the per-level OMP flip-rate (and the teacher-forced metrics it was assumed to predict) is
+**not** a reliable proxy for free-running generation quality here. `V=1024`'s codes are more
+stable and more learnable one-step-ahead than `baseline`'s own EMA codes, but something about
+*compounding* error during autoregressive sampling -- not captured by either the single-step
+flip-rate or the teacher-forced reconstruction -- makes its free-running output worse than the
+coarser `V=512` variant's. The most likely candidate is exposure bias: none of the metrics
+measured so far probe the model's behavior when it is conditioning on its *own* (possibly
+slightly wrong) past codes rather than ground truth, which is exactly the regime free-running
+generation lives in and teacher-forced evaluation does not.
+
+**Reading so far.** The cliff's mechanism is confirmed (SS22.1: argmax-over-`V` order
+statistics), and codebook-size reduction is a real, working lever on it -- but it is not a
+simple monotonic dial from "unstable + accurate" (`V=2048`) to "stable + coarse" (`V=512`).
+`V=1024` sits in between on every metric *except the one that matters most* (Gen.PPL), which
+makes `V=512`'s result look more like a specific point that happens to work rather than the
+shallow end of a predictable slope. All four variants are single-seed; a seed sweep at `V=512`
+and `V=1024` would be needed before trusting the exact ranking between them. The open question
+this leaves for `main.tex`'s "Future Directions" item 2 is now sharper: not just *why* signed
+correlation support selection is more fragile than Euclidean argmin as `V` grows, but *why*
+that fragility (as measured by teacher-forced metrics) decouples from free-running generation
+quality at intermediate `V`.
+
+### 22.4 Exposure-bias probe: confirmed and severe, but it does not resolve SS22.3's puzzle either
+
+`generate_stories_batch` builds each level's input from the model's **own previously predicted**
+code (via `forward_single_level` + `vq_step_z_hat`), while both Stage 1 training and the
+teacher-forced eval in SS22.2/22.3 build it from the **true** accumulated code. That gap --
+self-conditioning vs. teacher forcing, within a single story's 12-level multiscale cascade --
+is exactly the exposure-bias mechanism the other agent's recommendation pointed at, and it
+requires no retraining to probe: `scripts/probe_exposure_bias.py` loads each of the 4 existing
+frozen Stage1+Stage2 checkpoint pairs, takes real held-out stories, and runs the SAME 12-level
+cascade twice -- once with the teacher-forced input (`evaluate_stage2`'s existing path) and once
+self-conditioned (`generate_stories_batch`'s path, but greedy/argmax instead of sampled, for a
+clean deterministic comparison) -- tracking per-level code accuracy, predictive entropy, and
+cumulative latent rel-MSE against the real target, plus (for OMP levels) alpha-calibration MAE.
+
+**First pass (retracted below): exposure bias looked OMP-protective.** Looking only at levels
+2-7 (EMA-kind, same `V=2048`, in all four variants), self-conditioned accuracy *retained*
+relative to teacher-forced looked dramatically better for the three OMP-hybrid variants
+(`78-88%`) than for `baseline` (`26.5%`) -- which would have suggested training alongside OMP
+levels somehow hardens the EMA levels against exposure bias. That reading does not survive a
+closer look at *why* those levels retain accuracy, below, and is retracted in favor of a
+different, better-supported explanation.
+
+**The real driver: levels 2-4 are not actually predicting anything in the three hybrid
+variants -- their codebooks have collapsed.** `model.vq._codebook_utilization()` (already
+logged per level in every `stage1_*_metrics.json`) shows why "retained accuracy" at L2-L4 was
+misleading:
+
+| Variant | Util L2 / L3 / L4 | Util L5 | TF entropy L2 / L3 / L4 |
+| :--- | --: | --: | --: |
+| `baseline` | 24.9% / 74.5% / 83.9% | 80.2% | 2.83 / 4.34 / 3.62 |
+| `hybrid_signed` (`V=2048`) | 1.3% / 8.4% / 27.5% | 84.4% | 0.21 / 1.09 / 1.36 |
+| `hybrid_signed_omp1024` | 1.2% / 5.0% / 6.0% | 85.6% | 0.17 / 0.72 / 0.39 |
+| `hybrid_signed_omp512` | 1.1% / 4.7% / 4.2% | 83.7% | 0.14 / 0.56 / 0.20 |
+
+`baseline`'s L2-L4 codebooks are genuinely in use (`25-84%` utilization, entropy `2.8-4.3`) --
+predicting the right one of many live codes is a real task, and self-conditioning visibly hurts
+it. All three hybrid variants' L2-L4 codebooks are nearly dead (`1.1-6.0%` utilization, entropy
+`0.14-1.36`): the model has collapsed onto one or two codes almost everywhere at those levels,
+so "predicting" them is nearly a constant -- trivially easy to "retain" whether the input is
+teacher-forced or self-conditioned, because there was almost no real prediction task to disturb.
+The instant these codebooks wake up at L5 (util `84-86%`, entropy jumping to `4.5-5.2` in all
+three hybrids, matching `baseline`'s own live-level behavior), self-conditioned accuracy craters
+immediately (e.g. `omp512` L5: `19.4% -> 9.8%`), and by L8-L11 every variant -- `baseline`
+included -- lands in the same single-digit-to-`~13%` self-conditioned accuracy range. So
+exposure bias is still real and severe everywhere once a level is actually doing work; the
+earlier "`78-88%` retained" number was measuring collapsed-codebook inertia at L2-L4, not
+genuine robustness, and the "OMP co-training hardens EMA levels" conclusion above does not hold.
+
+**What the collapse actually explains: an effective hierarchy-depth loss, not an exposure-bias
+difference.** Starving L2-L4 does not make Stage 1 reconstruction worse -- `per_level_content_acc`
+(decoding tokens from `z_hat` truncated at each level) shows all four variants still reach
+`99.7-99.9%` by L11. But it does concentrate nearly all of the *hard* remaining reconstruction
+work onto the single finest level:
+
+| Variant | Content acc L7 / L10 / L11 | L11-only resolves |
+| :--- | --: | --: |
+| `baseline` | 58.8% / 86.1% / 99.7% | 13.6 pp |
+| `hybrid_signed` (`V=2048`) | 32.8% / 62.9% / 99.9% | 37.0 pp |
+| `hybrid_signed_omp1024` | 22.4% / 56.0% / 99.9% | 43.9 pp |
+| `hybrid_signed_omp512` | 20.8% / 50.2% / 99.8% | 49.6 pp |
+
+`baseline` only needs L11 to clean up the last `13.6` points of token accuracy left after L10;
+the three hybrid variants need L11 to resolve `37.0-49.6` points alone, because L0-L4 did almost
+nothing (collapsed) and L5-L10 had to make up the slack. This is precisely the failure mode
+NCM's own ablations describe (`main.tex` line 51, Appendix F.1.1 of `kumbong2026ncm`): shrinking
+effective hierarchy depth barely dents reconstruction while steadily hurting generative
+perplexity, because free-running generation must now get a single, highly-loaded level right
+with no earlier levels having absorbed their share -- exactly the pattern across all three
+TS-Large hybrid variants, and worse the smaller the OMP codebook (`omp512`'s `49.6` pp is the
+worst of the three, `hybrid_signed`'s `37.0` pp the least bad).
+
+**The collapse is not simply a `clean_ste=True` side effect -- it's TinyStories-specific.**
+All three TS-Large hybrid variants already use `clean_ste=True` (SS21.1's fix for the Stage 1
+gradient leak), yet still collapse at L2-L4. Checking the Large XSum checkpoints
+(`artifacts/xsum_exp/stage1_*_metrics.json`, SS21.1-21.2) shows `clean_ste=True` is not the
+deciding factor on its own:
+
+| Variant (XSum) | Util L2 / L3 / L4 / L5 | S1 content acc |
+| :--- | --: | --: |
+| `baseline` | 29.6% / 66.3% / 79.0% / 79.9% | 90.94% |
+| `hybrid_signed` v1 (old coupled STE) | 1.0% / 3.0% / 5.9% / 27.5% | 79.23% |
+| `hybrid_signed` v4 (`clean_ste=True`) | 25.4% / 52.1% / 57.6% / 83.6% | 93.06% |
+
+XSum's v1 (old STE, pre-SS21.1 fix) collapses just as badly as every TS-Large hybrid variant
+does (`1-6%` vs. `25-80%` for `baseline`). XSum's v4 (`clean_ste=True`) does *not* collapse --
+its L2-L4 utilization (`25-58%`) sits close to `baseline`'s, and it beats `baseline` end-to-end
+(SS21.2). But every TS-Large hybrid variant *also* uses `clean_ste=True` and collapses anyway.
+So `clean_ste=True` prevents this specific collapse on XSum but not on unconditional
+TinyStories -- something about the task differs (50k-vocab conditional news summarization with
+frozen-GPT-2-anchored Stage 2 generation vs. 8k-vocab unconditional children's stories; a
+plausible but unconfirmed candidate is that XSum's richer token distribution keeps the coarse
+levels doing real work where TinyStories' simpler, more repetitive vocabulary lets the quantizer
+get away with collapsing them) that this document has not isolated. This narrows, rather than
+closes, the open question of *why* adding OMP levels triggers coarse-level collapse at all.
+
+**This still does not explain the SS22.3 ranking.** By the depth-loss severity above,
+`hybrid_signed` has the *least* starved coarse levels of the three hybrids (L2-L4 util
+`1.3/8.4/27.5%`, L11-only burden `37.0` pp) -- yet it has the *worst* Gen. PPL of all four
+variants (SS21.3, SS22.2: `342.98` at `T=1.0`, `200.0` at nucleus). `omp512` has the most
+starved coarse levels (`1.1/4.7/4.2%`, `49.6` pp) yet the best Gen. PPL of the three hybrids.
+So depth loss plausibly explains *why all three hybrids trail baseline* (a consistent,
+verified pattern across all of them), but not *why they rank `omp512 > omp1024 > hybrid_signed`*
+among themselves -- that ordering runs the opposite way from depth-loss severity. One suggestive
+but unconfirmed clue at the levels that *are* still live and doing real work: at L7-L9,
+`omp1024` shows a larger self-conditioned entropy jump than `omp512` (L7 `1.32->3.47` vs.
+`1.14->2.96`; L8 `2.36->4.44` vs. `2.51->3.62`; L9 `2.40->3.76` vs. `2.63->2.82`) and a larger
+L11 OMP alpha-calibration MAE under self-conditioning (`1.403` vs. `1.281`) -- consistent with
+`omp1024` degrading more than `omp512` once self-conditioned, but this is one data point, not a
+mechanism, and does not extend to explain `hybrid_signed`'s even-worse Gen. PPL despite its
+best-of-the-three alpha calibration (`0.736` at L11, vs. `omp512`'s `1.281` and `omp1024`'s
+`1.403`). Also unexplained: `hybrid_signed`'s L0 cumulative rel-MSE (`0.2845`, `tf_acc=100%`,
+`tf_entropy=0.00`) is far lower than the other three variants' L0 (`0.84-0.90`) -- its single
+coarsest code alone absorbs much more of the story's variance than any other variant's L0 does,
+for reasons this probe does not isolate (possibly a training-seed artifact, since all four runs
+are single-seed).
+
+**Reading.** The exposure-bias mechanism itself is confirmed and severe wherever a level is
+actually in use, but the headline "OMP co-training makes EMA levels more robust" conclusion from
+the first pass was an artifact of comparing collapsed, nearly-constant codebooks (hybrids) to
+live ones (`baseline`) at L2-L4, and is retracted. The better-supported, verified finding is
+that all three TS-Large hybrid variants lose effective hierarchy depth (L2-L4 collapse),
+pushing a disproportionate share of reconstruction onto L11 alone -- a known NCM failure mode,
+not a novel OMP-specific pathology -- which plausibly explains why all three trail `baseline`,
+but not why they rank among themselves the way SS22.3 found. Why OMP levels being present at
+all causes L2-L4 to collapse in the first place remains open, but is now narrower than "unknown
+entirely": the Large XSum cross-check shows `clean_ste=True` is not the fix by itself (XSum's
+`hybrid_signed` v4 does not collapse under it; every TS-Large hybrid variant does, despite
+also using it) -- whatever differs between conditional 50k-vocab news summarization and
+unconditional 8k-vocab TinyStories is the better candidate to chase next, alongside the natural
+follow-up of dead-code revival on the collapsed EMA levels to test directly whether restoring
+depth closes the Gen. PPL gap. Scope caveats besides those already
+stated: single seed throughout; greedy/argmax decoding (no sampling, unlike the real
+`T=1.0`/nucleus Gen. PPL runs); and this measures only *within-block* (cross-level) exposure
+bias on one fixed 128-token chunk, not any cross-time/autoregressive-across-chunks effect
+(unconditional generation here has none -- each story is produced by a single 12-level cascade,
+not a token-by-token loop).
