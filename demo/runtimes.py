@@ -331,7 +331,7 @@ TS_LARGE_VARIANT_SPECS = [
         "label": "Hybrid Signed OMP-V1024 (8 EMA V=2048 + 4 OMP V=1024)",
         "short": "Hybrid Signed (OMP V=1024)",
         "color": "#a78bfa",
-        "description": "8 EMA (V=2048) + 4 signed-OMP (V=1024): intermediate codebook-size V-sweep on OMP levels",
+        "description": "8 EMA (V=2048) + 4 signed-OMP (V=1024): 3.64% flip (lowest), 62.7% TF acc (highest), yet 178.9 PPL @ T=0.85",
     },
     {
         "id": "hybrid_signed_omp512",

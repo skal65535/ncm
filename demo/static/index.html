@@ -16,7 +16,7 @@
     <span class="pill win">TinyStories Toy (3-seed &sect;20): Hybrid Signed 1,132.9 vs EMA 1,135.3</span>
     <span class="pill warn">WMT14 Uncond (&sect;19): 8,281 vs EMA 4,951</span>
     <span class="pill win">Large XSum BBC: Hybrid Signed v4 93.1% S1 &middot; 14.2 R1 &middot; 9.7% rep vs EMA 90.9% &middot; 13.7 &middot; 20.6%</span>
-    <span class="pill">Large TinyStories (36M): Hybrid 99.93% S1 / 343 PPL vs EMA 99.68% S1 / 259 PPL</span>
+    <span class="pill">Large TinyStories (36M): OMP V=512 closes ~64% of nucleus PPL gap (152 vs 200 vs EMA 125)</span>
   </div>
 </header>
 
@@ -202,6 +202,13 @@
       </div>
     </div>
     <div id="tsl-grid" class="grid-2" style="margin-bottom:18px"></div>
+    <div class="card" style="margin-bottom:18px">
+      <div class="card-head">
+        <div class="card-title">Per-Level Flip-Rate @ &epsilon;=0.05 Across OMP Codebook Sizes (RESULT2.md &sect;22)</div>
+        <span class="status-line">Shrinking OMP V (2048 &rarr; 1024/512) erases the L8&ndash;L11 cliff, yet V=1024 beats EMA on flip &amp; TF acc while trailing V=512 on Gen. PPL (exposure bias)</span>
+      </div>
+      <div class="chart-wrap" id="chart-tsl-flips"></div>
+    </div>
     <div class="card">
       <div class="card-head">
         <div class="card-title">Scale Check &amp; OMP Codebook V-Sweep: Toy (1.5M) vs. Large TinyStories (36M, 200k docs, N=256 eval)</div>

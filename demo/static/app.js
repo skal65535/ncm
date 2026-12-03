@@ -580,13 +580,59 @@ async function runTsLarge() {
   }
 }
 
+function renderTsLargeFlipChart() {
+  const el = document.getElementById("chart-tsl-flips");
+  if (!el || !TSL_META || !TSL_META.available) return;
+  const b = TSL_META.benchmarks || {};
+  const specs = TSL_META.all_specs || TSL_META.variants || [];
+  const lvls = TSL_META.levels || [];
+  if (!lvls.length) return;
+  const series = [];
+  for (const spec of specs) {
+    const flips = b[spec.id] && b[spec.id].stage1 && b[spec.id].stage1.cascaded_flip_rate_eps005;
+    if (Array.isArray(flips) && flips.length === lvls.length) {
+      series.push({ name: spec.short || spec.label, color: spec.color, vals: flips });
+    }
+  }
+  if (!series.length) return;
+  const W = 1080, H = 250, pad = { l: 54, r: 24, t: 24, b: 42 };
+  const maxVal = Math.max(0.40, ...series.flatMap(s => s.vals));
+  const yTop = Math.ceil(maxVal * 10) / 10;
+  const sx = i => pad.l + (i / (lvls.length - 1)) * (W - pad.l - pad.r);
+  const sy = v => pad.t + (1 - v / yTop) * (H - pad.t - pad.b);
+  let svg = `<svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}">`;
+  svg += `<rect x="${sx(7.5)}" y="${pad.t}" width="${sx(11)-sx(7.5)+12}" height="${H-pad.t-pad.b}" fill="rgba(52,211,153,0.06)"/>`;
+  svg += `<text x="${sx(9.5)}" y="${pad.t+14}" text-anchor="middle" fill="#34d399" font-size="11" font-weight="600">OMP Levels (L8&ndash;L11)</text>`;
+  for (let t = 0; t <= yTop + 1e-6; t += 0.1) {
+    const y = sy(t);
+    svg += `<line x1="${pad.l}" y1="${y}" x2="${W-pad.r}" y2="${y}" stroke="#1f2d4d" stroke-dasharray="3,3"/>`;
+    svg += `<text x="${pad.l-8}" y="${y+4}" text-anchor="end" fill="#8fa1c7" font-size="11">${Math.round(t*100)}%</text>`;
+  }
+  lvls.forEach((sz, i) => {
+    svg += `<text x="${sx(i)}" y="${H-pad.b+18}" text-anchor="middle" fill="#8fa1c7" font-size="11">L${i} (${sz})</text>`;
+  });
+  const stepX = Math.min(255, Math.floor((W - pad.l - pad.r) / Math.max(series.length, 1)));
+  series.forEach((s, si) => {
+    const d = s.vals.map((v, i) => `${i === 0 ? "M" : "L"}${sx(i).toFixed(1)},${sy(v).toFixed(1)}`).join(" ");
+    svg += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="2.5"/>`;
+    s.vals.forEach((v, i) => {
+      svg += `<circle cx="${sx(i)}" cy="${sy(v)}" r="4" fill="${s.color}"><title>${esc(s.name)} L${i}: ${(v*100).toFixed(2)}%</title></circle>`;
+    });
+    svg += `<rect x="${pad.l + 10 + si * stepX}" y="${pad.t+2}" width="12" height="4" fill="${s.color}"/>`;
+    svg += `<text x="${pad.l + 28 + si * stepX}" y="${pad.t+8}" fill="#e6edf7" font-size="11">${esc(s.name)}</text>`;
+  });
+  svg += `</svg>`;
+  el.innerHTML = svg;
+}
+
 function renderTsLargeBenchTable() {
   if (!TSL_META || !TSL_META.available) return;
+  renderTsLargeFlipChart();
   const b = TSL_META.benchmarks || {};
   const specs = TSL_META.all_specs || TSL_META.variants || [];
   const rows = [
-    { hl: false, label: "Toy TinyStories — Baseline EMA (1.5M, 3-seed §20)", s1: "87.49%", mse: "—", flip: "11.1%", tf_mse: "0.682", ppl1: "1,135.3 ± 19.7", ppl2: "—", H: "4.118", rep: "18.6%" },
-    { hl: false, label: "Toy TinyStories — Hybrid Signed (1.5M, 3-seed §20)", s1: "92.92%", mse: "—", flip: "—", tf_mse: "0.696", ppl1: "1,132.9 ± 9.5", ppl2: "—", H: "4.158", rep: "14.3%" },
+    { hl: false, label: "Toy TinyStories — Baseline EMA (1.5M, 3-seed §20)", s1: "87.49%", mse: "—", flip: "11.1%", tf_acc: "36.43%", tf_mse: "0.682", ppl1: "1,135.3 ± 19.7", ppl2: "—", H: "4.118", rep: "18.6%" },
+    { hl: false, label: "Toy TinyStories — Hybrid Signed (1.5M, 3-seed §20)", s1: "92.92%", mse: "—", flip: "—", tf_acc: "28.26%", tf_mse: "0.696", ppl1: "1,132.9 ± 9.5", ppl2: "—", H: "4.158", rep: "14.3%" },
   ];
   for (const spec of specs) {
     const e = b[spec.id];
@@ -605,6 +651,7 @@ function renderTsLargeBenchTable() {
           s1: s1Acc,
           mse: s1Mse,
           flip: s1Flip,
+          tf_acc: "—",
           tf_mse: "—",
           ppl1: "pending",
           ppl2: "pending",
@@ -624,6 +671,7 @@ function renderTsLargeBenchTable() {
         s1: s1Acc,
         mse: s1Mse,
         flip: s1Flip,
+        tf_acc: m.teacher_forced_code_acc != null ? (m.teacher_forced_code_acc * 100).toFixed(2) + "%" : "—",
         tf_mse: m.teacher_forced_rel_mse != null ? m.teacher_forced_rel_mse.toFixed(4) : "—",
         ppl1: m.gen_ppl_gpt2 != null ? m.gen_ppl_gpt2.toFixed(2) : "—",
         ppl2: m.gen_ppl_gpt2_medium != null ? m.gen_ppl_gpt2_medium.toFixed(2) : "—",
@@ -633,8 +681,8 @@ function renderTsLargeBenchTable() {
     }
   }
   document.getElementById("tsl-bench-table").innerHTML =
-    `<thead><tr><th>Variant &amp; Decode</th><th>S1 Acc</th><th>S1 rel-MSE</th><th>Flip @ 0.05</th><th>S2 TF rel-MSE</th><th>Gen. PPL (GPT-2)</th><th>Gen. PPL (GPT-2 Med)</th><th>Entropy H</th><th>Word-Rep</th></tr></thead><tbody>` +
-    rows.map(r => `<tr class="${r.hl ? "highlight-row" : ""}"><td>${esc(r.label)}</td><td>${r.s1}</td><td>${r.mse}</td><td>${r.flip}</td><td>${r.tf_mse}</td><td><strong>${r.ppl1}</strong></td><td><strong>${r.ppl2}</strong></td><td>${r.H}</td><td>${r.rep}</td></tr>`).join("") +
+    `<thead><tr><th>Variant &amp; Decode</th><th>S1 Acc</th><th>S1 rel-MSE</th><th>Flip @ 0.05</th><th>S2 TF Acc</th><th>S2 TF rel-MSE</th><th>Gen. PPL (GPT-2)</th><th>Gen. PPL (GPT-2 Med)</th><th>Entropy H</th><th>Word-Rep</th></tr></thead><tbody>` +
+    rows.map(r => `<tr class="${r.hl ? "highlight-row" : ""}"><td>${esc(r.label)}</td><td>${r.s1}</td><td>${r.mse}</td><td>${r.flip}</td><td>${r.tf_acc}</td><td>${r.tf_mse}</td><td><strong>${r.ppl1}</strong></td><td><strong>${r.ppl2}</strong></td><td>${r.H}</td><td>${r.rep}</td></tr>`).join("") +
     `</tbody>`;
 }
 
