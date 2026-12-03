@@ -14,6 +14,7 @@ import json
 import math
 import os
 from pathlib import Path
+import pickle
 import sys
 import threading
 import time
@@ -66,6 +67,14 @@ try:
     _TS_LARGE_DEPS_OK = True
 except Exception:
     _TS_LARGE_DEPS_OK = False
+
+try:
+    from models.next_concept import NextConceptTransformer
+    from tokenization.cholesky_omp import BatchedCholeskyOMP
+    from tokenization.vqvae_tokenizer import VQVAETokenizer
+    _WMT14_OFFICIAL_DEPS_OK = True
+except Exception:
+    _WMT14_OFFICIAL_DEPS_OK = False
 
 DEFAULT_SCRATCH = (
     "/private/tmp/claude-501/-Users-skal-gskal-ncm/"
@@ -1056,6 +1065,817 @@ class LargeTSRuntime:
         }
 
 
+WMT14_DOMAIN_SPECS = [
+    {
+        "id": "baseline",
+        "label": "WMT14 Baseline (EMA 0-11)",
+        "short": "Baseline EMA",
+        "kind": "rvq",
+        "color": "#38bdf8",
+        "stage1_ckpt": "phase1_train_baseline_wmt14_ckpt.pt",
+        "stage2_ckpt": "phase2_train_baseline_gen_wmt14_ckpt.pt",
+        "summary": "1-NN EMA across all 12 levels (S1: 59.2%, Flip@0.05: 2.2%, Gen. PPL: 4,951)",
+    },
+    {
+        "id": "track_d0",
+        "label": "WMT14 Pure abs() OMP (0-11)",
+        "short": "Pure abs() OMP",
+        "kind": "omp",
+        "color": "#f87171",
+        "stage1_ckpt": "phase1_train_track_b_s1_k12_wmt14_ckpt.pt",
+        "stage2_ckpt": "phase2_train_track_d0_gen_wmt14_ckpt.pt",
+        "summary": "All-OMP s=1 abs() (S1: 68.1%, Flip@0.05: 13.5%, Gen. PPL: 5.95 — severe collapse)",
+    },
+    {
+        "id": "track_hybrid",
+        "label": "WMT14 Hybrid abs() (EMA 0-7, OMP 8-11)",
+        "short": "Hybrid abs()",
+        "kind": "hybrid",
+        "color": "#fbbf24",
+        "stage1_ckpt": "phase1_train_track_hybrid_wmt14_ckpt.pt",
+        "stage2_ckpt": "phase2_train_track_hybrid_gen_wmt14_ckpt.pt",
+        "summary": "EMA 0-7 + abs() OMP 8-11 (S1: 69.5%, Flip@0.05: 6.5%, Gen. PPL: 7,758, no char-collapse)",
+    },
+    {
+        "id": "track_hybrid_signed",
+        "label": "WMT14 Hybrid Signed (EMA 0-7, signed OMP 8-11)",
+        "short": "Hybrid Signed",
+        "kind": "hybrid",
+        "color": "#34d399",
+        "stage1_ckpt": "phase1_train_track_hybrid_signed_wmt14_ckpt.pt",
+        "stage2_ckpt": "phase2_train_track_hybrid_signed_gen_wmt14_ckpt.pt",
+        "summary": "EMA 0-7 + signed OMP 8-11 (S1: 68.7%, Gen. PPL: 8,281, H=4.35, char-rep 5.7%)",
+    },
+]
+
+# Verified WMT14 experiment benchmark table (RESULT2.md SS15, SS19, scratchpad logs)
+WMT14_FULL_TABLE = [
+    {
+        "variant": "baseline_gen_wmt14 (EMA 0-11)",
+        "s1_acc": "59.22%",
+        "s2_acc": "83.46%",
+        "rel_mse": "0.511",
+        "flip": "2.24%",
+        "gen_ppl": "4,951",
+        "entropy": "4.077",
+        "word_rep": "5.6%",
+        "char_rep": "—",
+        "note": "Healthy baseline",
+        "group": "baseline",
+    },
+    {
+        "variant": "track_d0_gen_wmt14 (Pure abs() OMP 0-11)",
+        "s1_acc": "68.06%",
+        "s2_acc": "76.84%",
+        "rel_mse": "0.188",
+        "flip": "13.50%",
+        "gen_ppl": "5.95",
+        "entropy": "1.003",
+        "word_rep": "42.9%",
+        "char_rep": "—",
+        "note": "Severe collapse (6x flip rate)",
+        "group": "collapse",
+    },
+    {
+        "variant": "control_b0a_wmt14_gen (Signed all-OMP 0-11)",
+        "s1_acc": "67.77%",
+        "s2_acc": "78.36%",
+        "rel_mse": "0.385",
+        "flip": "—",
+        "gen_ppl": "1,158",
+        "entropy": "3.627",
+        "word_rep": "4.0%",
+        "char_rep": "27.5%",
+        "note": "Punctuation collapse (SS15)",
+        "group": "collapse",
+    },
+    {
+        "variant": "track_hybrid_gen_wmt14 (EMA 0-7, abs OMP 8-11)",
+        "s1_acc": "69.49%",
+        "s2_acc": "77.07%",
+        "rel_mse": "0.541",
+        "flip": "6.47%",
+        "gen_ppl": "7,758",
+        "entropy": "4.198",
+        "word_rep": "13.5%",
+        "char_rep": "6.7%",
+        "note": "Prevents char-collapse",
+        "group": "hybrid",
+    },
+    {
+        "variant": "track_hybrid_signed_gen_wmt14 (EMA 0-7, signed OMP 8-11)",
+        "s1_acc": "68.69%",
+        "s2_acc": "78.08%",
+        "rel_mse": "0.544",
+        "flip": "—",
+        "gen_ppl": "8,281",
+        "entropy": "4.346",
+        "word_rep": "11.3%",
+        "char_rep": "5.7%",
+        "note": "No char-collapse; +6.7% vs abs()",
+        "group": "warn",
+    },
+]
+
+
+def _sentence_bleu4(reference: str, hypothesis: str) -> float:
+    """Smoothed sentence-level BLEU-4 (0..100) using Chen & Cherry (+1) smoothing."""
+    ref_toks = reference.strip().split()
+    hyp_toks = hypothesis.strip().split()
+    if not ref_toks or not hyp_toks:
+        return 0.0
+    bp = 1.0 if len(hyp_toks) >= len(ref_toks) else math.exp(1.0 - len(ref_toks) / len(hyp_toks))
+    log_p = 0.0
+    for n in range(1, 5):
+        ref_ng = Counter(tuple(ref_toks[i : i + n]) for i in range(max(0, len(ref_toks) - n + 1)))
+        hyp_ng = Counter(tuple(hyp_toks[i : i + n]) for i in range(max(0, len(hyp_toks) - n + 1)))
+        total = sum(hyp_ng.values())
+        matches = sum(min(c, ref_ng[g]) for g, c in hyp_ng.items())
+        if n == 1:
+            p = matches / total if total > 0 else 0.0
+            if p == 0.0:
+                return 0.0
+        else:
+            p = (matches + 1.0) / (total + 1.0)
+        log_p += 0.25 * math.log(p)
+    return round(bp * math.exp(log_p) * 100.0, 2)
+
+
+class WMT14Runtime:
+    """WMT14 Demo Runtime combining:
+    1. Official 264M Pretrained NCM German->English Translator + live Tier-1 frozen-codebook OMP probe (lazy-loaded).
+    2. 4 Native-Vocab WMT14 Domain-Transfer Models from RESULT2.md SS19 (Baseline EMA, Pure OMP, Hybrid abs, Hybrid Signed).
+    """
+
+    def __init__(self, ckpt_dir: Path, wmt14_art_dir: Path, wmt14_data_dir: Path):
+        self.ckpt_dir = ckpt_dir
+        self.art_dir = wmt14_art_dir
+        self.data_dir = wmt14_data_dir
+        self.domain_available = False
+        self.official_available = False
+        self.official_loaded = False
+        self.official_device_name = "mps" if torch.backends.mps.is_available() else "cpu"
+        self._official_lock = threading.Lock()
+        self._official_codec = None
+        self._official_model = None
+        self._official_pre = None
+        self._official_cfg = None
+        self._official_omp_cache: dict[tuple[int, int], BatchedCholeskyOMP] = {}
+
+        self.presets = self._load_presets()
+        self.tier1_n300 = self._load_tier1_json()
+
+        # Check official pretrained WMT14 checkpoints (lazy-loaded on first translate call)
+        cfg_path = ROOT / "config" / "eval" / "wmt14.yaml"
+        if (
+            _WMT14_OFFICIAL_DEPS_OK
+            and cfg_path.exists()
+            and (wmt14_art_dir / "tokenizer.pt").exists()
+            and (wmt14_art_dir / "generator.pt").exists()
+        ):
+            self.official_available = True
+
+        # Load the 4 small WMT14 domain-transfer models on CPU (~0.25s total)
+        self.pre_tok = None
+        self.models: dict[str, dict[str, Any]] = {}
+        self.active_domain_specs: list[dict[str, Any]] = []
+        tok_cfg_path = wmt14_art_dir / "config.yaml"
+        if tok_cfg_path.exists():
+            try:
+                cfg = OmegaConf.load(tok_cfg_path).tokenizer.pre_tokenizer
+                cfg.vocab_file_path = str(wmt14_art_dir / cfg.vocab_file_path)
+                cfg.merges_file_path = str(wmt14_art_dir / cfg.merges_file_path)
+                self.pre_tok = BPETokenizer.from_config(cfg)
+            except Exception:
+                self.pre_tok = None
+
+        if self.pre_tok is not None:
+            for spec in WMT14_DOMAIN_SPECS:
+                s1_path = ckpt_dir / spec["stage1_ckpt"]
+                s2_path = ckpt_dir / spec["stage2_ckpt"]
+                if not s1_path.exists() or not s2_path.exists():
+                    continue
+                ckpt = torch.load(s1_path, map_location="cpu", weights_only=False)
+                s1 = VQVAE(
+                    **ckpt["common"],
+                    vqvae_vocab_size=ckpt["vqvae_vocab_size"],
+                    vector_quantizer_config=OmegaConf.create(ckpt["vq_cfg"]),
+                )
+                missing, unexpected = s1.load_state_dict(ckpt["state_dict"], strict=False)
+                bad = [k for k in missing + unexpected if not k.endswith("ema_usage")]
+                if bad:
+                    continue
+                s1.eval()
+                for p in s1.parameters():
+                    p.requires_grad_(False)
+
+                levels = list(s1.vq.levels)
+                if spec["kind"] == "hybrid":
+                    s2 = HybridGenerator(s1.embed_dim, levels, list(s1.vq.kinds), sparsity=1, V=CODEBOOK_V)
+                else:
+                    s2 = MinimalGenerator(s1.embed_dim, levels, is_idx=(spec["kind"] == "rvq"), sparsity=1, V=CODEBOOK_V)
+                s2_state = torch.load(s2_path, map_location="cpu", weights_only=True)
+                s2.load_state_dict(s2_state)
+                s2.eval()
+                for p in s2.parameters():
+                    p.requires_grad_(False)
+
+                self.models[spec["id"]] = {
+                    "spec": spec,
+                    "s1": s1,
+                    "s2": s2,
+                    "levels": levels,
+                }
+                self.active_domain_specs.append(spec)
+            self.domain_available = len(self.active_domain_specs) > 0
+
+    def _load_presets(self) -> list[dict[str, Any]]:
+        presets: list[dict[str, Any]] = []
+        src_path = self.data_dir / "sources.pickle"
+        ref_path = self.data_dir / "reference_translations.pickle"
+        if src_path.exists() and ref_path.exists():
+            with open(src_path, "rb") as f:
+                sources = pickle.load(f)
+            with open(ref_path, "rb") as f:
+                refs = pickle.load(f)
+            cand_idxs = [
+                1, 2, 5, 10, 15, 25, 42, 55, 70, 90, 110, 140,
+                180, 220, 260, 310, 380, 450, 520, 640, 780, 920, 1100, 1400,
+            ]
+            for idx in cand_idxs:
+                if idx < len(sources) and idx < len(refs):
+                    de = str(sources[idx]).strip()
+                    en = str(refs[idx]).strip()
+                    presets.append({
+                        "idx": idx,
+                        "title": f"newstest2014 #{idx}: {en[:66]}{'...' if len(en) > 66 else ''}",
+                        "german": de,
+                        "english": en,
+                    })
+        if not presets:
+            presets.append({
+                "idx": 1,
+                "title": "Sample WMT14 German->English",
+                "german": "Das normalerweise eher langweilige Gebiet der Straßenplanung hat plötzlich eine intensive Debatte mit bunten Allianzen entfacht.",
+                "english": "The usually dull arena of highway planning has suddenly spawned intense debate and colorful alliances.",
+            })
+        return presets
+
+    def _load_tier1_json(self) -> list[dict[str, Any]]:
+        p = self.ckpt_dir / "tier1_omp_probe_wmt14_n300_results.json"
+        if not p.exists():
+            return []
+        try:
+            raw = json.loads(p.read_text())
+            out = []
+            for row in raw:
+                out.append({
+                    "level_idx": int(row["level_idx"]),
+                    "level_len": int(row["level_len"]),
+                    "rel_mse_1nn": round(float(row["1nn"]["rel_mse"]), 4),
+                    "rel_mse_s1": round(float(row["omp_s1"]["rel_mse"]), 4),
+                    "rel_mse_s2": round(float(row["omp_s2"]["rel_mse"]), 4),
+                    "rel_mse_s4": round(float(row["omp_s4"]["rel_mse"]), 4),
+                    "util_1nn": round(float(row["1nn"]["utilization"]) * 100.0, 1),
+                    "util_s4": round(float(row["omp_s4"]["utilization"]) * 100.0, 1),
+                })
+            return out
+        except Exception:
+            return []
+
+    def _ensure_official_loaded(self) -> float:
+        if self.official_loaded:
+            return 0.0
+        if not self.official_available:
+            raise RuntimeError("Official pretrained WMT14 checkpoints are not available in artifacts/wmt14/.")
+        t0 = time.perf_counter()
+        cfg = OmegaConf.load(ROOT / "config" / "eval" / "wmt14.yaml")
+        cfg.tokenizer.vqvae.checkpoint_path = str(self.art_dir / "tokenizer.pt")
+        dev = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+        tok = VQVAETokenizer.from_config(cfg.tokenizer)
+        codec = tok.vqvae.to(dev).eval()
+        for p in codec.parameters():
+            p.requires_grad_(False)
+        model = NextConceptTransformer(vqvae_local=codec, config=cfg.model).to(dev).eval()
+        ckpt = torch.load(self.art_dir / "generator.pt", map_location="cpu", weights_only=True)
+        model.load_state_dict(ckpt["model"], strict=True)
+        for p in model.parameters():
+            p.requires_grad_(False)
+
+        self._official_cfg = cfg
+        self._official_codec = codec
+        self._official_model = model
+        self._official_pre = tok.pre_tokenizer
+        self._official_device = dev
+        self.official_device_name = str(dev)
+        self.official_loaded = True
+        return round((time.perf_counter() - t0) * 1000.0, 1)
+
+    @torch.no_grad()
+    def _run_tier1_omp_probe(self, english_text: str) -> dict[str, Any]:
+        """Compare frozen 1-NN vs. frozen Cholesky-OMP (s=1,2,4) on the official 144M WMT14 VQ-VAE."""
+        codec = self._official_codec
+        vq = codec.vq
+        pre = self._official_pre
+        dev = self._official_device
+        eos_id = pre.eos_token_id
+        pad_id = pre.pad_token_id
+        ctx_len = int(self._official_cfg.tokenizer.vqvae.context_length)
+        levels = list(vq.levels)
+        num_levels = len(levels)
+        L = levels[-1]
+
+        raw_ids = pre.encode(english_text.strip())[:ctx_len]
+        real_len = len(raw_ids)
+        if real_len == 0:
+            return {"levels": [], "mean_rel_mse_1nn": 0.0, "mean_rel_mse_s4": 0.0, "mse_drop_pct": 0.0}
+        padded = raw_ids + [pad_id] * (ctx_len - real_len)
+        x_tok = torch.tensor([padded], dtype=torch.long, device=dev)
+        z = codec.encoder(x_tok).float()
+
+        # Pass 1: Standard 1-NN cascade + isolated per-level OMP probe (s=1,2,4) on identical frozen residuals
+        z_rest = z.clone()
+        z_hat_1nn = torch.zeros_like(z)
+        z_rest_s4 = z.clone()
+        z_hat_s4 = torch.zeros_like(z)
+        per_level = []
+
+        for i, level in enumerate(levels):
+            flat_in = vq._down_for_quant(z_rest, i, level) if i != num_levels - 1 else z_rest
+            cond = vq._align_cond(z_hat_1nn, i, level)
+            flat_in_itad = vq._itad_forward(flat_in, cond, i)
+            emb_w = vq.embeddings[i].weight.float()
+            V_i, C = emb_w.shape
+            u_flat = flat_in_itad.reshape(-1, C)
+            u_norm_sq = (u_flat ** 2).mean().clamp(min=1e-12)
+
+            # 1-NN on frozen codebook
+            dists = vq._distances(u_flat, emb_w)
+            idx_1nn = torch.argmin(dists, dim=1)
+            q_1nn = emb_w[idx_1nn]
+            rel_1nn = float(((u_flat - q_1nn) ** 2).mean() / u_norm_sq)
+
+            # Frozen Cholesky-OMP at s=1, 2, 4 on the exact same frozen codebook (unit-normalized atoms)
+            D_norm = F.normalize(emb_w, p=2, dim=-1)
+            rel_omp = {}
+            for s_val in (1, 2, 4):
+                omp = self._official_omp_cache.get((i, s_val))
+                if omp is None:
+                    omp = BatchedCholeskyOMP(num_atoms=V_i, dim=C, sparsity=s_val, eps=1e-4, signed=False).to(dev)
+                    omp.dictionary.data.copy_(D_norm)
+                    omp.eval()
+                    self._official_omp_cache[(i, s_val)] = omp
+                u_hat_s, _, _ = omp(flat_in_itad)
+                rel_omp[s_val] = float(((u_flat - u_hat_s.reshape(-1, C)) ** 2).mean() / u_norm_sq)
+
+            # Advance 1-NN cascade
+            q_blc = vq._itad_inverse(q_1nn.view(1, level, C), cond, i)
+            quant_1nn = vq._up_to_full(q_blc, i, L) if i != num_levels - 1 else q_blc
+            quant_1nn = vq._apply_quant_resi(quant_1nn, i)
+            z_hat_1nn = z_hat_1nn + quant_1nn
+            z_rest = z_rest - quant_1nn
+
+            # Advance cascaded 4-sparse OMP reconstruction on the same frozen codebook
+            flat_s4 = vq._down_for_quant(z_rest_s4, i, level) if i != num_levels - 1 else z_rest_s4
+            cond_s4 = vq._align_cond(z_hat_s4, i, level)
+            flat_s4_itad = vq._itad_forward(flat_s4, cond_s4, i)
+            u_hat_s4_casc, _, _ = self._official_omp_cache[(i, 4)](flat_s4_itad)
+            q_s4_blc = vq._itad_inverse(u_hat_s4_casc, cond_s4, i)
+            quant_s4 = vq._up_to_full(q_s4_blc, i, L) if i != num_levels - 1 else q_s4_blc
+            quant_s4 = vq._apply_quant_resi(quant_s4, i)
+            z_hat_s4 = z_hat_s4 + quant_s4
+            z_rest_s4 = z_rest_s4 - quant_s4
+
+            per_level.append({
+                "level_idx": i,
+                "level_len": int(level),
+                "rel_mse_1nn": round(rel_1nn, 4),
+                "rel_mse_s1": round(rel_omp[1], 4),
+                "rel_mse_s2": round(rel_omp[2], 4),
+                "rel_mse_s4": round(rel_omp[4], 4),
+                "drop_s4_pct": round((1.0 - rel_omp[4] / max(rel_1nn, 1e-8)) * 100.0, 1),
+            })
+
+        pred_1nn = codec.decoder(z_hat_1nn).argmax(-1)[0, :real_len].tolist()
+        pred_s4 = codec.decoder(z_hat_s4).argmax(-1)[0, :real_len].tolist()
+        acc_1nn = sum(a == b for a, b in zip(raw_ids, pred_1nn)) / max(real_len, 1)
+        acc_s4 = sum(a == b for a, b in zip(raw_ids, pred_s4)) / max(real_len, 1)
+
+        def _dec(ids_list: list[int]) -> str:
+            return pre.decode([t for t in ids_list if t not in (eos_id, pad_id)], skip_special_tokens=True)
+
+        mean_1nn = sum(r["rel_mse_1nn"] for r in per_level) / len(per_level)
+        mean_s4 = sum(r["rel_mse_s4"] for r in per_level) / len(per_level)
+        return {
+            "target_text": _dec(raw_ids),
+            "n_tokens": real_len,
+            "levels": per_level,
+            "mean_rel_mse_1nn": round(mean_1nn, 4),
+            "mean_rel_mse_s4": round(mean_s4, 4),
+            "mse_drop_pct": round((1.0 - mean_s4 / max(mean_1nn, 1e-8)) * 100.0, 1),
+            "acc_1nn_pct": round(acc_1nn * 100.0, 1),
+            "acc_s4_pct": round(acc_s4 * 100.0, 1),
+            "text_1nn": _dec(pred_1nn),
+            "text_s4": _dec(pred_s4),
+        }
+
+    @torch.inference_mode()
+    def translate(
+        self,
+        german: str,
+        reference: str = "",
+        temperature: float = 1.0,
+        top_k: int = 1,
+        soft_decisions: bool = True,
+        seed: int = 42,
+        run_omp_probe: bool = True,
+    ) -> dict[str, Any]:
+        with self._official_lock:
+            first_load_ms = self._ensure_official_loaded()
+            t0 = time.perf_counter()
+            pre = self._official_pre
+            codec = self._official_codec
+            model = self._official_model
+            dev = self._official_device
+            pad_id = pre.pad_token_id
+            eos_id = pre.eos_token_id
+            prefix_len = int(self._official_cfg.model.prefix_len)
+            levels = [int(l) for l in codec.vq.levels]
+
+            src_ids = pre.encode(german.strip())[:prefix_len]
+            n_src_tokens = len(src_ids)
+            padded = src_ids + [pad_id] * (prefix_len - n_src_tokens)
+            prefix = torch.tensor([padded], dtype=torch.long, device=dev)
+
+            torch.manual_seed(int(seed))
+            temperature = float(max(0.05, min(temperature, 1.5)))
+            top_k = int(max(1, min(top_k, 100)))
+            _, latents = model.generate(
+                None,
+                prefix,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=0.0,
+                cfg_scale=0.0,
+                cfg_null_eos=eos_id,
+                soft_decisions=bool(soft_decisions),
+                soft_temperature=1.0,
+                use_kv_cache=True,
+                return_latent=True,
+                return_trajectory=True,
+            )
+
+            level_texts: list[str] = []
+            for lvl_i in range(len(levels)):
+                out_ids = codec.decoder(latents[:, lvl_i]).argmax(-1)[0].tolist()
+                if eos_id in out_ids:
+                    out_ids = out_ids[: out_ids.index(eos_id)]
+                txt = pre.decode([t for t in out_ids if t not in (eos_id, pad_id)], skip_special_tokens=True)
+                level_texts.append(txt)
+
+            final_text = level_texts[-1]
+            bleu4 = _sentence_bleu4(reference, final_text) if reference.strip() else None
+            translate_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+            probe = None
+            if run_omp_probe:
+                probe_target = reference.strip() or final_text
+                probe = self._run_tier1_omp_probe(probe_target)
+
+            return {
+                "elapsed_ms": translate_ms,
+                "first_load_ms": first_load_ms,
+                "device": self.official_device_name,
+                "n_src_tokens": n_src_tokens,
+                "levels": levels,
+                "level_texts": level_texts,
+                "translation": final_text,
+                "bleu4": bleu4,
+                "soft_decisions": bool(soft_decisions),
+                "temperature": temperature,
+                "top_k": top_k,
+                "omp_probe": probe,
+            }
+
+    # --- 4-Model WMT14 Native-Vocab Domain-Transfer Lab (RESULT2.md SS19) ---
+
+    def _encode_domain_text(self, text: str) -> tuple[torch.Tensor, int]:
+        raw_ids = self.pre_tok.encode(text)[:CONTEXT_LEN]
+        real_len = len(raw_ids)
+        padded = raw_ids + [self.pre_tok.pad_token_id] * (CONTEXT_LEN - real_len)
+        return torch.tensor([padded], dtype=torch.long), real_len
+
+    def _domain_pieces(self, ids: list[int]) -> list[str]:
+        return [self.pre_tok.decode([t], skip_special_tokens=False) for t in ids]
+
+    @torch.no_grad()
+    def _encode_level_by_level(self, model_entry: dict[str, Any], z: torch.Tensor):
+        s1 = model_entry["s1"]
+        vq = s1.vq
+        kind = model_entry["spec"]["kind"]
+        levels = model_entry["levels"]
+        L = levels[-1]
+        num_levels = len(levels)
+
+        z_rest = z.float().clone()
+        z_hat = torch.zeros_like(z_rest)
+        codes_per_level: list[list[int]] = []
+        z_hats: list[torch.Tensor] = []
+        z_rests: list[torch.Tensor] = []
+        level_kinds: list[str] = []
+
+        for i, level in enumerate(levels):
+            z_rests.append(z_rest.clone())
+            if kind == "rvq":
+                flat_in = vq._down_for_quant(z_rest, i, level) if i != num_levels - 1 else z_rest
+                cond = vq._align_cond(z_hat, i, level)
+                flat_in = vq._itad_forward(flat_in, cond, i)
+                emb_i = vq.embeddings[i]
+                idx = torch.argmin(vq._distances(flat_in.reshape(-1, s1.embed_dim), emb_i.weight), dim=1).view(1, level)
+                q_blc = vq._itad_inverse(emb_i(idx), cond, i)
+                quantized = vq._up_to_full(q_blc, i, L) if i != num_levels - 1 else q_blc
+                quantized = vq._apply_quant_resi(quantized, i)
+                codes_per_level.append(idx[0].tolist())
+                level_kinds.append("ema")
+            elif kind == "omp":
+                flat_in = vq._downsample(z_rest, level) if i != num_levels - 1 else z_rest
+                u_hat, support, _ = vq.quantizers[i](flat_in)
+                quantized = vq._upsample(u_hat, L) if i != num_levels - 1 else u_hat
+                quantized = vq._apply_quant_resi(quantized, i)
+                codes_per_level.append(support[0, :, 0].tolist())
+                level_kinds.append("omp")
+            else:
+                flat_in = vq._downsample(z_rest, level) if i != num_levels - 1 else z_rest
+                unit = vq.units[i]
+                if vq.kinds[i] == "ema":
+                    q_blc, idx = unit(flat_in, training=False)
+                    codes_per_level.append(idx[0].tolist())
+                    level_kinds.append("ema")
+                else:
+                    q_blc, support, _ = unit(flat_in)
+                    codes_per_level.append(support[0, :, 0].tolist())
+                    level_kinds.append("omp-signed" if unit.signed else "omp")
+                quantized = vq._upsample(q_blc, L) if i != num_levels - 1 else q_blc
+                quantized = vq._apply_quant_resi(quantized, i)
+
+            z_hat = z_hat + quantized
+            z_rest = z_rest - quantized
+            z_hats.append(z_hat.clone())
+
+        return codes_per_level, z_hats, z_rests, level_kinds
+
+    @torch.no_grad()
+    def domain_reconstruct(self, text: str) -> dict[str, Any]:
+        if not self.domain_available:
+            raise RuntimeError("WMT14 domain-transfer checkpoints are not loaded.")
+        t0 = time.perf_counter()
+        x_tok, real_len = self._encode_domain_text(text)
+        target_ids = x_tok[0, :real_len].tolist()
+        target_pieces = self._domain_pieces(target_ids)
+
+        variants_out = []
+        for spec in self.active_domain_specs:
+            entry = self.models[spec["id"]]
+            s1 = entry["s1"]
+            z = s1.encoder(x_tok)
+            _, z_hats, _, level_kinds = self._encode_level_by_level(entry, z)
+
+            z_norm_sq = (z ** 2).mean().item() + 1e-12
+            trajectory = []
+            for lvl_i, z_h in enumerate(z_hats):
+                pred_ids = s1.decoder(z_h).argmax(-1)[0, :real_len].tolist()
+                matches = [a == b for a, b in zip(target_ids, pred_ids)]
+                acc = sum(matches) / max(real_len, 1)
+                rel_mse = ((z - z_h) ** 2).mean().item() / z_norm_sq
+                trajectory.append({
+                    "level": lvl_i,
+                    "size": entry["levels"][lvl_i],
+                    "kind": level_kinds[lvl_i],
+                    "acc": round(acc * 100.0, 1),
+                    "rel_mse": round(rel_mse, 3),
+                    "text": self.pre_tok.decode(pred_ids, skip_special_tokens=True),
+                    "pieces": self._domain_pieces(pred_ids),
+                    "matches": matches,
+                })
+
+            variants_out.append({
+                "id": spec["id"],
+                "label": spec["label"],
+                "short": spec["short"],
+                "color": spec["color"],
+                "final_acc": trajectory[-1]["acc"],
+                "final_rel_mse": trajectory[-1]["rel_mse"],
+                "trajectory": trajectory,
+            })
+
+        return {
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "n_tokens": real_len,
+            "target_text": self.pre_tok.decode(target_ids, skip_special_tokens=True),
+            "target_pieces": target_pieces,
+            "variants": variants_out,
+        }
+
+    @torch.no_grad()
+    def domain_perturb(self, text: str, eps: float, seed: int, mode: str) -> dict[str, Any]:
+        if not self.domain_available:
+            raise RuntimeError("WMT14 domain-transfer checkpoints are not loaded.")
+        t0 = time.perf_counter()
+        eps = float(max(0.0, min(eps, 0.5)))
+        x_tok, real_len = self._encode_domain_text(text)
+        target_ids = x_tok[0, :real_len].tolist()
+
+        variants_out = []
+        for spec in self.active_domain_specs:
+            entry = self.models[spec["id"]]
+            s1 = entry["s1"]
+            vq = s1.vq
+            kind = spec["kind"]
+            levels = entry["levels"]
+            z = s1.encoder(x_tok)
+            clean_codes, clean_zhats, clean_zrests, level_kinds = self._encode_level_by_level(entry, z)
+
+            g = torch.Generator().manual_seed(int(seed))
+            z_std = float(z.std().item())
+            noise = torch.randn(z.shape, generator=g, dtype=z.dtype) * (eps * z_std)
+
+            if mode == "cascaded":
+                noisy_codes, noisy_zhats, _, _ = self._encode_level_by_level(entry, z + noise)
+                final_noisy_zhat = noisy_zhats[-1]
+            else:
+                noisy_codes = []
+                for i, level in enumerate(levels):
+                    zr = clean_zrests[i]
+                    n_i = torch.randn(zr.shape, generator=g, dtype=zr.dtype) * (eps * float(zr.std().item() + 1e-8))
+                    zr_noisy = zr + n_i
+                    if kind == "rvq":
+                        flat_in = vq._down_for_quant(zr_noisy, i, level) if i != len(levels) - 1 else zr_noisy
+                        cond = vq._align_cond(clean_zhats[i - 1] if i > 0 else torch.zeros_like(zr), i, level)
+                        flat_in = vq._itad_forward(flat_in, cond, i)
+                        idx = torch.argmin(
+                            vq._distances(flat_in.reshape(-1, s1.embed_dim), vq.embeddings[i].weight), dim=1
+                        ).view(1, level)
+                        noisy_codes.append(idx[0].tolist())
+                    elif kind == "omp":
+                        flat_in = vq._downsample(zr_noisy, level) if i != len(levels) - 1 else zr_noisy
+                        _, support, _ = vq.quantizers[i](flat_in)
+                        noisy_codes.append(support[0, :, 0].tolist())
+                    else:
+                        flat_in = vq._downsample(zr_noisy, level) if i != len(levels) - 1 else zr_noisy
+                        unit = vq.units[i]
+                        if vq.kinds[i] == "ema":
+                            _, idx = unit(flat_in, training=False)
+                            noisy_codes.append(idx[0].tolist())
+                        else:
+                            _, support, _ = unit(flat_in)
+                            noisy_codes.append(support[0, :, 0].tolist())
+                _, casc_zhats, _, _ = self._encode_level_by_level(entry, z + noise)
+                final_noisy_zhat = casc_zhats[-1]
+
+            per_level_flips = []
+            flip_rates = []
+            for c_clean, c_noisy in zip(clean_codes, noisy_codes):
+                flips = [1 if a != b else 0 for a, b in zip(c_clean, c_noisy)]
+                per_level_flips.append(flips)
+                flip_rates.append(round(sum(flips) / max(len(flips), 1) * 100.0, 1))
+
+            clean_pred = s1.decoder(clean_zhats[-1]).argmax(-1)[0, :real_len].tolist()
+            noisy_pred = s1.decoder(final_noisy_zhat).argmax(-1)[0, :real_len].tolist()
+            clean_acc = sum(a == b for a, b in zip(target_ids, clean_pred)) / max(real_len, 1)
+            noisy_acc = sum(a == b for a, b in zip(target_ids, noisy_pred)) / max(real_len, 1)
+
+            variants_out.append({
+                "id": spec["id"],
+                "label": spec["label"],
+                "short": spec["short"],
+                "color": spec["color"],
+                "levels": levels,
+                "level_kinds": level_kinds,
+                "mean_flip_pct": round(sum(flip_rates) / len(flip_rates), 1),
+                "flip_rates": flip_rates,
+                "flip_grid": per_level_flips,
+                "clean_acc": round(clean_acc * 100.0, 1),
+                "noisy_acc": round(noisy_acc * 100.0, 1),
+                "noisy_text": self.pre_tok.decode(noisy_pred, skip_special_tokens=True),
+            })
+
+        return {
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "eps": eps,
+            "mode": mode,
+            "variants": variants_out,
+        }
+
+    @torch.no_grad()
+    def domain_generate(self, seed: int, temperature: float) -> dict[str, Any]:
+        if not self.domain_available:
+            raise RuntimeError("WMT14 domain-transfer checkpoints are not loaded.")
+        t0 = time.perf_counter()
+        temperature = float(max(0.0, min(temperature, 2.0)))
+
+        variants_out = []
+        for spec in self.active_domain_specs:
+            entry = self.models[spec["id"]]
+            s1 = entry["s1"]
+            s2 = entry["s2"]
+            vq = s1.vq
+            kind = spec["kind"]
+            levels = entry["levels"]
+            L = levels[-1]
+
+            gen_rng = torch.Generator().manual_seed(int(seed))
+            prefix_id = torch.full((1, 1), self.pre_tok.pad_token_id, dtype=torch.long)
+            prefix = s1.encoder.wte(prefix_id).detach()
+            z_hat = torch.zeros(1, L, s1.embed_dim)
+            x_so_far = s2.l0_query.clone()
+
+            level_texts = []
+            level_kinds = []
+            for level_idx, level in enumerate(levels):
+                h = s2.forward_partial(x_so_far, prefix)
+                h_level = h[:, -level:, :]
+
+                if kind == "rvq":
+                    idx_level = _sample_from_logits(s2.heads[level_idx](h_level), temperature, gen_rng)
+                    z_q_level = vq.embeddings[level_idx](idx_level)
+                    cond = vq._align_cond(z_hat, level_idx, level)
+                    z_q_level = vq._itad_inverse(z_q_level, cond, level_idx)
+                    quantized = vq._up_to_full(z_q_level, level_idx, L) if level_idx != len(levels) - 1 else z_q_level
+                    quantized = vq._apply_quant_resi(quantized, level_idx)
+                    level_kinds.append("ema")
+                elif kind == "omp":
+                    D = F.normalize(vq.quantizers[level_idx].dictionary, p=2, dim=-1)
+                    alpha_pred = s2.alpha_heads[level_idx](h_level)
+                    support_logits = torch.stack(
+                        [head(h_level) for head in s2.support_heads[level_idx]], dim=2
+                    )
+                    support_pred = _sample_from_logits(support_logits, temperature, gen_rng)
+                    u_hat = (alpha_pred.unsqueeze(-1) * D[support_pred]).sum(dim=2)
+                    quantized = vq._upsample(u_hat, L) if level_idx != len(levels) - 1 else u_hat
+                    quantized = vq._apply_quant_resi(quantized, level_idx)
+                    level_kinds.append("omp")
+                else:
+                    unit = vq.units[level_idx]
+                    if vq.kinds[level_idx] == "ema":
+                        idx_level = _sample_from_logits(s2.heads[level_idx](h_level), temperature, gen_rng)
+                        z_q_level = unit.embedding(idx_level)
+                        level_kinds.append("ema")
+                    else:
+                        D = F.normalize(unit.dictionary, p=2, dim=-1)
+                        alpha_pred = s2.alpha_heads[level_idx](h_level)
+                        support_logits = torch.stack(
+                            [head(h_level) for head in s2.support_heads[level_idx]], dim=2
+                        )
+                        support_pred = _sample_from_logits(support_logits, temperature, gen_rng)
+                        z_q_level = (alpha_pred.unsqueeze(-1) * D[support_pred]).sum(dim=2)
+                        level_kinds.append("omp-signed" if unit.signed else "omp")
+                    quantized = vq._upsample(z_q_level, L) if level_idx != len(levels) - 1 else z_q_level
+                    quantized = vq._apply_quant_resi(quantized, level_idx)
+
+                z_hat = z_hat + quantized
+                if level_idx + 1 < len(levels):
+                    nxt = F.interpolate(
+                        z_hat.transpose(-1, -2), size=(levels[level_idx + 1],), mode="area"
+                    ).transpose(-1, -2)
+                    x_so_far = torch.cat([x_so_far, nxt], dim=1)
+
+                tok_ids = s1.decoder(z_hat).argmax(-1)[0].tolist()
+                level_texts.append(self.pre_tok.decode(tok_ids, skip_special_tokens=True))
+
+            final_ids = s1.decoder(z_hat).argmax(-1)[0].tolist()
+            final_text = level_texts[-1]
+            variants_out.append({
+                "id": spec["id"],
+                "label": spec["label"],
+                "short": spec["short"],
+                "color": spec["color"],
+                "levels": levels,
+                "level_kinds": level_kinds,
+                "level_texts": level_texts,
+                "text": final_text,
+                "metrics": _text_metrics(final_text, final_ids),
+            })
+
+        return {
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "seed": int(seed),
+            "temperature": temperature,
+            "variants": variants_out,
+        }
+
+    def metadata(self) -> dict[str, Any]:
+        return {
+            "official_available": self.official_available,
+            "official_loaded": self.official_loaded,
+            "official_device": self.official_device_name,
+            "domain_available": self.domain_available,
+            "domain_variants": self.active_domain_specs,
+            "presets": self.presets,
+            "full_table": WMT14_FULL_TABLE,
+            "tier1_n300": self.tier1_n300,
+        }
+
+
 HTML_PAGE = r"""<!doctype html>
 <html lang="en">
 <head>
@@ -1200,6 +2020,7 @@ HTML_PAGE = r"""<!doctype html>
   <button data-tab="results">4. Full Study Results (&sect;1&ndash;&sect;20)</button>
   <button data-tab="xsum">5. Large XSum News Summarizer (BBC)</button>
   <button data-tab="tslarge">6. Large TinyStories Scale Check (36M)</button>
+  <button data-tab="wmt14">7. WMT14 Translation &amp; Domain Lab</button>
 </nav>
 
 <main>
@@ -1382,19 +2203,153 @@ HTML_PAGE = r"""<!doctype html>
       <div style="overflow-x:auto"><table id="tsl-bench-table"></table></div>
     </div>
   </section>
+
+  <!-- TAB 7: WMT14 TRANSLATION & DOMAIN-TRANSFER LAB -->
+  <section id="tab-wmt14" class="tab">
+    <div class="controls">
+      <div class="row" style="justify-content:space-between">
+        <div>
+          <strong style="font-size:15px">Part A &mdash; Official 264M Pretrained NCM German &rarr; English Translator + Live Tier-1 Frozen-Codebook OMP Probe</strong>
+          <div class="status-line">144M VQ-VAE (Qwen3 BPE, 11 levels, V=4096) + 120M Next-Concept Transformer &middot; Lazy-loads in ~3s on first click, then ~150ms/sentence</div>
+        </div>
+        <span class="badge ema" id="wmt-off-badge">Ready (lazy load)</span>
+      </div>
+      <div class="row">
+        <label style="font-size:13px;color:var(--muted)">WMT14 newstest2014:</label>
+        <select id="wmt-preset" style="max-width:500px"></select>
+        <label style="font-size:13px">Top-k:</label>
+        <select id="wmt-topk" style="width:92px">
+          <option value="1" selected>1 (greedy)</option>
+          <option value="5">5</option>
+          <option value="20">20</option>
+        </select>
+        <label style="font-size:13px">Temp: <strong id="wmt-temp-lbl" style="color:var(--accent)">1.00</strong></label>
+        <input type="range" id="wmt-temp" min="0.20" max="1.20" step="0.05" value="1.00" style="width:110px" />
+        <label style="font-size:13px;display:flex;align-items:center;gap:4px">
+          <input type="checkbox" id="wmt-soft" checked /> Soft decisions
+        </label>
+        <label style="font-size:13px">Seed:</label>
+        <input type="number" id="wmt-seed" value="42" min="0" max="99999" style="width:72px" />
+        <button class="btn" id="wmt-translate-btn">Translate &amp; Probe OMP</button>
+        <span class="status-line" id="wmt-translate-status"></span>
+      </div>
+      <div class="grid-2">
+        <div>
+          <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px">German Source Input (editable &mdash; type any German sentence)</label>
+          <textarea id="wmt-german" style="min-height:84px"></textarea>
+        </div>
+        <div>
+          <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px">Gold English Reference (optional &mdash; used for live BLEU-4 &amp; Tier-1 OMP probe)</label>
+          <textarea id="wmt-ref" style="min-height:84px"></textarea>
+        </div>
+      </div>
+      <div class="row">
+        <label style="font-size:13px;font-weight:600">Translation Crystallization: <span id="wmt-tr-lvl-label" style="color:var(--accent)">L10 (size 64 — Final)</span></label>
+        <input type="range" id="wmt-tr-slider" min="0" max="10" value="10" style="flex:1;min-width:220px" />
+        <button class="btn secondary" id="wmt-tr-play">&#9654; Animate L0 (1) &rarr; L10 (64)</button>
+      </div>
+    </div>
+    <div id="wmt-translate-grid" class="grid-2" style="margin-bottom:22px"></div>
+
+    <div class="controls">
+      <div class="row" style="justify-content:space-between">
+        <div>
+          <strong style="font-size:15px">Part B &mdash; WMT14 Native-Vocab Domain-Transfer Lab (RESULT2.md &sect;19, 4 Trained Models)</strong>
+          <div class="status-line">Baseline EMA vs. Pure abs() OMP (collapse) vs. Hybrid abs() vs. Hybrid Signed &middot; 8,192 WMT14 BPE vocab on CPU</div>
+        </div>
+        <div class="row" style="gap:6px">
+          <button class="btn" id="wmt-mode-rec">A. Reconstruct</button>
+          <button class="btn secondary" id="wmt-mode-pert">B. Flip-Rate (6&times; Gap)</button>
+          <button class="btn secondary" id="wmt-mode-gen">C. Free-Running Gen</button>
+        </div>
+      </div>
+
+      <!-- Sub-panel A: Domain Reconstruction -->
+      <div id="wmt-sub-rec">
+        <div class="row" style="margin-bottom:10px">
+          <label style="font-size:13px;font-weight:600">Hierarchy Level: <span id="wmt-rec-lvl-label" style="color:var(--accent)">11 (size 128 — Full)</span></label>
+          <input type="range" id="wmt-rec-slider" min="0" max="11" value="11" style="flex:1;min-width:220px" />
+          <button class="btn" id="wmt-rec-run">Encode &amp; Reconstruct English</button>
+          <span class="status-line" id="wmt-rec-status"></span>
+        </div>
+        <textarea id="wmt-domain-text" style="min-height:66px"></textarea>
+      </div>
+
+      <!-- Sub-panel B: Domain Perturbation -->
+      <div id="wmt-sub-pert" style="display:none">
+        <div class="row" style="margin-bottom:10px">
+          <label style="font-size:13px">Noise &epsilon;: <strong id="wmt-pert-eps-lbl" style="color:var(--accent)">0.05</strong> &times; std(z)</label>
+          <input type="range" id="wmt-pert-eps" min="0" max="0.25" step="0.01" value="0.05" style="width:170px" />
+          <label style="font-size:13px">Mode:</label>
+          <select id="wmt-pert-mode">
+            <option value="cascaded">Cascaded (perturb z once)</option>
+            <option value="isolated">Isolated per-level</option>
+          </select>
+          <label style="font-size:13px">Seed:</label>
+          <input type="number" id="wmt-pert-seed" value="0" min="0" max="9999" style="width:72px" />
+          <button class="btn" id="wmt-pert-run">Measure WMT14 Flips</button>
+          <span class="status-line" id="wmt-pert-status"></span>
+        </div>
+      </div>
+
+      <!-- Sub-panel C: Domain Generation -->
+      <div id="wmt-sub-gen" style="display:none">
+        <div class="row" style="margin-bottom:10px">
+          <label style="font-size:13px">Seed:</label>
+          <input type="number" id="wmt-gen-seed" value="42" min="0" max="99999" style="width:82px" />
+          <label style="font-size:13px">Temperature: <strong id="wmt-gen-temp-lbl" style="color:var(--accent)">1.00</strong></label>
+          <input type="range" id="wmt-gen-temp" min="0.5" max="1.4" step="0.05" value="1.0" style="width:140px" />
+          <button class="btn" id="wmt-gen-run">Generate Side-by-Side</button>
+          <button class="btn secondary" id="wmt-gen-random">Random Seed</button>
+          <span class="status-line" id="wmt-gen-status"></span>
+        </div>
+        <div class="row">
+          <label style="font-size:13px;font-weight:600">Level: <span id="wmt-gen-lvl-label" style="color:var(--accent)">11 (size 128 — Final)</span></label>
+          <input type="range" id="wmt-gen-slider" min="0" max="11" value="11" style="flex:1;min-width:220px" />
+        </div>
+      </div>
+    </div>
+
+    <div id="wmt-domain-grid" class="grid-2" style="margin-bottom:22px"></div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">WMT14 Domain-Transfer Benchmarks (RESULT2.md &sect;15 &amp; &sect;19)</div>
+          <span class="status-line">3,003 real WMT14 docs &middot; 8,192 BPE vocab &middot; GPT-2 124M ref</span>
+        </div>
+        <div style="overflow-x:auto"><table id="wmt-bench-table"></table></div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">Tier-1 Frozen-Codebook OMP Probe (Official 144M WMT14, N=300)</div>
+          <span class="status-line">Zero retraining &middot; V=4096, d=384 &middot; ~40% lower MSE at s=4</span>
+        </div>
+        <div style="overflow-x:auto"><table id="wmt-tier1-table"></table></div>
+      </div>
+    </div>
+  </section>
 </main>
 
 <script>
 let META = null;
 let XSUM_META = null;
 let TSL_META = null;
+let WMT_META = null;
 let lastRec = null;
 let lastGen = null;
 let lastXsum = null;
 let lastTsl = null;
+let lastWmtTr = null;
+let lastWmtRec = null;
+let lastWmtPert = null;
+let lastWmtGen = null;
+let wmtDomainMode = "rec";
+let wmtTrTriggered = false;
 let animTimer = null;
 let xsumAnimTimer = null;
 let tslAnimTimer = null;
+let wmtTrAnimTimer = null;
 
 function esc(s) {
   return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -1406,6 +2361,10 @@ document.querySelectorAll("nav button").forEach(btn => {
     document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
     btn.classList.add("active");
     document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
+    if (btn.dataset.tab === "wmt14" && WMT_META && WMT_META.official_available && !wmtTrTriggered) {
+      wmtTrTriggered = true;
+      runWmt14Translate();
+    }
   });
 });
 
@@ -1716,6 +2675,7 @@ async function init() {
   await Promise.all([runReconstruct(), runPerturb(), runGenerate()]);
   await initXsum();
   await initTsLarge();
+  await initWmt14();
 }
 
 function renderXsumLevel(lvl) {
@@ -1969,6 +2929,327 @@ async function initTsLarge() {
   renderTsLargeBenchTable();
   await runTsLarge();
 }
+
+function renderWmtTranslateLevel(lvl) {
+  if (!lastWmtTr) return;
+  const levels = lastWmtTr.levels || [1, 4, 8, 14, 20, 26, 32, 40, 48, 56, 64];
+  document.getElementById("wmt-tr-lvl-label").textContent =
+    `L${lvl} (size ${levels[lvl]}${lvl === levels.length - 1 ? " — Final" : ""})`;
+  const grid = document.getElementById("wmt-translate-grid");
+  const bleuHtml = lastWmtTr.bleu4 != null
+    ? `<span>Sentence BLEU-4: <span class="metric-val">${lastWmtTr.bleu4.toFixed(1)}</span></span>`
+    : "";
+  const trCard = `
+    <div class="card featured">
+      <div class="card-head">
+        <div class="card-title"><span class="dot" style="background:#38bdf8"></span>Official NCM 264M Translation (De &rarr; En)</div>
+        <div style="display:flex;gap:6px;align-items:center">
+          <span class="badge ema">L${lvl}: ${levels[lvl]} concepts</span>
+          <span class="badge healthy">${lastWmtTr.device} &middot; ${lastWmtTr.elapsed_ms} ms</span>
+        </div>
+      </div>
+      <div class="metrics">
+        ${bleuHtml}
+        <span>Source tokens: <span class="metric-val">${lastWmtTr.n_src_tokens}</span></span>
+        <span>Decode: <span class="metric-val">${lastWmtTr.soft_decisions ? "soft" : "hard"}, top-k=${lastWmtTr.top_k}, T=${lastWmtTr.temperature.toFixed(2)}</span></span>
+      </div>
+      <div class="text-box">${esc(lastWmtTr.level_texts[lvl] || "(empty)")}</div>
+    </div>
+  `;
+
+  let probeCard = "";
+  const p = lastWmtTr.omp_probe;
+  if (p && p.levels && p.levels.length) {
+    const barsHtml = p.levels.map(r => {
+      const w1 = Math.min(100, Math.round(r.rel_mse_1nn * 100));
+      const w4 = Math.min(100, Math.round(r.rel_mse_s4 * 100));
+      return `
+        <div class="hm-row">
+          <span class="hm-lbl">L${r.level_idx} (n=${r.level_len})</span>
+          <div style="flex:1;display:flex;flex-direction:column;gap:2px">
+            <div style="height:5px;width:${w1}%;background:#38bdf8;border-radius:2px" title="1-NN rel-MSE: ${r.rel_mse_1nn}"></div>
+            <div style="height:5px;width:${w4}%;background:#34d399;border-radius:2px" title="OMP s=4 rel-MSE: ${r.rel_mse_s4}"></div>
+          </div>
+          <span class="hm-pct" style="width:94px;font-size:10.5px">${r.rel_mse_1nn.toFixed(2)} &rarr; <strong style="color:var(--accent)">${r.rel_mse_s4.toFixed(2)}</strong></span>
+        </div>
+      `;
+    }).join("");
+    probeCard = `
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title"><span class="dot" style="background:#34d399"></span>Live Tier-1 Frozen-Codebook OMP Probe (Zero Retraining)</div>
+          <span class="badge omp-signed">&minus;${p.mse_drop_pct.toFixed(1)}% rel-MSE at s=4</span>
+        </div>
+        <div class="metrics">
+          <span>Mean rel-MSE 1-NN: <span class="metric-val">${p.mean_rel_mse_1nn.toFixed(3)}</span></span>
+          <span>OMP s=4: <span class="metric-val" style="color:var(--accent)">${p.mean_rel_mse_s4.toFixed(3)}</span></span>
+          <span>Decoded Acc: <span class="metric-val">${p.acc_1nn_pct.toFixed(1)}% (1-NN) vs. ${p.acc_s4_pct.toFixed(1)}% (s=4)</span></span>
+        </div>
+        <div class="heatmap">${barsHtml}</div>
+        <div style="font-size:11.5px;color:var(--muted)">
+          <span style="color:#38bdf8">&#9632; 1-NN EMA:</span> ${esc(p.text_1nn)}<br/>
+          <span style="color:#34d399">&#9632; 4-sparse OMP:</span> ${esc(p.text_s4)}
+        </div>
+      </div>
+    `;
+  }
+  grid.innerHTML = trCard + probeCard;
+}
+
+async function runWmt14Translate() {
+  if (!WMT_META || !WMT_META.official_available) return;
+  const german = document.getElementById("wmt-german").value;
+  const reference = document.getElementById("wmt-ref").value;
+  const temperature = Number(document.getElementById("wmt-temp").value);
+  const top_k = Number(document.getElementById("wmt-topk").value);
+  const soft_decisions = document.getElementById("wmt-soft").checked;
+  const seed = Number(document.getElementById("wmt-seed").value);
+  const badge = document.getElementById("wmt-off-badge");
+  const statusEl = document.getElementById("wmt-translate-status");
+  statusEl.textContent = WMT_META.official_loaded
+    ? `Translating + probing frozen OMP on ${WMT_META.official_device}...`
+    : `First click: loading 264M official WMT14 checkpoint onto ${WMT_META.official_device} (~3s)...`;
+  try {
+    lastWmtTr = await api("/api/wmt14/translate", {
+      german, reference, temperature, top_k, soft_decisions, seed, run_omp_probe: true,
+    });
+    WMT_META.official_loaded = true;
+    badge.className = "badge healthy";
+    badge.textContent = `Loaded on ${lastWmtTr.device}`;
+    const loadNote = lastWmtTr.first_load_ms > 0 ? ` (initial load ${(lastWmtTr.first_load_ms / 1000).toFixed(2)}s)` : "";
+    statusEl.textContent = `Translated ${lastWmtTr.n_src_tokens} src tokens in ${lastWmtTr.elapsed_ms} ms${loadNote}`;
+    renderWmtTranslateLevel(Number(document.getElementById("wmt-tr-slider").value));
+  } catch (err) {
+    statusEl.textContent = "Error: " + err.message;
+  }
+}
+
+function setWmtDomainMode(mode) {
+  wmtDomainMode = mode;
+  for (const m of ["rec", "pert", "gen"]) {
+    document.getElementById("wmt-sub-" + m).style.display = m === mode ? "block" : "none";
+    document.getElementById("wmt-mode-" + m).className = m === mode ? "btn" : "btn secondary";
+  }
+  if (mode === "rec") {
+    if (lastWmtRec) renderWmtRecLevel(Number(document.getElementById("wmt-rec-slider").value));
+    else runWmtDomainRec();
+  } else if (mode === "pert") {
+    if (lastWmtPert) renderWmtPert(lastWmtPert);
+    else runWmtDomainPert();
+  } else {
+    if (lastWmtGen) renderWmtGenLevel(Number(document.getElementById("wmt-gen-slider").value));
+    else runWmtDomainGen();
+  }
+}
+
+function renderWmtRecLevel(lvl) {
+  if (!lastWmtRec || wmtDomainMode !== "rec") return;
+  const sizes = [1, 8, 16, 24, 32, 40, 52, 64, 76, 92, 108, 128];
+  document.getElementById("wmt-rec-lvl-label").textContent = `${lvl} (size ${sizes[lvl]}${lvl === 11 ? " — Full" : ""})`;
+  document.getElementById("wmt-domain-grid").innerHTML = lastWmtRec.variants.map(v => {
+    const step = v.trajectory[lvl];
+    const featured = v.id === "track_hybrid_signed" ? " featured" : "";
+    const diffHtml = step.pieces.map((p, idx) => {
+      const ok = step.matches[idx];
+      const tgt = lastWmtRec.target_pieces[idx] || "";
+      return ok
+        ? `<span class="tok-ok">${esc(p)}</span>`
+        : `<span class="tok-err" title="Target: ${esc(tgt)}">${esc(p)}</span>`;
+    }).join("");
+    return `
+      <div class="card${featured}">
+        <div class="card-head">
+          <div class="card-title"><span class="dot" style="background:${v.color}"></span>${esc(v.label)}</div>
+          <span class="badge ${step.kind}">L${lvl}: ${step.kind}</span>
+        </div>
+        <div class="metrics">
+          <span>Level Acc: <span class="metric-val">${step.acc.toFixed(1)}%</span></span>
+          <span>Final Acc: <span class="metric-val">${v.final_acc.toFixed(1)}%</span></span>
+          <span>Rel-MSE: <span class="metric-val">${step.rel_mse.toFixed(3)}</span></span>
+        </div>
+        <div class="text-box">${diffHtml || "<span style='color:var(--muted)'>(empty)</span>"}</div>
+      </div>
+    `;
+  }).join("");
+}
+
+async function runWmtDomainRec() {
+  if (!WMT_META || !WMT_META.domain_available) return;
+  const text = document.getElementById("wmt-domain-text").value;
+  document.getElementById("wmt-rec-status").textContent = "Encoding across 4 WMT14 models...";
+  lastWmtRec = await api("/api/wmt14/reconstruct", { text });
+  document.getElementById("wmt-rec-status").textContent = `${lastWmtRec.n_tokens} tokens encoded in ${lastWmtRec.elapsed_ms} ms`;
+  if (wmtDomainMode === "rec") renderWmtRecLevel(Number(document.getElementById("wmt-rec-slider").value));
+}
+
+function renderWmtPert(data) {
+  if (wmtDomainMode !== "pert") return;
+  document.getElementById("wmt-domain-grid").innerHTML = data.variants.map(v => {
+    const featured = v.id === "track_hybrid_signed" ? " featured" : "";
+    const rowsHtml = v.flip_grid.map((row, lvl) => {
+      const cells = row.map(f => `<div class="hm-cell${f ? " flip" : ""}"></div>`).join("");
+      const kind = v.level_kinds[lvl];
+      return `
+        <div class="hm-row">
+          <span class="hm-lbl">L${lvl} (${v.levels[lvl]}) ${kind === "ema" ? "EMA" : "OMP"}</span>
+          <div class="hm-cells">${cells}</div>
+          <span class="hm-pct">${v.flip_rates[lvl].toFixed(0)}%</span>
+        </div>
+      `;
+    }).join("");
+    return `
+      <div class="card${featured}">
+        <div class="card-head">
+          <div class="card-title"><span class="dot" style="background:${v.color}"></span>${esc(v.label)}</div>
+          <span class="badge ${v.mean_flip_pct > 10 ? "collapse" : "healthy"}">Mean Flip: ${v.mean_flip_pct.toFixed(1)}%</span>
+        </div>
+        <div class="metrics">
+          <span>Clean Acc: <span class="metric-val">${v.clean_acc.toFixed(1)}%</span></span>
+          <span>Noisy Acc: <span class="metric-val">${v.noisy_acc.toFixed(1)}%</span></span>
+        </div>
+        <div class="heatmap">${rowsHtml}</div>
+        <div class="text-box" style="min-height:56px;font-size:12px">${esc(v.noisy_text)}</div>
+      </div>
+    `;
+  }).join("");
+}
+
+async function runWmtDomainPert() {
+  if (!WMT_META || !WMT_META.domain_available) return;
+  const text = document.getElementById("wmt-domain-text").value;
+  const eps = Number(document.getElementById("wmt-pert-eps").value);
+  const mode = document.getElementById("wmt-pert-mode").value;
+  const seed = Number(document.getElementById("wmt-pert-seed").value);
+  document.getElementById("wmt-pert-status").textContent = "Perturbing across 4 WMT14 models...";
+  lastWmtPert = await api("/api/wmt14/perturb", { text, eps, seed, mode });
+  document.getElementById("wmt-pert-status").textContent = `Computed in ${lastWmtPert.elapsed_ms} ms (eps=${eps.toFixed(2)}, ${mode})`;
+  if (wmtDomainMode === "pert") renderWmtPert(lastWmtPert);
+}
+
+function renderWmtGenLevel(lvl) {
+  if (!lastWmtGen || wmtDomainMode !== "gen") return;
+  const sizes = [1, 8, 16, 24, 32, 40, 52, 64, 76, 92, 108, 128];
+  document.getElementById("wmt-gen-lvl-label").textContent = `${lvl} (size ${sizes[lvl]}${lvl === 11 ? " — Final" : ""})`;
+  document.getElementById("wmt-domain-grid").innerHTML = lastWmtGen.variants.map(v => {
+    const featured = v.id === "track_hybrid_signed" ? " featured" : "";
+    const m = v.metrics;
+    const kind = v.level_kinds[lvl];
+    return `
+      <div class="card${featured}">
+        <div class="card-head">
+          <div class="card-title"><span class="dot" style="background:${v.color}"></span>${esc(v.label)}</div>
+          <div style="display:flex;gap:6px;align-items:center">
+            <span class="badge ${kind}">L${lvl}: ${kind}</span>
+            <span class="badge ${m.status}">${m.status}</span>
+          </div>
+        </div>
+        <div class="metrics">
+          <span>Entropy H: <span class="metric-val">${m.entropy.toFixed(3)}</span></span>
+          <span>Word-Rep: <span class="metric-val">${m.word_repeat_pct.toFixed(1)}%</span></span>
+          <span>Char-Rep: <span class="metric-val">${m.char_repeat_pct.toFixed(1)}%</span></span>
+        </div>
+        <div class="text-box">${esc(v.level_texts[lvl])}</div>
+      </div>
+    `;
+  }).join("");
+}
+
+async function runWmtDomainGen() {
+  if (!WMT_META || !WMT_META.domain_available) return;
+  const seed = Number(document.getElementById("wmt-gen-seed").value);
+  const temperature = Number(document.getElementById("wmt-gen-temp").value);
+  document.getElementById("wmt-gen-status").textContent = "Sampling 4 WMT14 Stage 2 generators...";
+  lastWmtGen = await api("/api/wmt14/generate", { seed, temperature });
+  document.getElementById("wmt-gen-status").textContent = `Generated in ${lastWmtGen.elapsed_ms} ms (seed=${seed}, T=${temperature.toFixed(2)})`;
+  if (wmtDomainMode === "gen") renderWmtGenLevel(Number(document.getElementById("wmt-gen-slider").value));
+}
+
+function renderWmtTables() {
+  if (!WMT_META) return;
+  document.getElementById("wmt-bench-table").innerHTML =
+    `<thead><tr><th>WMT14 Variant</th><th>S1 Acc</th><th>S2 Acc</th><th>Flip@0.05</th><th>Gen. PPL</th><th>H</th><th>Word-Rep</th><th>Char-Rep</th><th>Note</th></tr></thead><tbody>` +
+    WMT_META.full_table.map(r => {
+      const style = r.group === "collapse" ? ' style="color:var(--red)"' : "";
+      return `<tr class="${r.group === "baseline" ? "highlight-row" : ""}"${style}><td>${esc(r.variant)}</td><td>${r.s1_acc}</td><td>${r.s2_acc}</td><td>${r.flip}</td><td><strong>${r.gen_ppl}</strong></td><td>${r.entropy}</td><td>${r.word_rep}</td><td>${r.char_rep}</td><td>${esc(r.note)}</td></tr>`;
+    }).join("") +
+    `</tbody>`;
+
+  const t1 = WMT_META.tier1_n300 || [];
+  if (t1.length) {
+    document.getElementById("wmt-tier1-table").innerHTML =
+      `<thead><tr><th>Level</th><th>Size</th><th>1-NN MSE</th><th>OMP s=1</th><th>OMP s=2</th><th>OMP s=4</th><th>1-NN Util</th><th>s=4 Util</th></tr></thead><tbody>` +
+      t1.map(r => `<tr><td>L${r.level_idx}</td><td>${r.level_len}</td><td>${r.rel_mse_1nn.toFixed(3)}</td><td>${r.rel_mse_s1.toFixed(3)}</td><td>${r.rel_mse_s2.toFixed(3)}</td><td><strong style="color:var(--accent)">${r.rel_mse_s4.toFixed(3)}</strong></td><td>${r.util_1nn.toFixed(1)}%</td><td>${r.util_s4.toFixed(1)}%</td></tr>`).join("") +
+      `</tbody>`;
+  }
+}
+
+async function initWmt14() {
+  WMT_META = await api("/api/wmt14/meta");
+  const sel = document.getElementById("wmt-preset");
+  sel.innerHTML = WMT_META.presets.map((p, i) => `<option value="${i}">${esc(p.title)}</option>`).join("");
+  const applyPreset = idx => {
+    const p = WMT_META.presets[idx];
+    if (!p) return;
+    document.getElementById("wmt-german").value = p.german;
+    document.getElementById("wmt-ref").value = p.english;
+    document.getElementById("wmt-domain-text").value = p.english;
+  };
+  applyPreset(0);
+  sel.addEventListener("change", () => {
+    applyPreset(Number(sel.value));
+    if (WMT_META.official_loaded) runWmt14Translate();
+    if (wmtDomainMode === "rec") runWmtDomainRec();
+    else if (wmtDomainMode === "pert") runWmtDomainPert();
+  });
+
+  document.getElementById("wmt-temp").addEventListener("input", e => {
+    document.getElementById("wmt-temp-lbl").textContent = Number(e.target.value).toFixed(2);
+  });
+  document.getElementById("wmt-translate-btn").addEventListener("click", () => {
+    wmtTrTriggered = true;
+    runWmt14Translate();
+  });
+  document.getElementById("wmt-tr-slider").addEventListener("input", e => renderWmtTranslateLevel(Number(e.target.value)));
+  document.getElementById("wmt-tr-play").addEventListener("click", () => {
+    if (wmtTrAnimTimer) { clearInterval(wmtTrAnimTimer); wmtTrAnimTimer = null; return; }
+    let l = 0;
+    const slider = document.getElementById("wmt-tr-slider");
+    slider.value = 0; renderWmtTranslateLevel(0);
+    wmtTrAnimTimer = setInterval(() => {
+      l += 1;
+      if (l > 10) { clearInterval(wmtTrAnimTimer); wmtTrAnimTimer = null; return; }
+      slider.value = l; renderWmtTranslateLevel(l);
+    }, 320);
+  });
+
+  document.getElementById("wmt-mode-rec").addEventListener("click", () => setWmtDomainMode("rec"));
+  document.getElementById("wmt-mode-pert").addEventListener("click", () => setWmtDomainMode("pert"));
+  document.getElementById("wmt-mode-gen").addEventListener("click", () => setWmtDomainMode("gen"));
+  document.getElementById("wmt-rec-run").addEventListener("click", runWmtDomainRec);
+  document.getElementById("wmt-rec-slider").addEventListener("input", e => renderWmtRecLevel(Number(e.target.value)));
+  document.getElementById("wmt-pert-eps").addEventListener("input", e => {
+    document.getElementById("wmt-pert-eps-lbl").textContent = Number(e.target.value).toFixed(2);
+  });
+  document.getElementById("wmt-pert-run").addEventListener("click", runWmtDomainPert);
+  document.getElementById("wmt-gen-temp").addEventListener("input", e => {
+    document.getElementById("wmt-gen-temp-lbl").textContent = Number(e.target.value).toFixed(2);
+  });
+  document.getElementById("wmt-gen-run").addEventListener("click", runWmtDomainGen);
+  document.getElementById("wmt-gen-random").addEventListener("click", () => {
+    document.getElementById("wmt-gen-seed").value = Math.floor(Math.random() * 10000);
+    runWmtDomainGen();
+  });
+  document.getElementById("wmt-gen-slider").addEventListener("input", e => renderWmtGenLevel(Number(e.target.value)));
+
+  if (!WMT_META.official_available) {
+    document.getElementById("wmt-off-badge").textContent = "Checkpoints missing";
+    document.getElementById("wmt-off-badge").className = "badge collapse";
+  }
+  renderWmtTables();
+  if (WMT_META.domain_available) {
+    await runWmtDomainRec();
+  }
+}
 init();
 </script>
 </body>
@@ -1976,7 +3257,12 @@ init();
 """
 
 
-def make_handler(runtime: DemoRuntime, xsum_runtime: XSumRuntime, ts_large_runtime: LargeTSRuntime):
+def make_handler(
+    runtime: DemoRuntime,
+    xsum_runtime: XSumRuntime,
+    ts_large_runtime: LargeTSRuntime,
+    wmt14_runtime: WMT14Runtime,
+):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             return
@@ -2009,6 +3295,8 @@ def make_handler(runtime: DemoRuntime, xsum_runtime: XSumRuntime, ts_large_runti
                 self._send_json(xsum_runtime.metadata())
             elif path == "/api/ts_large/meta":
                 self._send_json(ts_large_runtime.metadata())
+            elif path == "/api/wmt14/meta":
+                self._send_json(wmt14_runtime.metadata())
             else:
                 self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
@@ -2052,6 +3340,36 @@ def make_handler(runtime: DemoRuntime, xsum_runtime: XSumRuntime, ts_large_runti
                             top_p=float(body.get("top_p", 0.9)),
                         )
                     )
+                elif path == "/api/wmt14/translate":
+                    self._send_json(
+                        wmt14_runtime.translate(
+                            str(body.get("german", "")),
+                            reference=str(body.get("reference", "")),
+                            temperature=float(body.get("temperature", 1.0)),
+                            top_k=int(body.get("top_k", 1)),
+                            soft_decisions=bool(body.get("soft_decisions", True)),
+                            seed=int(body.get("seed", 42)),
+                            run_omp_probe=bool(body.get("run_omp_probe", True)),
+                        )
+                    )
+                elif path == "/api/wmt14/reconstruct":
+                    self._send_json(wmt14_runtime.domain_reconstruct(str(body.get("text", ""))))
+                elif path == "/api/wmt14/perturb":
+                    self._send_json(
+                        wmt14_runtime.domain_perturb(
+                            str(body.get("text", "")),
+                            float(body.get("eps", 0.05)),
+                            int(body.get("seed", 0)),
+                            str(body.get("mode", "cascaded")),
+                        )
+                    )
+                elif path == "/api/wmt14/generate":
+                    self._send_json(
+                        wmt14_runtime.domain_generate(
+                            int(body.get("seed", 42)),
+                            float(body.get("temperature", 1.0)),
+                        )
+                    )
                 else:
                     self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
             except Exception as exc:
@@ -2065,6 +3383,8 @@ def main() -> None:
     parser.add_argument("--ckpt-dir", type=Path, default=Path(DEFAULT_SCRATCH))
     parser.add_argument("--xsum-dir", type=Path, default=ROOT / "artifacts" / "xsum_exp")
     parser.add_argument("--ts-large-dir", type=Path, default=ROOT / "artifacts" / "ts_large")
+    parser.add_argument("--wmt14-dir", type=Path, default=ROOT / "artifacts" / "wmt14")
+    parser.add_argument("--wmt14-data-dir", type=Path, default=ROOT / "data" / "wmt14")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
@@ -2076,15 +3396,22 @@ def main() -> None:
     xsum_runtime = XSumRuntime(args.xsum_dir)
     print(f"Loading Large TinyStories checkpoints from {args.ts_large_dir}...", flush=True)
     ts_large_runtime = LargeTSRuntime(args.ts_large_dir)
+    print(f"Loading WMT14 Domain Lab + configuring Official 264M Translator from {args.wmt14_dir}...", flush=True)
+    wmt14_runtime = WMT14Runtime(args.ckpt_dir, args.wmt14_dir, args.wmt14_data_dir)
     print(
         f"Ready in {time.perf_counter() - t0:.2f}s "
         f"(XSum={'ON on ' + xsum_runtime.device_name if xsum_runtime.available else 'OFF'}, "
-        f"TS-Large={'ON on ' + ts_large_runtime.device_name if ts_large_runtime.available else 'OFF'}). "
+        f"TS-Large={'ON on ' + ts_large_runtime.device_name if ts_large_runtime.available else 'OFF'}, "
+        f"WMT14-Domain={'ON (' + str(len(wmt14_runtime.active_domain_specs)) + ' models)' if wmt14_runtime.domain_available else 'OFF'}, "
+        f"WMT14-Official={'LAZY on ' + wmt14_runtime.official_device_name if wmt14_runtime.official_available else 'OFF'}). "
         f"Open http://{args.host}:{args.port}",
         flush=True,
     )
 
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(runtime, xsum_runtime, ts_large_runtime))
+    server = ThreadingHTTPServer(
+        (args.host, args.port),
+        make_handler(runtime, xsum_runtime, ts_large_runtime, wmt14_runtime),
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
