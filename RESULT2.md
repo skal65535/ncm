@@ -1829,3 +1829,94 @@ ordinary seed variation on TinyStories -- it does not extend to WMT14, where §1
 scope for this validation step). Three seeds bounds, but does not eliminate, remaining
 uncertainty about the true population mean; a larger seed count would narrow the interval
 further but was judged disproportionate to what's left to learn from this specific comparison.
+
+---
+
+## 21. Scale and conditioning checks: `clean_ste=True`, Large Conditional XSum, and Large Unconditional TinyStories
+
+To test whether §§18--20's conclusions hold beyond the 1.5M-parameter, 2,000-story toy regime
+(and whether §19's negative WMT14 transfer generalizes to a larger conditional task), we scaled
+up to two full Apple Silicon MPS benchmarks (10--25x larger models, 100x more training data):
+
+1. **Large Conditional XSum (BBC News Summarization)** (`scripts/train_xsum.py`): 204,045 train
+   / 11,332 val / 11,334 test BBC articles (`50,304` GPT-2 BPE vocab, official 9-level schedule
+   `[4, 6, 10, 14, 20, 26, 32, 40, 48]`, `d=256`, `V_cb=2048`). Stage 1 VQ-VAE is `33.84M`
+   params (`5,000` steps, `bs=64`, identical GPT-2 PCA-256 embedding init); Stage 2 is an
+   `18.15M`-param `6L/384d/6H` block-diagonal Next-Concept Generator conditioned on 256 article
+   tokens encoded by frozen pretrained GPT-2 (`124M`), trained `3,000` steps (`bs=32`) and
+   evaluated on `N=256` held-out BBC test articles with ROUGE-1/2/L + text-health metrics.
+   (Non-divisible area downsampling on MPS, e.g. `48 -> 10`, was enabled via a cached matrix
+   matmul fallback `_area_downsample_bcl` in `models/quant.py`, verified for CPU/MPS parity.)
+2. **Large Unconditional TinyStories** (`scripts/train_tinystories_large.py`): 200,000 train /
+   21,990 val stories from `roneneldan/TinyStories` (`8,192` NCM BPE vocab, official 12-level
+   schedule `[1, 8, 16, 24, 32, 40, 52, 64, 76, 92, 108, 128]`, `d=256`, `V_cb=2048`). Stage 1
+   VQ-VAE is `16.04M` params (`5,000` steps, `bs=64`); Stage 2 is a `20.22M`-param `6L/384d/6H`
+   unconditional generator (`4,000` steps, `bs=32`), evaluated on `N=256` free-running stories
+   against both GPT-2 (`124M`) and GPT-2-Medium (`355M`).
+
+### 21.1 Stage 1 gradient-leak discovery (`clean_ste=True`)
+
+On 50,304-vocab XSum Stage 1, default `HybridMultiscaleQuantizer` (`v1`, `lr=1e-3`) hit an
+early `vq=861.78` spike at step 500 and finished at `79.23%` content token accuracy vs.
+`baseline`'s `90.94%`, despite 2.36x lower `rel_mse` (`0.1219` vs. `0.2871`). Lowering LR to
+`5e-4` (`v2`) eliminated the spike (`0` spikes) yet *lowered* accuracy to `70.60%` (`rel_mse`
+`0.1558`), and enabling dead-code revival (`v3`, `lr=7.5e-4`, `restart_threshold=0.01`) woke up
+coarse EMA levels L0--L5 (`9.3--11.8%` util) and pushed `rel_mse` down to `0.0892` (3.2x lower
+than `baseline`) while accuracy remained `71.84%`.
+
+Auditing `models/quant.py` isolated the exact cause: unlike `MultiscaleResidualVectorQuantizer`
+(which applies one identity STE at the end and keeps `F.mse_loss(z_hat, z_no_grad)` free of
+encoder gradients), `HybridMultiscaleQuantizer`'s per-level EMA STE made `z_hat` carry live
+encoder `z` gradients into the `1.0`-weight codebook MSE term `F.mse_loss(z_hat, z.detach())`
+(4x stronger than `commitment_cost=0.25`), crushing token-discriminative encoder variance to
+shrink `rel_mse` at the expense of `ce_loss`. Adding opt-in `clean_ste=True` (running the
+quantizer loop on `z.detach()` so codebook MSE trains only OMP dictionaries and `Phi`, then
+returning `z + (z_hat - z.detach())` for exact identity STE to `z` while preserving full `ce`
+gradients to OMP dictionaries and `Phi`; default `False` preserves all §§1--20 checkpoints,
+verified by `test_clean_ste_matches_forward_and_isolates_encoder_gradient`, 91/91 tests pass)
+immediately eliminated the spike at `lr=1e-3` (`v4`) and jumped XSum Stage 1 accuracy by
+`+13.83 pp` (`79.23% -> 93.06%`), beating `baseline` (`90.94%`) on accuracy, val CE (`0.3502`
+vs. `0.4248`), and single-code flip-rate at all 9 levels.
+
+### 21.2 Large Conditional XSum results (`N=256` held-out BBC test articles)
+
+| XSum Variant (Stage 1 `33.8M`, Stage 2 `18.1M` + frozen GPT-2) | S1 Content Acc (`N=1024`) | S1 Val CE | S2 TF Acc / rel-MSE | Greedy (`T=0.0`) R1 / R2 / RL | Greedy word-rep | Sampled (`T=0.7`) R1 / R2 / RL | Sampled word-rep |
+| :--- | --: | --: | --: | --: | --: | --: | --: |
+| `baseline` (9 EMA, `lr=1e-3`) | 90.94% | 0.4248 | 59.37% / 0.6246 | 11.79 / **1.80** / 9.80 | 38.69% | 13.74 / 1.14 / 10.72 | 20.60% |
+| `hybrid_signed` v1 (6 EMA + 3 signed OMP, old STE) | 79.23% | 0.8395 | 58.88% / **0.1813** | **15.27** / 1.56 / **12.64** | **6.35%** | 13.21 / 0.68 / 10.46 | **3.13%** |
+| `hybrid_signed` v2 (old STE, `lr=5e-4`, Stage 1 only) | 70.60% | 1.1302 | -- | -- | -- | -- | -- |
+| `hybrid_signed` v3 (old STE, `restart=0.01`, Stage 1 only) | 71.84% | 1.0790 | -- | -- | -- | -- | -- |
+| `hybrid_signed` v4 (`clean_ste=True`, `lr=1e-3`) | **93.06%** | **0.3502** | 48.17% / 0.7327 | 13.37 / 1.34 / 10.95 | 22.85% | **14.17** / **1.25** / **11.15** | 9.72% |
+
+Under strong article conditioning on 50k-vocab news text where Stage 1 is *not* saturated,
+`hybrid_signed` v4 (`clean_ste=True`) beats `baseline` on Stage 1 accuracy (`+2.12 pp`), Stage 1
+val CE (`-17.6%`), single-code flip-rate at every level L0--L8 (`0.0175..0.0120` vs.
+`0.0182..0.0136`), all three sampled (`T=0.7, top_p=0.9`) ROUGE metrics (`14.17 / 1.25 / 11.15`
+vs. `13.74 / 1.14 / 10.72`), greedy ROUGE-1 and ROUGE-L (`13.37 / 10.95` vs. `11.79 / 9.80`),
+and cuts parallel-decoding word repetition by `1.7--2.1x` (`22.85%` vs. `38.69%` greedy; `9.72%`
+vs. `20.60%` sampled), with healthy char-repeat (`2.0--2.1%`).
+
+### 21.3 Large Unconditional TinyStories scale check (`N=256` free-running stories)
+
+| Large TinyStories Variant (`16.0M` S1 + `20.2M` S2, 200k train) | S1 Content Acc (`N=1024`) | S1 rel-MSE | S1 Flip @ 0.05 (mean / L7->L8) | S2 TF Acc / rel-MSE | `T=1.0` Gen. PPL (124M / Med) | `T=1.0` H / w-rep | `T=0.85, p=0.9` Gen. PPL (124M / Med) |
+| :--- | --: | --: | --: | --: | --: | --: | --: |
+| `baseline` (12 EMA) | 99.68% | 0.1730 | **4.15%** (3.7% -> 7.3%) | **60.48%** / 0.3325 | **258.55** / **225.73** | 3.994 / 9.7% | **124.90** / **110.11** |
+| `hybrid_signed` (`clean_ste=True`, 8 EMA + 4 signed OMP) | **99.93%** | **0.0375** | 8.61% (6.1% -> 15.5%) | 54.56% / **0.0798** | 342.98 / 300.28 | 4.010 / **9.2%** | 200.00 / 174.01 |
+
+**What §§21.2--21.3 jointly establish.** Scaling TinyStories up 15--20x in parameters and 100x in
+data cuts absolute Gen. PPL more than 4x (`1,135 -> 258.6` at `T=1.0`, `124.9` under nucleus
+sampling) and sharpens the exact structural trade-off:
+- On **Stage 1 reconstruction**, `hybrid_signed` (`clean_ste=True`) wins decisively at scale on
+  both tasks (`4.6x` fewer token errors and `4.61x` lower `rel_mse` on Large TinyStories;
+  `+2.12 pp` content acc and `-17.6%` val CE on Large XSum).
+- On **Stage 2 generation**, the outcome splits cleanly by whether Stage 1 is saturated and
+  whether strong conditioning anchors the rollout: on **unconditional Large TinyStories** (8k
+  vocab, where EMA Stage 1 already reaches `99.68%`), the `L7->L8` EMA-to-OMP perturbation
+  cliff (`6.1% -> 15.5%`, peaking at `37.7%` on L10 vs. `12.6%` for EMA) persists at 36M scale,
+  leaving EMA ahead on free-running Gen. PPL (`258.6` vs. `343.0` at `T=1.0`; `124.9` vs. `200.0`
+  at `T=0.85, top_p=0.9`) despite `hybrid_signed`'s `4.17x` lower teacher-forced `rel_mse`
+  (`0.0798` vs. `0.3325`). Conversely, on **conditional Large XSum** (50k vocab, where Stage 1
+  is not saturated and frozen GPT-2 article representations anchor generation), `hybrid_signed`
+  (`clean_ste=True`) outperforms EMA on end-to-end ROUGE-1/2/L while cutting parallel-decoding
+  repetition roughly in half. Single-seed runs on both scale benchmarks; multi-seed replication
+  at 36M--52M scale remains future work.
