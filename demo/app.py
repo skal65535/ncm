@@ -1391,7 +1391,10 @@ class WMT14Runtime:
             return {"levels": [], "mean_rel_mse_1nn": 0.0, "mean_rel_mse_s4": 0.0, "mse_drop_pct": 0.0}
         padded = raw_ids + [pad_id] * (ctx_len - real_len)
         x_tok = torch.tensor([padded], dtype=torch.long, device=dev)
-        z = codec.encoder(x_tok).float()
+        z = codec.encode_z(x_tok).float()
+
+        def _dec(ids_list: list[int]) -> str:
+            return pre.decode([t for t in ids_list if t not in (eos_id, pad_id)], skip_special_tokens=True)
 
         # Pass 1: Standard 1-NN cascade + isolated per-level OMP probe (s=1,2,4) on identical frozen residuals
         z_rest = z.clone()
@@ -1446,6 +1449,11 @@ class WMT14Runtime:
             z_hat_s4 = z_hat_s4 + quant_s4
             z_rest_s4 = z_rest_s4 - quant_s4
 
+            pred_1nn_lvl = codec.decoder(z_hat_1nn).argmax(-1)[0, :real_len].tolist()
+            pred_s4_lvl = codec.decoder(z_hat_s4).argmax(-1)[0, :real_len].tolist()
+            acc_1nn_lvl = sum(a == b for a, b in zip(raw_ids, pred_1nn_lvl)) / max(real_len, 1)
+            acc_s4_lvl = sum(a == b for a, b in zip(raw_ids, pred_s4_lvl)) / max(real_len, 1)
+
             per_level.append({
                 "level_idx": i,
                 "level_len": int(level),
@@ -1454,15 +1462,11 @@ class WMT14Runtime:
                 "rel_mse_s2": round(rel_omp[2], 4),
                 "rel_mse_s4": round(rel_omp[4], 4),
                 "drop_s4_pct": round((1.0 - rel_omp[4] / max(rel_1nn, 1e-8)) * 100.0, 1),
+                "acc_1nn_pct": round(acc_1nn_lvl * 100.0, 1),
+                "acc_s4_pct": round(acc_s4_lvl * 100.0, 1),
+                "text_1nn": _dec(pred_1nn_lvl),
+                "text_s4": _dec(pred_s4_lvl),
             })
-
-        pred_1nn = codec.decoder(z_hat_1nn).argmax(-1)[0, :real_len].tolist()
-        pred_s4 = codec.decoder(z_hat_s4).argmax(-1)[0, :real_len].tolist()
-        acc_1nn = sum(a == b for a, b in zip(raw_ids, pred_1nn)) / max(real_len, 1)
-        acc_s4 = sum(a == b for a, b in zip(raw_ids, pred_s4)) / max(real_len, 1)
-
-        def _dec(ids_list: list[int]) -> str:
-            return pre.decode([t for t in ids_list if t not in (eos_id, pad_id)], skip_special_tokens=True)
 
         mean_1nn = sum(r["rel_mse_1nn"] for r in per_level) / len(per_level)
         mean_s4 = sum(r["rel_mse_s4"] for r in per_level) / len(per_level)
@@ -1473,10 +1477,10 @@ class WMT14Runtime:
             "mean_rel_mse_1nn": round(mean_1nn, 4),
             "mean_rel_mse_s4": round(mean_s4, 4),
             "mse_drop_pct": round((1.0 - mean_s4 / max(mean_1nn, 1e-8)) * 100.0, 1),
-            "acc_1nn_pct": round(acc_1nn * 100.0, 1),
-            "acc_s4_pct": round(acc_s4 * 100.0, 1),
-            "text_1nn": _dec(pred_1nn),
-            "text_s4": _dec(pred_s4),
+            "acc_1nn_pct": per_level[-1]["acc_1nn_pct"],
+            "acc_s4_pct": per_level[-1]["acc_s4_pct"],
+            "text_1nn": per_level[-1]["text_1nn"],
+            "text_s4": per_level[-1]["text_s4"],
         }
 
     @torch.inference_mode()
@@ -1637,7 +1641,7 @@ class WMT14Runtime:
         for spec in self.active_domain_specs:
             entry = self.models[spec["id"]]
             s1 = entry["s1"]
-            z = s1.encoder(x_tok)
+            z = s1.encode_z(x_tok)
             _, z_hats, _, level_kinds = self._encode_level_by_level(entry, z)
 
             z_norm_sq = (z ** 2).mean().item() + 1e-12
@@ -1692,7 +1696,7 @@ class WMT14Runtime:
             vq = s1.vq
             kind = spec["kind"]
             levels = entry["levels"]
-            z = s1.encoder(x_tok)
+            z = s1.encode_z(x_tok)
             clean_codes, clean_zhats, clean_zrests, level_kinds = self._encode_level_by_level(entry, z)
 
             g = torch.Generator().manual_seed(int(seed))
@@ -2960,11 +2964,13 @@ function renderWmtTranslateLevel(lvl) {
   let probeCard = "";
   const p = lastWmtTr.omp_probe;
   if (p && p.levels && p.levels.length) {
+    const cur = p.levels[lvl] || p.levels[p.levels.length - 1];
     const barsHtml = p.levels.map(r => {
       const w1 = Math.min(100, Math.round(r.rel_mse_1nn * 100));
       const w4 = Math.min(100, Math.round(r.rel_mse_s4 * 100));
+      const activeStyle = r.level_idx === lvl ? "background:rgba(52,211,153,0.12);border-radius:4px;padding:1px 4px;margin:0 -4px" : "";
       return `
-        <div class="hm-row">
+        <div class="hm-row" style="${activeStyle}">
           <span class="hm-lbl">L${r.level_idx} (n=${r.level_len})</span>
           <div style="flex:1;display:flex;flex-direction:column;gap:2px">
             <div style="height:5px;width:${w1}%;background:#38bdf8;border-radius:2px" title="1-NN rel-MSE: ${r.rel_mse_1nn}"></div>
@@ -2977,18 +2983,18 @@ function renderWmtTranslateLevel(lvl) {
     probeCard = `
       <div class="card">
         <div class="card-head">
-          <div class="card-title"><span class="dot" style="background:#34d399"></span>Live Tier-1 Frozen-Codebook OMP Probe (Zero Retraining)</div>
-          <span class="badge omp-signed">&minus;${p.mse_drop_pct.toFixed(1)}% rel-MSE at s=4</span>
+          <div class="card-title"><span class="dot" style="background:#34d399"></span>Live Tier-1 Frozen-Codebook OMP Probe (Autoencoder, NOT Translation)</div>
+          <span class="badge omp-signed">&minus;${p.mse_drop_pct.toFixed(1)}% mean rel-MSE at s=4</span>
         </div>
         <div class="metrics">
-          <span>Mean rel-MSE 1-NN: <span class="metric-val">${p.mean_rel_mse_1nn.toFixed(3)}</span></span>
-          <span>OMP s=4: <span class="metric-val" style="color:var(--accent)">${p.mean_rel_mse_s4.toFixed(3)}</span></span>
-          <span>Decoded Acc: <span class="metric-val">${p.acc_1nn_pct.toFixed(1)}% (1-NN) vs. ${p.acc_s4_pct.toFixed(1)}% (s=4)</span></span>
+          <span>Mean rel-MSE: <span class="metric-val">${p.mean_rel_mse_1nn.toFixed(3)} &rarr; <span style="color:var(--accent)">${p.mean_rel_mse_s4.toFixed(3)}</span></span></span>
+          <span>L${lvl} Recon Acc: <span class="metric-val">${cur.acc_1nn_pct.toFixed(1)}% (1-NN) vs. ${cur.acc_s4_pct.toFixed(1)}% (s=4)</span></span>
         </div>
         <div class="heatmap">${barsHtml}</div>
         <div style="font-size:11.5px;color:var(--muted)">
-          <span style="color:#38bdf8">&#9632; 1-NN EMA:</span> ${esc(p.text_1nn)}<br/>
-          <span style="color:#34d399">&#9632; 4-sparse OMP:</span> ${esc(p.text_s4)}
+          <div style="margin-bottom:4px"><em>Reconstructing English target through frozen 144M VQ-VAE at L${lvl} (drag slider to L4&ndash;L6 to see the gap; both saturate near 100% at L10):</em></div>
+          <span style="color:#38bdf8">&#9632; 1-NN EMA (L${lvl}, ${cur.acc_1nn_pct.toFixed(1)}%):</span> ${esc(cur.text_1nn)}<br/>
+          <span style="color:#34d399">&#9632; 4-sparse OMP (L${lvl}, ${cur.acc_s4_pct.toFixed(1)}%):</span> ${esc(cur.text_s4)}
         </div>
       </div>
     `;
