@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>NCM Sparse Coding Playground — Baseline vs. Signed Hybrid OMP</title>
+<link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+<header>
+  <div>
+    <h1>NCM Sparse Coding Playground</h1>
+    <p>Live side-by-side comparison of Baseline (EMA) vs. Pure abs() OMP vs. Hybrid abs() vs. <strong>Hybrid Signed (Ours)</strong></p>
+  </div>
+  <div class="hero-pills">
+    <span class="pill win">TinyStories Toy (3-seed &sect;20): Hybrid Signed 1,132.9 vs EMA 1,135.3</span>
+    <span class="pill warn">WMT14 Uncond (&sect;19): 8,281 vs EMA 4,951</span>
+    <span class="pill win">Large XSum BBC: Hybrid Signed v4 93.1% S1 &middot; 14.2 R1 &middot; 9.7% rep vs EMA 90.9% &middot; 13.7 &middot; 20.6%</span>
+    <span class="pill">Large TinyStories (36M): Hybrid 99.93% S1 / 343 PPL vs EMA 99.68% S1 / 259 PPL</span>
+  </div>
+</header>
+
+<nav>
+  <button class="active" data-tab="reconstruct">1. Reconstruction &amp; Hierarchy Slider</button>
+  <button data-tab="perturb">2. Perturbation &amp; Flip-Rate Lab</button>
+  <button data-tab="generate">3. Free-Running Generation</button>
+  <button data-tab="results">4. Full Study Results (&sect;1&ndash;&sect;20)</button>
+  <button data-tab="xsum">5. Large XSum News Summarizer (BBC)</button>
+  <button data-tab="tslarge">6. Large TinyStories Scale Check (36M)</button>
+  <button data-tab="wmt14">7. WMT14 Translation &amp; Domain Lab</button>
+</nav>
+
+<main>
+  <!-- TAB 1 -->
+  <section id="tab-reconstruct" class="tab active">
+    <div class="controls">
+      <div class="row">
+        <label style="font-size:13px;color:var(--muted)">Preset text:</label>
+        <select id="rec-preset"></select>
+        <button class="btn" id="rec-run">Encode &amp; Reconstruct</button>
+        <span class="status-line" id="rec-status"></span>
+      </div>
+      <textarea id="rec-text"></textarea>
+      <div class="row">
+        <label style="font-size:13px;font-weight:600">Hierarchy Level: <span id="rec-lvl-label" style="color:var(--accent)">11 (size 128 — Full)</span></label>
+        <input type="range" id="rec-slider" min="0" max="11" value="11" style="flex:1;min-width:220px" />
+        <button class="btn secondary" id="rec-play">&#9654; Animate L0 &rarr; L11</button>
+      </div>
+    </div>
+    <div id="rec-grid" class="grid-2"></div>
+  </section>
+
+  <!-- TAB 2 -->
+  <section id="tab-perturb" class="tab">
+    <div class="controls">
+      <div class="row">
+        <label style="font-size:13px;color:var(--muted)">Preset:</label>
+        <select id="pert-preset"></select>
+        <label style="font-size:13px">Noise &epsilon;: <strong id="pert-eps-lbl" style="color:var(--accent)">0.05</strong> &times; std(z)</label>
+        <input type="range" id="pert-eps" min="0" max="0.25" step="0.01" value="0.05" style="width:180px" />
+        <label style="font-size:13px">Mode:</label>
+        <select id="pert-mode">
+          <option value="cascaded">Cascaded (perturb z once)</option>
+          <option value="isolated">Isolated per-level (no cascade)</option>
+        </select>
+        <label style="font-size:13px">Seed:</label>
+        <input type="number" id="pert-seed" value="0" min="0" max="9999" style="width:74px" />
+        <button class="btn" id="pert-run">Measure Flips</button>
+        <span class="status-line" id="pert-status"></span>
+      </div>
+      <textarea id="pert-text"></textarea>
+    </div>
+    <div id="pert-grid" class="grid-2"></div>
+  </section>
+
+  <!-- TAB 3 -->
+  <section id="tab-generate" class="tab">
+    <div class="controls">
+      <div class="row">
+        <label style="font-size:13px">Seed:</label>
+        <input type="number" id="gen-seed" value="42" min="0" max="99999" style="width:88px" />
+        <label style="font-size:13px">Temperature: <strong id="gen-temp-lbl" style="color:var(--accent)">1.00</strong></label>
+        <input type="range" id="gen-temp" min="0.5" max="1.4" step="0.05" value="1.0" style="width:160px" />
+        <button class="btn" id="gen-run">Generate Side-by-Side</button>
+        <button class="btn secondary" id="gen-random">Random Seed</button>
+        <span class="status-line" id="gen-status"></span>
+      </div>
+      <div class="row">
+        <label style="font-size:13px;font-weight:600">Inspect Generation Level: <span id="gen-lvl-label" style="color:var(--accent)">11 (size 128 — Final)</span></label>
+        <input type="range" id="gen-slider" min="0" max="11" value="11" style="flex:1;min-width:220px" />
+      </div>
+    </div>
+    <div id="gen-grid" class="grid-2"></div>
+  </section>
+
+  <!-- TAB 4 -->
+  <section id="tab-results" class="tab">
+    <div class="grid-2" style="margin-bottom:18px">
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">Pareto Frontier: Stage 1 Accuracy vs. Free-Running Gen. PPL</div>
+          <span class="status-line">Lower PPL + Higher Acc = Better</span>
+        </div>
+        <div class="chart-wrap" id="chart-pareto"></div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">Collapse Detector: Unigram Entropy H vs. Word-Repeat %</div>
+          <span class="status-line">Shaded = Fake-win repetition collapse zone</span>
+        </div>
+        <div class="chart-wrap" id="chart-collapse"></div>
+      </div>
+    </div>
+    <div class="card" style="margin-bottom:18px">
+      <div class="card-head">
+        <div class="card-title">Per-Level Flip-Rate @ &epsilon;=0.05 (500 Held-Out TinyStories &middot; &sect;18.1)</div>
+        <span class="status-line">L7&rarr;L8 cliff persists (~3.0&times; vs ~3.1&times;), while signed OMP lowers flip-rate 3.7&ndash;18.3% within L8&ndash;L11</span>
+      </div>
+      <div class="chart-wrap" id="chart-flips"></div>
+    </div>
+    <div class="grid-2" style="margin-bottom:18px">
+      <div class="card featured">
+        <div class="card-head">
+          <div class="card-title">3-Seed TinyStories Replication (&sect;20): Confirmed Parity, Not Seed Luck</div>
+          <span class="badge healthy">1,132.9 &plusmn; 9.5 vs 1,135.3 &plusmn; 19.7</span>
+        </div>
+        <div class="status-line">Full pipeline across seeds 0, 1, 2: sign of per-seed diff flips (+0.4%, &minus;2.0%, +1.1%); Hybrid Signed keeps +5.4pp S1 acc &amp; lower word-repeat every seed.</div>
+        <div style="overflow-x:auto"><table id="seed-rep-table"></table></div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">Domain Generalization Caveat (&sect;15 &amp; &sect;19): Unconditional WMT14 (3,003 docs)</div>
+          <span class="badge collapse">No transfer on WMT14</span>
+        </div>
+        <div class="status-line">Retrained identically on WMT14, signed hybrid moves +6.7% <em>away</em> from EMA (8,281 vs 7,758 vs 4,951), though EMA L0&ndash;L7 prevents &sect;15 char-repeat collapse (5.7% &lt; 15%). Compare against Large Conditional XSum in Tab 5.</div>
+        <div style="overflow-x:auto"><table id="wmt14-table"></table></div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head"><div class="card-title">Summary Table (RESULT2.md &sect;1&ndash;&sect;18 Seed-0 TinyStories Benchmarks)</div></div>
+      <div style="overflow-x:auto"><table id="results-table"></table></div>
+    </div>
+  </section>
+
+  <!-- TAB 5: LARGE XSUM NEWS SUMMARIZER -->
+  <section id="tab-xsum" class="tab">
+    <div class="controls">
+      <div class="row">
+        <label style="font-size:13px;color:var(--muted)">Held-out BBC Article:</label>
+        <select id="xsum-preset" style="max-width:540px"></select>
+        <label style="font-size:13px">Temp: <strong id="xsum-temp-lbl" style="color:var(--accent)">0.00</strong></label>
+        <input type="range" id="xsum-temp" min="0.0" max="1.0" step="0.05" value="0.0" style="width:130px" />
+        <label style="font-size:13px">Seed:</label>
+        <input type="number" id="xsum-seed" value="42" min="0" max="99999" style="width:76px" />
+        <button class="btn" id="xsum-run">Summarize Side-by-Side</button>
+        <span class="status-line" id="xsum-status"></span>
+      </div>
+      <div class="grid-2">
+        <div>
+          <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px">BBC News Article (first 256 BPE tokens fed to frozen GPT-2 prefix encoder)</label>
+          <textarea id="xsum-article" style="min-height:130px"></textarea>
+        </div>
+        <div>
+          <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px">Gold BBC Reference Summary (optional — used for live ROUGE-1/2/L)</label>
+          <textarea id="xsum-ref" style="min-height:130px"></textarea>
+        </div>
+      </div>
+      <div class="row">
+        <label style="font-size:13px;font-weight:600">Coarse-to-Fine Crystallization: <span id="xsum-lvl-label" style="color:var(--accent)">L8 (size 48 — Final)</span></label>
+        <input type="range" id="xsum-slider" min="0" max="8" value="8" style="flex:1;min-width:220px" />
+        <button class="btn secondary" id="xsum-play">&#9654; Animate L0 (4) &rarr; L8 (48)</button>
+      </div>
+    </div>
+    <div id="xsum-grid" class="grid-2" style="margin-bottom:18px"></div>
+    <div class="card">
+      <div class="card-head">
+        <div class="card-title">Large XSum Held-Out Benchmark (204k train &middot; 256 test BBC articles &middot; 50,304 GPT-2 BPE vocab)</div>
+        <span class="status-line">33.8M Stage 1 VQ-VAE (5k steps) + 18.1M Stage 2 Next-Concept Generator (3k steps) + frozen GPT-2 124M</span>
+      </div>
+      <div style="overflow-x:auto"><table id="xsum-bench-table"></table></div>
+    </div>
+  </section>
+
+  <!-- TAB 6: LARGE TINYSTORIES SCALE CHECK -->
+  <section id="tab-tslarge" class="tab">
+    <div class="controls">
+      <div class="row">
+        <label style="font-size:13px">Seed:</label>
+        <input type="number" id="tsl-seed" value="42" min="0" max="99999" style="width:82px" />
+        <label style="font-size:13px">Temp: <strong id="tsl-temp-lbl" style="color:var(--accent)">0.85</strong></label>
+        <input type="range" id="tsl-temp" min="0.50" max="1.20" step="0.05" value="0.85" style="width:140px" />
+        <label style="font-size:13px">Top-p: <strong id="tsl-topp-lbl" style="color:var(--accent)">0.90</strong></label>
+        <input type="range" id="tsl-topp" min="0.50" max="1.00" step="0.05" value="0.90" style="width:120px" />
+        <button class="btn" id="tsl-run">Generate Side-by-Side</button>
+        <button class="btn secondary" id="tsl-random">Random Seed</button>
+        <span class="status-line" id="tsl-status"></span>
+      </div>
+      <div class="row">
+        <label style="font-size:13px;font-weight:600">Coarse-to-Fine Crystallization: <span id="tsl-lvl-label" style="color:var(--accent)">L11 (size 128 — Final)</span></label>
+        <input type="range" id="tsl-slider" min="0" max="11" value="11" style="flex:1;min-width:220px" />
+        <button class="btn secondary" id="tsl-play">&#9654; Animate L0 (1) &rarr; L11 (128)</button>
+      </div>
+    </div>
+    <div id="tsl-grid" class="grid-2" style="margin-bottom:18px"></div>
+    <div class="card">
+      <div class="card-head">
+        <div class="card-title">Scale Check: Toy TinyStories (1.5M, 2k docs) vs. Large TinyStories (36M, 200k docs, N=256 eval)</div>
+        <span class="status-line">16.0M Stage 1 VQ-VAE (5k steps) + 20.2M Stage 2 Generator (4k steps) &middot; Directly tests PAPER.md Future Work #3</span>
+      </div>
+      <div style="overflow-x:auto"><table id="tsl-bench-table"></table></div>
+    </div>
+  </section>
+
+  <!-- TAB 7: WMT14 TRANSLATION & DOMAIN-TRANSFER LAB -->
+  <section id="tab-wmt14" class="tab">
+    <div class="controls">
+      <div class="row" style="justify-content:space-between">
+        <div>
+          <strong style="font-size:15px">Part A &mdash; Official 264M Pretrained NCM German &rarr; English Translator + Live Tier-1 Frozen-Codebook OMP Probe</strong>
+          <div class="status-line">144M VQ-VAE (Qwen3 BPE, 11 levels, V=4096) + 120M Next-Concept Transformer &middot; Lazy-loads in ~3s on first click, then ~150ms/sentence</div>
+        </div>
+        <span class="badge ema" id="wmt-off-badge">Ready (lazy load)</span>
+      </div>
+      <div class="row">
+        <label style="font-size:13px;color:var(--muted)">WMT14 newstest2014:</label>
+        <select id="wmt-preset" style="max-width:500px"></select>
+        <label style="font-size:13px;display:flex;align-items:center;gap:4px" title="Soft decisions compute deterministic softmax-weighted codebook expectations using Temp as soft_temperature">
+          <input type="checkbox" id="wmt-soft" checked /> Soft decisions
+        </label>
+        <label style="font-size:13px">Top-k:</label>
+        <select id="wmt-topk" style="width:96px">
+          <option value="1" selected>1 (greedy)</option>
+          <option value="5">5</option>
+          <option value="20">20</option>
+        </select>
+        <label style="font-size:13px" id="wmt-temp-wrap">Temp: <strong id="wmt-temp-lbl" style="color:var(--accent)">1.00</strong></label>
+        <input type="range" id="wmt-temp" min="0.20" max="1.50" step="0.05" value="1.00" style="width:110px" />
+        <label style="font-size:13px">Seed:</label>
+        <input type="number" id="wmt-seed" value="42" min="0" max="99999" style="width:72px" />
+        <button class="btn" id="wmt-translate-btn">Translate &amp; Probe OMP</button>
+        <span class="status-line" id="wmt-translate-status"></span>
+      </div>
+      <div class="grid-2">
+        <div>
+          <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px">German Source Input (editable &mdash; type any German sentence)</label>
+          <textarea id="wmt-german" style="min-height:84px"></textarea>
+        </div>
+        <div>
+          <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:4px">Gold English Reference (optional &mdash; used for live BLEU-4 &amp; Tier-1 OMP probe)</label>
+          <textarea id="wmt-ref" style="min-height:84px"></textarea>
+        </div>
+      </div>
+      <div class="row">
+        <label style="font-size:13px;font-weight:600">Translation &amp; Probe Crystallization: <span id="wmt-tr-lvl-label" style="color:var(--accent)">L10 (size 64 — Final)</span></label>
+        <input type="range" id="wmt-tr-slider" min="0" max="10" value="10" style="flex:1;min-width:220px" />
+        <button class="btn secondary" id="wmt-tr-play">&#9654; Animate L0 (1) &rarr; L10 (64)</button>
+      </div>
+    </div>
+    <div id="wmt-translate-grid" class="grid-2" style="margin-bottom:22px"></div>
+
+    <div class="controls">
+      <div class="row" style="justify-content:space-between">
+        <div>
+          <strong style="font-size:15px">Part B &mdash; WMT14 Native-Vocab Domain-Transfer Lab (RESULT2.md &sect;19, 4 Trained Models)</strong>
+          <div class="status-line">Baseline EMA vs. Pure abs() OMP (collapse) vs. Hybrid abs() vs. Hybrid Signed &middot; 8,192 WMT14 BPE vocab on CPU</div>
+        </div>
+        <div class="row" style="gap:6px">
+          <button class="btn" id="wmt-mode-rec">A. Reconstruct</button>
+          <button class="btn secondary" id="wmt-mode-pert">B. Flip-Rate (6&times; Gap)</button>
+          <button class="btn secondary" id="wmt-mode-gen">C. Free-Running Gen</button>
+        </div>
+      </div>
+
+      <!-- Sub-panel A: Domain Reconstruction -->
+      <div id="wmt-sub-rec">
+        <div class="row" style="margin-bottom:10px">
+          <label style="font-size:13px;font-weight:600">Hierarchy Level: <span id="wmt-rec-lvl-label" style="color:var(--accent)">11 (size 128 — Full)</span></label>
+          <input type="range" id="wmt-rec-slider" min="0" max="11" value="11" style="flex:1;min-width:220px" />
+          <button class="btn" id="wmt-rec-run">Encode &amp; Reconstruct English</button>
+          <span class="status-line" id="wmt-rec-status"></span>
+        </div>
+        <textarea id="wmt-domain-text" style="min-height:66px"></textarea>
+      </div>
+
+      <!-- Sub-panel B: Domain Perturbation -->
+      <div id="wmt-sub-pert" style="display:none">
+        <div class="row" style="margin-bottom:10px">
+          <label style="font-size:13px">Noise &epsilon;: <strong id="wmt-pert-eps-lbl" style="color:var(--accent)">0.05</strong> &times; std(z)</label>
+          <input type="range" id="wmt-pert-eps" min="0" max="0.25" step="0.01" value="0.05" style="width:170px" />
+          <label style="font-size:13px">Mode:</label>
+          <select id="wmt-pert-mode">
+            <option value="cascaded">Cascaded (perturb z once)</option>
+            <option value="isolated">Isolated per-level</option>
+          </select>
+          <label style="font-size:13px">Seed:</label>
+          <input type="number" id="wmt-pert-seed" value="0" min="0" max="9999" style="width:72px" />
+          <button class="btn" id="wmt-pert-run">Measure WMT14 Flips</button>
+          <span class="status-line" id="wmt-pert-status"></span>
+        </div>
+      </div>
+
+      <!-- Sub-panel C: Domain Generation -->
+      <div id="wmt-sub-gen" style="display:none">
+        <div class="row" style="margin-bottom:10px">
+          <label style="font-size:13px">Seed:</label>
+          <input type="number" id="wmt-gen-seed" value="42" min="0" max="99999" style="width:82px" />
+          <label style="font-size:13px">Temperature: <strong id="wmt-gen-temp-lbl" style="color:var(--accent)">1.00</strong></label>
+          <input type="range" id="wmt-gen-temp" min="0.5" max="1.4" step="0.05" value="1.0" style="width:140px" />
+          <button class="btn" id="wmt-gen-run">Generate Side-by-Side</button>
+          <button class="btn secondary" id="wmt-gen-random">Random Seed</button>
+          <span class="status-line" id="wmt-gen-status"></span>
+        </div>
+        <div class="row">
+          <label style="font-size:13px;font-weight:600">Level: <span id="wmt-gen-lvl-label" style="color:var(--accent)">11 (size 128 — Final)</span></label>
+          <input type="range" id="wmt-gen-slider" min="0" max="11" value="11" style="flex:1;min-width:220px" />
+        </div>
+      </div>
+    </div>
+
+    <div id="wmt-domain-grid" class="grid-2" style="margin-bottom:22px"></div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">WMT14 Domain-Transfer Benchmarks (RESULT2.md &sect;15 &amp; &sect;19)</div>
+          <span class="status-line">3,003 real WMT14 docs &middot; 8,192 BPE vocab &middot; GPT-2 124M ref</span>
+        </div>
+        <div style="overflow-x:auto"><table id="wmt-bench-table"></table></div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">Tier-1 Frozen-Codebook OMP Probe (Official 144M WMT14, N=300)</div>
+          <span class="status-line">Zero retraining &middot; V=4096, d=384 &middot; ~40% lower MSE at s=4</span>
+        </div>
+        <div style="overflow-x:auto"><table id="wmt-tier1-table"></table></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

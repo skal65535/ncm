@@ -1,0 +1,213 @@
+"""Regression tests for demo/app.py and demo/runtimes.py."""
+
+from __future__ import annotations
+
+import http.client
+import json
+from pathlib import Path
+import threading
+import urllib.error
+import urllib.request
+
+import pytest
+import torch
+
+from demo.app import MAX_BODY_BYTES, _ReusableThreadingHTTPServer, make_handler
+from demo.runtimes import (
+    COLLAPSE_CHAR_REP_MAX,
+    DemoRuntime,
+    LargeTSRuntime,
+    WMT14Runtime,
+    XSumRuntime,
+    _sentence_bleu4,
+    _text_metrics,
+)
+from models.next_concept import NextConceptTransformer
+
+
+def test_text_metrics_respects_custom_special_ids_and_non_whitespace_char_rep():
+    # Token IDs 0 and 1 should NOT be dropped when special_ids={99, 100}.
+    m = _text_metrics("alpha   beta   delta", [0, 1, 2, 3, 4, 5, 99, 100], special_ids={99, 100})
+    # Spaces in "alpha   beta   delta" must not inflate char_repeat_pct.
+    assert m["char_repeat_pct"] == 0.0
+    assert m["entropy"] == pytest.approx(1.792, abs=1e-2)  # ln(6) ≈ 1.7918
+
+    # Punctuation-run collapse (> 15% non-whitespace adjacent repeats) must trigger collapse.
+    punct_text = "word1 word2 word3 word4 ..............."
+    m_punct = _text_metrics(punct_text, list(range(10, 40)), special_ids=set())
+    assert m_punct["char_repeat_pct"] > COLLAPSE_CHAR_REP_MAX * 100.0
+    assert m_punct["status"] == "collapse"
+
+
+def test_sentence_bleu4_edge_cases():
+    assert _sentence_bleu4("", "hello world") == 0.0
+    assert _sentence_bleu4("hello world", "") == 0.0
+    assert _sentence_bleu4("the cat sat on the mat", "the cat sat on the mat") == 100.0
+    score = _sentence_bleu4("the cat sat on the mat", "the dog sat on the rug")
+    assert 0.0 < score < 100.0
+
+
+def test_runtimes_degrade_gracefully_when_dirs_missing(tmp_path: Path):
+    empty = tmp_path / "missing"
+    demo_rt = DemoRuntime(empty)
+    xsum_rt = XSumRuntime(empty)
+    tsl_rt = LargeTSRuntime(empty)
+    wmt_rt = WMT14Runtime(empty, empty, empty)
+
+    assert demo_rt.available is False
+    assert xsum_rt.available is False
+    assert tsl_rt.available is False
+    assert wmt_rt.domain_available is False
+    assert wmt_rt.official_available is False
+
+    assert demo_rt.metadata()["available"] is False
+    assert len(wmt_rt.metadata()["full_table"]) == 5
+
+
+def test_wmt14_translate_forwards_top_p_and_soft_temperature_and_guards_empty(tmp_path: Path):
+    wmt_rt = WMT14Runtime(tmp_path / "m", tmp_path / "m", tmp_path / "m")
+
+    with pytest.raises(ValueError, match="must not be empty"):
+        wmt_rt.translate("   ")
+
+    # Wire lightweight mocks to verify exact kwargs passed to model.generate()
+    captured = {}
+
+    class _MockPre:
+        pad_token_id = 0
+        eos_token_id = 1
+
+        def encode(self, text: str) -> list[int]:
+            return [2, 3, 4] if text else []
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+            return "decoded"
+
+    class _MockVQ:
+        levels = [1, 4]
+
+    class _MockCodec:
+        vq = _MockVQ()
+
+        def decoder(self, z: torch.Tensor) -> torch.Tensor:
+            return torch.zeros(1, 4, 8)
+
+    class _MockModel:
+        def generate(self, idx, prefix, **kwargs):
+            captured.update(kwargs)
+            return None, torch.zeros(1, 2, 4, 8)
+
+    class _MockCfg:
+        class model:
+            prefix_len = 8
+
+    wmt_rt.official_available = True
+    wmt_rt.official_loaded = True
+    wmt_rt._official_pre = _MockPre()
+    wmt_rt._official_codec = _MockCodec()
+    wmt_rt._official_model = _MockModel()
+    wmt_rt._official_cfg = _MockCfg()
+    wmt_rt._official_device = torch.device("cpu")
+
+    # Case 1: hard sampling with top_k=5 must pass top_p=1.0 (NOT 0.0 which kills top_k)
+    wmt_rt.translate("Hallo Welt", temperature=0.8, top_k=5, soft_decisions=False, run_omp_probe=False)
+    assert captured["top_p"] == 1.0
+    assert captured["top_k"] == 5
+    assert captured["temperature"] == pytest.approx(0.8)
+    assert captured["soft_decisions"] is False
+
+    # Case 2: soft_decisions=True must forward temperature as soft_temperature
+    captured.clear()
+    wmt_rt.translate("Hallo Welt", temperature=0.6, top_k=1, soft_decisions=True, run_omp_probe=False)
+    assert captured["soft_decisions"] is True
+    assert captured["soft_temperature"] == pytest.approx(0.6)
+    assert captured["top_p"] == 1.0
+
+
+def test_next_concept_sample_level_raw_top_p_one_enables_top_k():
+    """Verify the underlying behavior that made top_p=0.0 a bug in Tab 7."""
+    logits = torch.tensor([[[1.0, 0.95, 0.90, 0.85, 0.80, -10.0]]])
+    # With top_p=0.0, even top_k=5 collapses to rank-0 across seeds.
+    zeros = set()
+    ones = set()
+    for seed in range(20):
+        torch.manual_seed(seed)
+        zeros.add(int(NextConceptTransformer._sample_level_raw(None, logits, 1.0, 5, 0.0).item()))
+        torch.manual_seed(seed)
+        ones.add(int(NextConceptTransformer._sample_level_raw(None, logits, 1.0, 5, 1.0).item()))
+    assert zeros == {0}
+    assert len(ones) > 1
+
+
+def test_http_handler_security_validation_and_static_allowlist(tmp_path: Path):
+    empty = tmp_path / "missing"
+    handler_cls = make_handler(
+        DemoRuntime(empty),
+        XSumRuntime(empty),
+        LargeTSRuntime(empty),
+        WMT14Runtime(empty, empty, empty),
+    )
+    server = _ReusableThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+
+    def _req(path: str, raw_body: bytes | None = None, content_length: str | None = None):
+        headers = {}
+        if raw_body is not None:
+            headers["Content-Type"] = "application/json"
+        if content_length is not None:
+            headers["Content-Length"] = content_length
+        r = urllib.request.Request(base + path, data=raw_body, headers=headers)
+        try:
+            with urllib.request.urlopen(r, timeout=5) as resp:
+                return resp.status, dict(resp.headers), resp.read()
+        except urllib.error.HTTPError as err:
+            return err.code, dict(err.headers), err.read()
+
+    try:
+        # Static allowlist works and blocks traversal
+        st, hdrs, body = _req("/")
+        assert st == 200 and b"/static/app.js" in body
+        st, _, body = _req("/static/styles.css")
+        assert st == 200 and b"--accent" in body
+        st, _, body = _req("/static/app.js")
+        assert st == 200 and b"syncWmtSoftControls" in body
+        st, _, _ = _req("/static/../app.py")
+        assert st == 404
+
+        # API metadata sets Cache-Control: no-store
+        st, hdrs, body = _req("/api/meta")
+        assert st == 200
+        assert hdrs.get("Cache-Control") == "no-store"
+        assert json.loads(body)["available"] is False
+
+        # Malformed JSON -> 400
+        st, _, _ = _req("/api/reconstruct", raw_body=b"{bad json")
+        assert st == 400
+
+        # Non-object JSON -> 400
+        st, _, _ = _req("/api/reconstruct", raw_body=b"[1, 2, 3]")
+        assert st == 400
+
+        # Bad numeric parameter -> 400
+        st, _, _ = _req("/api/perturb", raw_body=json.dumps({"text": "hi", "eps": "not-a-float"}).encode())
+        assert st == 400
+
+        # Empty German translation -> 400
+        st, _, _ = _req("/api/wmt14/translate", raw_body=json.dumps({"german": "   "}).encode())
+        assert st == 400
+
+        # Oversized Content-Length -> 413 (rejected before reading body)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.putrequest("POST", "/api/reconstruct")
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Content-Length", str(MAX_BODY_BYTES + 16))
+        conn.endheaders()
+        resp = conn.getresponse()
+        assert resp.status == 413
+        conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -1,0 +1,1556 @@
+"""Backend runtimes for the NCM Sparse Coding Interactive Playground.
+
+Consolidates all model loading and inference behind clean, thread-safe runtimes:
+- SmallCodecLabRuntime: shared 12-level Stage 1 + Stage 2 lab used by both
+  TinyStories (Tabs 1-3) and WMT14 domain-transfer (Tab 7 Part B).
+- XSumRuntime: Large XSum conditional summarization (Tab 5).
+- LargeTSRuntime: Large TinyStories 36M scale check (Tab 6).
+- WMT14OfficialRuntime: lazy-loaded 264M official NCM De->En translator +
+  live Tier-1 frozen-codebook OMP probe (Tab 7 Part A).
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+import json
+import math
+import os
+from pathlib import Path
+import pickle
+import threading
+import time
+from typing import Any
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from omegaconf import OmegaConf
+
+from models.common import Block, LayerNorm, precompute_rope_cos_sin
+from models.vqvae import VQVAE
+from tokenization.bpe_tokenizer import BPETokenizer
+
+ROOT = Path(__file__).resolve().parent.parent
+
+# Single process-wide lock for all MPS inference & global RNG operations.
+_MPS_LOCK = threading.Lock()
+
+try:
+    from rouge_score import rouge_scorer
+    from transformers import GPT2Model
+    from scripts.train_xsum import (
+        LEVELS as XSUM_LEVELS,
+        PAD_ID as XSUM_PAD_ID,
+        PREFIX_LEN as XSUM_PREFIX_LEN,
+        XSumNextConceptGenerator,
+        decode_summary_ids,
+        generate_summaries_batch,
+        get_tokenizer as get_xsum_tokenizer,
+        load_stage1_checkpoint as load_xsum_s1,
+        pick_device as pick_xsum_device,
+        text_health_metrics as xsum_text_health,
+    )
+    _XSUM_DEPS_OK = True
+except Exception:
+    _XSUM_DEPS_OK = False
+
+try:
+    from scripts.train_tinystories_large import (
+        LEVELS as TS_LARGE_LEVELS,
+        LargeTSNextConceptGenerator,
+        decode_story_ids as decode_ts_large_story,
+        generate_stories_batch as generate_ts_large_batch,
+        load_bpe_tokenizer as load_ts_large_bpe,
+        load_stage1_checkpoint as load_ts_large_s1,
+        pick_device as pick_ts_large_device,
+        story_health_metrics as ts_large_health,
+    )
+    _TS_LARGE_DEPS_OK = True
+except Exception:
+    _TS_LARGE_DEPS_OK = False
+
+try:
+    from models.next_concept import NextConceptTransformer
+    from tokenization.cholesky_omp import BatchedCholeskyOMP
+    from tokenization.vqvae_tokenizer import VQVAETokenizer
+    _WMT14_OFFICIAL_DEPS_OK = True
+except Exception:
+    _WMT14_OFFICIAL_DEPS_OK = False
+
+DEFAULT_SCRATCH = os.environ.get(
+    "NCM_DEMO_CKPT_DIR",
+    "/private/tmp/claude-501/-Users-skal-gskal-ncm/"
+    "9b759aad-6732-4095-83fd-bfbc04f72708/scratchpad",
+)
+
+CONTEXT_LEN = 128
+CODEBOOK_V = 512
+N_EMBD, N_HEAD, N_LAYER = 128, 4, 3
+
+# Consistent collapse thresholds aligned with RESULT2.md SS15 & Tab 6
+COLLAPSE_ENTROPY_MIN = 3.0
+COLLAPSE_WORD_REP_MAX = 0.35
+COLLAPSE_CHAR_REP_MAX = 0.15
+
+VARIANT_SPECS = [
+    {
+        "id": "baseline",
+        "label": "Baseline (EMA 0-11)",
+        "short": "Baseline EMA",
+        "kind": "rvq",
+        "color": "#38bdf8",
+        "stage1_ckpt": "phase1_train_baseline_ckpt.pt",
+        "stage2_ckpt": "phase2_train_baseline_gen_ckpt.pt",
+        "summary": "1-NN EMA codebook across all 12 levels (Stage 1: 87.38%, Gen. PPL: 1,119)",
+    },
+    {
+        "id": "track_d0",
+        "label": "Pure abs() OMP (0-11)",
+        "short": "Pure abs() OMP",
+        "kind": "omp",
+        "color": "#f87171",
+        "stage1_ckpt": "phase1_train_track_b_s1_k12_ckpt.pt",
+        "stage2_ckpt": "phase2_train_track_d0_gen_ckpt.pt",
+        "summary": "Unit-sphere abs() Cholesky-OMP s=1 on all 12 levels (Stage 1: 92.6%, Gen. PPL: 4,960)",
+    },
+    {
+        "id": "track_hybrid",
+        "label": "Hybrid abs() (EMA 0-7, OMP 8-11)",
+        "short": "Hybrid abs()",
+        "kind": "hybrid",
+        "color": "#fbbf24",
+        "stage1_ckpt": "phase1_train_track_hybrid_ckpt.pt",
+        "stage2_ckpt": "phase2_train_track_hybrid_gen_ckpt.pt",
+        "summary": "EMA 0-7 + abs() OMP 8-11 under fixed STE (Stage 1: 93.00%, Gen. PPL: 1,534)",
+    },
+    {
+        "id": "track_hybrid_signed",
+        "label": "Hybrid Signed (EMA 0-7, signed OMP 8-11)",
+        "short": "Hybrid Signed (Ours)",
+        "kind": "hybrid",
+        "color": "#34d399",
+        "stage1_ckpt": "phase1_train_track_hybrid_signed_ckpt.pt",
+        "stage2_ckpt": "phase2_train_track_hybrid_signed_gen_ckpt.pt",
+        "summary": "Strongest result: EMA 0-7 + signed=True OMP 8-11 (Stage 1: 92.96%, Gen. PPL: 1,123)",
+    },
+]
+
+# Verified benchmark table from RESULT2.md (SS1-SS18)
+RESULT_POINTS = [
+    {"id": "baseline_gen", "label": "Baseline (EMA)", "s1_acc": 87.38, "s2_acc": 36.8, "rel_mse": 0.674, "gen_ppl": 1119, "entropy": 4.109, "repeat": 16.0, "group": "baseline"},
+    {"id": "track_a_gen", "label": "Track A (ITAD)", "s1_acc": 88.00, "s2_acc": 36.7, "rel_mse": 0.611, "gen_ppl": 1153, "entropy": 4.111, "repeat": 17.0, "group": "itad"},
+    {"id": "control_a_gen", "label": "Control A (Grad. Euclid)", "s1_acc": 86.46, "s2_acc": 34.65, "rel_mse": 0.700, "gen_ppl": 1168, "entropy": 4.142, "repeat": 17.5, "group": "control"},
+    {"id": "track_d0_gen", "label": "Pure abs() OMP (s=1)", "s1_acc": 92.60, "s2_acc": 21.4, "rel_mse": 0.661, "gen_ppl": 4960, "entropy": 4.057, "repeat": 10.5, "group": "omp"},
+    {"id": "track_c1_gen", "label": "Pure abs() OMP (s=2)", "s1_acc": 95.97, "s2_acc": 13.8, "rel_mse": 0.668, "gen_ppl": 3940, "entropy": 3.721, "repeat": 17.5, "group": "omp"},
+    {"id": "track_c1_signed_gen", "label": "Signed OMP (s=2)", "s1_acc": 95.87, "s2_acc": 15.8, "rel_mse": 0.778, "gen_ppl": 3278, "entropy": 4.550, "repeat": 8.0, "group": "signed"},
+    {"id": "control_b0a_gen", "label": "Control B0a (Signed s=1)", "s1_acc": 92.76, "s2_acc": 20.5, "rel_mse": 0.770, "gen_ppl": 1697, "entropy": 4.355, "repeat": 4.1, "group": "signed"},
+    {"id": "control_b0b_gen", "label": "Control B0b (abs+margin)", "s1_acc": 92.58, "s2_acc": 18.7, "rel_mse": 0.736, "gen_ppl": 6082, "entropy": 3.843, "repeat": 7.1, "group": "omp"},
+    {"id": "track_hybrid_gen", "label": "Hybrid abs() (EMA+OMP)", "s1_acc": 93.00, "s2_acc": 26.9, "rel_mse": 0.737, "gen_ppl": 1534, "entropy": 4.194, "repeat": 18.5, "group": "hybrid"},
+    {"id": "track_hybrid_l11_gen", "label": "Hybrid L11 only", "s1_acc": 91.47, "s2_acc": 38.93, "rel_mse": 0.740, "gen_ppl": 1576, "entropy": 4.252, "repeat": 15.1, "group": "hybrid"},
+    {"id": "track_hybrid_signed_gen", "label": "Hybrid Signed (OURS)", "s1_acc": 92.96, "s2_acc": 28.3, "rel_mse": 0.699, "gen_ppl": 1123, "entropy": 4.153, "repeat": 15.0, "group": "ours"},
+    {"id": "track_d0_gen_corr", "label": "OMP + Corrupt (collapse)", "s1_acc": 92.60, "s2_acc": 21.4, "rel_mse": 0.678, "gen_ppl": 228, "entropy": 2.540, "repeat": 47.5, "group": "collapse"},
+    {"id": "track_c3_gen_corr", "label": "Coupled + Corrupt (collapse)", "s1_acc": 95.97, "s2_acc": 14.2, "rel_mse": 0.681, "gen_ppl": 455, "entropy": 2.740, "repeat": 50.5, "group": "collapse"},
+    {"id": "control_b0a_upred_gen", "label": "Signed + u_pred (collapse)", "s1_acc": 92.76, "s2_acc": 21.1, "rel_mse": 0.758, "gen_ppl": 386, "entropy": 2.717, "repeat": 41.6, "group": "collapse"},
+]
+
+# Verified 3-seed TinyStories replication from RESULT2.md SS20
+SEED_REPLICATION = [
+    {"variant": "baseline_gen (EMA)", "seed": 0, "s1_acc": 87.38, "s2_acc": 36.80, "rel_mse": 0.674, "gen_ppl": 1118.67, "entropy": 4.109, "repeat": None, "group": "baseline"},
+    {"variant": "baseline_gen (EMA)", "seed": 1, "s1_acc": 87.59, "s2_acc": 36.44, "rel_mse": 0.685, "gen_ppl": 1157.04, "entropy": 4.120, "repeat": 18.6, "group": "baseline"},
+    {"variant": "baseline_gen (EMA)", "seed": 2, "s1_acc": 87.50, "s2_acc": 36.04, "rel_mse": 0.686, "gen_ppl": 1130.07, "entropy": 4.124, "repeat": 18.5, "group": "baseline"},
+    {"variant": "track_hybrid_signed_gen (Ours)", "seed": 0, "s1_acc": 92.96, "s2_acc": 28.35, "rel_mse": 0.700, "gen_ppl": 1123.06, "entropy": 4.153, "repeat": 15.0, "group": "ours"},
+    {"variant": "track_hybrid_signed_gen (Ours)", "seed": 1, "s1_acc": 92.90, "s2_acc": 28.21, "rel_mse": 0.698, "gen_ppl": 1133.66, "entropy": 4.164, "repeat": 14.2, "group": "ours"},
+    {"variant": "track_hybrid_signed_gen (Ours)", "seed": 2, "s1_acc": 92.90, "s2_acc": 28.22, "rel_mse": 0.690, "gen_ppl": 1142.03, "entropy": 4.158, "repeat": 13.6, "group": "ours"},
+]
+
+# Single source of truth for WMT14 domain-transfer results (RESULT2.md SS15, SS19)
+WMT14_FULL_TABLE = [
+    {
+        "variant": "baseline_gen_wmt14 (EMA 0-11)",
+        "s1_acc": 59.22,
+        "s2_acc": 83.46,
+        "rel_mse": 0.511,
+        "flip": 2.24,
+        "gen_ppl": 4951,
+        "entropy": 4.077,
+        "word_rep": 5.6,
+        "char_rep": None,
+        "note": "Healthy baseline",
+        "group": "baseline",
+    },
+    {
+        "variant": "track_d0_gen_wmt14 (Pure abs() OMP 0-11)",
+        "s1_acc": 68.06,
+        "s2_acc": 76.84,
+        "rel_mse": 0.188,
+        "flip": 13.50,
+        "gen_ppl": 5.95,
+        "entropy": 1.003,
+        "word_rep": 42.9,
+        "char_rep": None,
+        "note": "Severe collapse (6x flip rate)",
+        "group": "collapse",
+    },
+    {
+        "variant": "control_b0a_wmt14_gen (Signed all-OMP 0-11)",
+        "s1_acc": 67.77,
+        "s2_acc": 78.36,
+        "rel_mse": 0.385,
+        "flip": None,
+        "gen_ppl": 1158,
+        "entropy": 3.627,
+        "word_rep": 4.0,
+        "char_rep": 27.5,
+        "note": "Punctuation collapse (SS15)",
+        "group": "collapse",
+    },
+    {
+        "variant": "track_hybrid_gen_wmt14 (EMA 0-7, abs OMP 8-11)",
+        "s1_acc": 69.49,
+        "s2_acc": 77.07,
+        "rel_mse": 0.541,
+        "flip": 6.47,
+        "gen_ppl": 7758,
+        "entropy": 4.198,
+        "word_rep": 13.5,
+        "char_rep": 6.7,
+        "note": "Prevents char-collapse",
+        "group": "hybrid",
+    },
+    {
+        "variant": "track_hybrid_signed_gen_wmt14 (EMA 0-7, signed OMP 8-11)",
+        "s1_acc": 68.69,
+        "s2_acc": 78.08,
+        "rel_mse": 0.544,
+        "flip": None,
+        "gen_ppl": 8281,
+        "entropy": 4.346,
+        "word_rep": 11.3,
+        "char_rep": 5.7,
+        "note": "No char-collapse; +6.7% vs abs()",
+        "group": "warn",
+    },
+]
+
+WMT14_DOMAIN_SPECS = [
+    {
+        "id": "baseline",
+        "label": "WMT14 Baseline (EMA 0-11)",
+        "short": "Baseline EMA",
+        "kind": "rvq",
+        "color": "#38bdf8",
+        "stage1_ckpt": "phase1_train_baseline_wmt14_ckpt.pt",
+        "stage2_ckpt": "phase2_train_baseline_gen_wmt14_ckpt.pt",
+        "summary": "1-NN EMA across all 12 levels (S1: 59.2%, Flip@0.05: 2.2%, Gen. PPL: 4,951)",
+    },
+    {
+        "id": "track_d0",
+        "label": "WMT14 Pure abs() OMP (0-11)",
+        "short": "Pure abs() OMP",
+        "kind": "omp",
+        "color": "#f87171",
+        "stage1_ckpt": "phase1_train_track_b_s1_k12_wmt14_ckpt.pt",
+        "stage2_ckpt": "phase2_train_track_d0_gen_wmt14_ckpt.pt",
+        "summary": "All-OMP s=1 abs() (S1: 68.1%, Flip@0.05: 13.5%, Gen. PPL: 5.95 — severe collapse)",
+    },
+    {
+        "id": "track_hybrid",
+        "label": "WMT14 Hybrid abs() (EMA 0-7, OMP 8-11)",
+        "short": "Hybrid abs()",
+        "kind": "hybrid",
+        "color": "#fbbf24",
+        "stage1_ckpt": "phase1_train_track_hybrid_wmt14_ckpt.pt",
+        "stage2_ckpt": "phase2_train_track_hybrid_gen_wmt14_ckpt.pt",
+        "summary": "EMA 0-7 + abs() OMP 8-11 (S1: 69.5%, Flip@0.05: 6.5%, Gen. PPL: 7,758, no char-collapse)",
+    },
+    {
+        "id": "track_hybrid_signed",
+        "label": "WMT14 Hybrid Signed (EMA 0-7, signed OMP 8-11)",
+        "short": "Hybrid Signed",
+        "kind": "hybrid",
+        "color": "#34d399",
+        "stage1_ckpt": "phase1_train_track_hybrid_signed_wmt14_ckpt.pt",
+        "stage2_ckpt": "phase2_train_track_hybrid_signed_gen_wmt14_ckpt.pt",
+        "summary": "EMA 0-7 + signed OMP 8-11 (S1: 68.7%, Gen. PPL: 8,281, H=4.35, char-rep 5.7%)",
+    },
+]
+
+XSUM_VARIANT_SPECS = [
+    {
+        "id": "baseline",
+        "s1_file": "stage1_baseline.pt",
+        "s2_file": "stage2_baseline.pt",
+        "s1_metrics_file": "stage1_baseline_metrics.json",
+        "s2_results_file": "stage2_baseline_results.json",
+        "label": "XSum Baseline (EMA 0-8)",
+        "short": "Baseline EMA",
+        "color": "#38bdf8",
+        "description": "All 9 levels EMA RVQ (33.8M S1 + 18.1M S2 + frozen GPT-2 124M)",
+    },
+    {
+        "id": "hybrid_signed",
+        "s1_file": "stage1_hybrid_signed.pt",
+        "s2_file": "stage2_hybrid_signed.pt",
+        "s1_metrics_file": "stage1_hybrid_signed_metrics.json",
+        "s2_results_file": "stage2_hybrid_signed_results.json",
+        "label": "XSum Hybrid Signed v1 (old STE)",
+        "short": "Hybrid Signed v1",
+        "color": "#fbbf24",
+        "description": "6 EMA + 3 signed-OMP s=1 (old per-level STE: 79.2% S1, 15.27 greedy R1, 6.3% rep)",
+    },
+    {
+        "id": "hybrid_signed_v4",
+        "s1_file": "stage1_hybrid_signed_v4.pt",
+        "s2_file": "stage2_hybrid_signed_v4.pt",
+        "s1_metrics_file": "stage1_hybrid_signed_v4_metrics.json",
+        "s2_results_file": "stage2_hybrid_signed_v4_results.json",
+        "label": "XSum Hybrid Signed v4 (clean_ste=True, Ours)",
+        "short": "Hybrid Signed v4 (clean_ste)",
+        "color": "#34d399",
+        "description": "6 EMA + 3 signed-OMP s=1 with clean_ste=True: 93.1% S1 (+2.1pp), best T=0.7 ROUGE (14.17/1.25/11.15)",
+    },
+]
+
+TS_LARGE_VARIANT_SPECS = [
+    {
+        "id": "baseline",
+        "label": "Large TinyStories Baseline (12 EMA)",
+        "short": "Baseline EMA",
+        "color": "#38bdf8",
+        "description": "16.0M S1 + 20.2M S2, 200k stories: 99.68% S1, 258.6 PPL @ T=1.0, 124.9 @ T=0.85",
+    },
+    {
+        "id": "hybrid_signed",
+        "label": "Large TinyStories Hybrid Signed (clean_ste=True)",
+        "short": "Hybrid Signed (clean_ste)",
+        "color": "#34d399",
+        "description": "16.0M S1 + 20.2M S2, 8 EMA + 4 signed-OMP: 99.93% S1 (4.6x lower MSE), 343.0 PPL @ T=1.0",
+    },
+]
+
+
+class _Cfg:
+    def __init__(self, **kw: Any):
+        self.__dict__.update(kw)
+
+
+class _BaseToyGenerator(nn.Module):
+    """Shared block-diagonal RoPE transformer backbone for 12-level Stage 2 generators."""
+
+    def __init__(self, vqvae_embed_dim: int, levels: list[int], sparsity: int, V: int):
+        super().__init__()
+        self.levels = levels
+        self.sparsity = sparsity
+        self.V = V
+        n_levels = len(levels)
+
+        cfg = _Cfg(n_embd=N_EMBD, n_head=N_HEAD, bias=True, dropout=0.0, use_qk_norm=True)
+        self.wte = nn.Linear(vqvae_embed_dim, N_EMBD, bias=True)
+        self.blocks = nn.ModuleList([Block(cfg) for _ in range(N_LAYER)])
+        self.ln_f = LayerNorm(N_EMBD, bias=True)
+        self.wle = nn.Embedding(n_levels, N_EMBD)
+
+        head_dim = N_EMBD // N_HEAD
+        pos_full = torch.cat(
+            [torch.zeros(1, dtype=torch.long)]
+            + [torch.arange(l, dtype=torch.long) for l in levels]
+        )
+        cos_full, sin_full = precompute_rope_cos_sin(pos_full, head_dim, 100000)
+        self.register_buffer("rope_cos", cos_full, persistent=False)
+        self.register_buffer("rope_sin", sin_full, persistent=False)
+
+        level_id_target = torch.cat(
+            [torch.full((l,), i, dtype=torch.long) for i, l in enumerate(levels)]
+        )
+        level_id_full = torch.cat([torch.full((1,), -1, dtype=torch.long), level_id_target])
+        same_level = level_id_full[:, None] == level_id_full[None, :]
+        is_prefix_col = level_id_full == -1
+        can_attend = same_level | is_prefix_col[None, :]
+        attn_mask = torch.where(can_attend, torch.zeros(()), torch.full((), float("-inf")))
+        self.register_buffer("attn_mask", attn_mask.view(1, 1, *attn_mask.shape), persistent=False)
+        self.register_buffer("level_id_target", level_id_target, persistent=False)
+
+        self.l0_query = nn.Parameter(torch.zeros(1, levels[0], vqvae_embed_dim))
+
+    def forward_partial(self, x_target_so_far: torch.Tensor, prefix: torch.Tensor) -> torch.Tensor:
+        t_partial = x_target_so_far.shape[1]
+        mask = self.attn_mask[:, :, : t_partial + 1, : t_partial + 1]
+        cos, sin = self.rope_cos[: t_partial + 1], self.rope_sin[: t_partial + 1]
+        h_target = self.wte(x_target_so_far) + self.wle(self.level_id_target[:t_partial])
+        h_prefix = self.wte(prefix)
+        h = torch.cat([h_prefix, h_target], dim=1)
+        for block in self.blocks:
+            h = block(h, attn_mask=mask, rope_cos_sin=(cos, sin))
+        return self.ln_f(h)[:, 1:, :]
+
+
+class MinimalGenerator(_BaseToyGenerator):
+    def __init__(self, vqvae_embed_dim: int, levels: list[int], is_idx: bool, sparsity: int, V: int):
+        super().__init__(vqvae_embed_dim, levels, sparsity, V)
+        self.is_idx = is_idx
+        if is_idx:
+            self.heads = nn.ModuleList([nn.Linear(N_EMBD, V) for _ in levels])
+        else:
+            self.support_heads = nn.ModuleList(
+                [nn.ModuleList([nn.Linear(N_EMBD, V) for _ in range(sparsity)]) for _ in levels]
+            )
+            self.alpha_heads = nn.ModuleList([nn.Linear(N_EMBD, sparsity) for _ in levels])
+
+
+class HybridGenerator(_BaseToyGenerator):
+    def __init__(self, vqvae_embed_dim: int, levels: list[int], level_kinds: list[str], sparsity: int, V: int):
+        super().__init__(vqvae_embed_dim, levels, sparsity, V)
+        self.level_kinds = level_kinds
+        self.heads = nn.ModuleList()
+        self.support_heads = nn.ModuleList()
+        self.alpha_heads = nn.ModuleList()
+        for kind in level_kinds:
+            if kind == "ema":
+                self.heads.append(nn.Linear(N_EMBD, V))
+                self.support_heads.append(None)
+                self.alpha_heads.append(None)
+            else:
+                self.heads.append(None)
+                self.support_heads.append(nn.ModuleList([nn.Linear(N_EMBD, V) for _ in range(sparsity)]))
+                self.alpha_heads.append(nn.Linear(N_EMBD, sparsity))
+
+
+def _sample_from_logits(logits: torch.Tensor, temperature: float, gen_rng: torch.Generator) -> torch.Tensor:
+    if temperature <= 0.0:
+        return logits.argmax(-1)
+    probs = F.softmax(logits / temperature, dim=-1)
+    orig_shape = probs.shape[:-1]
+    flat = probs.reshape(-1, probs.shape[-1])
+    idx = torch.multinomial(flat, 1, generator=gen_rng).squeeze(-1)
+    return idx.reshape(orig_shape)
+
+
+def _text_metrics(
+    text: str,
+    token_ids: list[int],
+    special_ids: set[int] | None = None,
+) -> dict[str, Any]:
+    """Compute unigram token entropy, adjacent word-repeat %, and non-whitespace char-repeat %."""
+    skip = {0, 1} if special_ids is None else special_ids
+    clean_ids = [t for t in token_ids if t not in skip]
+    if clean_ids:
+        counts = Counter(clean_ids)
+        n = len(clean_ids)
+        entropy = -sum((c / n) * math.log(c / n) for c in counts.values())
+    else:
+        entropy = 0.0
+
+    words = text.split()
+    if len(words) >= 2:
+        word_rep = sum(1 for a, b in zip(words, words[1:]) if a == b) / (len(words) - 1)
+    else:
+        word_rep = 0.0
+
+    # Match RESULT2.md SS15 / diag_wmt14_charrepeat.py: non-whitespace adjacent char repeats.
+    chars = [c for c in text if not c.isspace()]
+    if len(chars) >= 2:
+        char_rep = sum(1 for a, b in zip(chars, chars[1:]) if a == b) / (len(chars) - 1)
+    else:
+        char_rep = 0.0
+
+    collapsed = (
+        entropy < COLLAPSE_ENTROPY_MIN
+        or word_rep > COLLAPSE_WORD_REP_MAX
+        or char_rep > COLLAPSE_CHAR_REP_MAX
+    )
+    return {
+        "entropy": round(entropy, 3),
+        "word_repeat_pct": round(word_rep * 100.0, 1),
+        "char_repeat_pct": round(char_rep * 100.0, 1),
+        "status": "collapse" if collapsed else "healthy",
+    }
+
+
+def _sentence_bleu4(reference: str, hypothesis: str) -> float:
+    """Smoothed sentence-level BLEU-4 (0..100) using Chen & Cherry (+1) smoothing."""
+    ref_toks = reference.strip().split()
+    hyp_toks = hypothesis.strip().split()
+    if not ref_toks or not hyp_toks:
+        return 0.0
+    bp = 1.0 if len(hyp_toks) >= len(ref_toks) else math.exp(1.0 - len(ref_toks) / len(hyp_toks))
+    log_p = 0.0
+    for n in range(1, 5):
+        ref_ng = Counter(tuple(ref_toks[i : i + n]) for i in range(max(0, len(ref_toks) - n + 1)))
+        hyp_ng = Counter(tuple(hyp_toks[i : i + n]) for i in range(max(0, len(hyp_toks) - n + 1)))
+        total = sum(hyp_ng.values())
+        matches = sum(min(c, ref_ng[g]) for g, c in hyp_ng.items())
+        if n == 1:
+            p = matches / total if total > 0 else 0.0
+            if p == 0.0:
+                return 0.0
+        else:
+            p = (matches + 1.0) / (total + 1.0)
+        log_p += 0.25 * math.log(p)
+    return round(bp * math.exp(log_p) * 100.0, 2)
+
+
+class SmallCodecLabRuntime:
+    """Reusable CPU runtime for 12-level Stage 1 + Stage 2 codec experiments.
+
+    Used identically by both the TinyStories toy lab (Tabs 1-3) and the WMT14
+    native-vocab domain-transfer lab (Tab 7 Part B). Degrades gracefully
+    (`available=False`) if checkpoints or tokenizer files are missing.
+    """
+
+    def __init__(
+        self,
+        tok_dir: Path,
+        ckpt_dir: Path,
+        specs: list[dict[str, Any]],
+        presets: list[dict[str, Any]],
+    ):
+        self.tok_dir = tok_dir
+        self.ckpt_dir = ckpt_dir
+        self.specs = specs
+        self.presets = presets
+        self.available = False
+        self.pre_tok: BPETokenizer | None = None
+        self.special_ids: set[int] = {0, 1}
+        self.models: dict[str, dict[str, Any]] = {}
+        self.active_specs: list[dict[str, Any]] = []
+
+        tok_cfg_path = tok_dir / "config.yaml"
+        if tok_cfg_path.exists():
+            try:
+                cfg = OmegaConf.load(tok_cfg_path).tokenizer.pre_tokenizer
+                cfg.vocab_file_path = str(tok_dir / cfg.vocab_file_path)
+                cfg.merges_file_path = str(tok_dir / cfg.merges_file_path)
+                self.pre_tok = BPETokenizer.from_config(cfg)
+                self.special_ids = {
+                    i for i in (self.pre_tok.eos_token_id, self.pre_tok.pad_token_id) if i is not None
+                }
+            except Exception:
+                self.pre_tok = None
+
+        if self.pre_tok is None:
+            return
+
+        for spec in specs:
+            s1_path = ckpt_dir / spec["stage1_ckpt"]
+            s2_path = ckpt_dir / spec["stage2_ckpt"]
+            if not s1_path.exists() or not s2_path.exists():
+                continue
+
+            ckpt = torch.load(s1_path, map_location="cpu", weights_only=False)
+            s1 = VQVAE(
+                **ckpt["common"],
+                vqvae_vocab_size=ckpt["vqvae_vocab_size"],
+                vector_quantizer_config=OmegaConf.create(ckpt["vq_cfg"]),
+            )
+            missing, unexpected = s1.load_state_dict(ckpt["state_dict"], strict=False)
+            bad = [k for k in missing + unexpected if not k.endswith("ema_usage")]
+            if bad:
+                continue
+            s1.eval()
+            for p in s1.parameters():
+                p.requires_grad_(False)
+
+            levels = list(s1.vq.levels)
+            if spec["kind"] == "hybrid":
+                s2 = HybridGenerator(s1.embed_dim, levels, list(s1.vq.kinds), sparsity=1, V=CODEBOOK_V)
+            else:
+                s2 = MinimalGenerator(s1.embed_dim, levels, is_idx=(spec["kind"] == "rvq"), sparsity=1, V=CODEBOOK_V)
+            s2_state = torch.load(s2_path, map_location="cpu", weights_only=True)
+            s2.load_state_dict(s2_state)
+            s2.eval()
+            for p in s2.parameters():
+                p.requires_grad_(False)
+
+            self.models[spec["id"]] = {
+                "spec": spec,
+                "s1": s1,
+                "s2": s2,
+                "levels": levels,
+            }
+            self.active_specs.append(spec)
+
+        self.available = len(self.active_specs) > 0
+
+    def _encode_text(self, text: str) -> tuple[torch.Tensor, int]:
+        assert self.pre_tok is not None
+        raw_ids = self.pre_tok.encode(text)[:CONTEXT_LEN]
+        real_len = len(raw_ids)
+        padded = raw_ids + [self.pre_tok.pad_token_id] * (CONTEXT_LEN - real_len)
+        return torch.tensor([padded], dtype=torch.long), real_len
+
+    def _token_pieces(self, ids: list[int]) -> list[str]:
+        assert self.pre_tok is not None
+        return [self.pre_tok.decode([t], skip_special_tokens=False) for t in ids]
+
+    @torch.no_grad()
+    def _quantize_single_level(
+        self,
+        model_entry: dict[str, Any],
+        z_rest: torch.Tensor,
+        z_hat_prev: torch.Tensor,
+        i: int,
+    ) -> tuple[torch.Tensor, list[int], str]:
+        s1 = model_entry["s1"]
+        vq = s1.vq
+        kind = model_entry["spec"]["kind"]
+        levels = model_entry["levels"]
+        level = levels[i]
+        L = levels[-1]
+        num_levels = len(levels)
+
+        if kind == "rvq":
+            flat_in = vq._down_for_quant(z_rest, i, level) if i != num_levels - 1 else z_rest
+            cond = vq._align_cond(z_hat_prev, i, level)
+            flat_in = vq._itad_forward(flat_in, cond, i)
+            emb_i = vq.embeddings[i]
+            idx = torch.argmin(vq._distances(flat_in.reshape(-1, s1.embed_dim), emb_i.weight), dim=1).view(1, level)
+            q_blc = vq._itad_inverse(emb_i(idx), cond, i)
+            quantized = vq._up_to_full(q_blc, i, L) if i != num_levels - 1 else q_blc
+            quantized = vq._apply_quant_resi(quantized, i)
+            return quantized, idx[0].tolist(), "ema"
+        if kind == "omp":
+            flat_in = vq._downsample(z_rest, level) if i != num_levels - 1 else z_rest
+            u_hat, support, _ = vq.quantizers[i](flat_in)
+            quantized = vq._upsample(u_hat, L) if i != num_levels - 1 else u_hat
+            quantized = vq._apply_quant_resi(quantized, i)
+            return quantized, support[0, :, 0].tolist(), "omp"
+
+        flat_in = vq._downsample(z_rest, level) if i != num_levels - 1 else z_rest
+        unit = vq.units[i]
+        if vq.kinds[i] == "ema":
+            q_blc, idx = unit(flat_in, training=False)
+            codes = idx[0].tolist()
+            lvl_kind = "ema"
+        else:
+            q_blc, support, _ = unit(flat_in)
+            codes = support[0, :, 0].tolist()
+            lvl_kind = "omp-signed" if unit.signed else "omp"
+        quantized = vq._upsample(q_blc, L) if i != num_levels - 1 else q_blc
+        quantized = vq._apply_quant_resi(quantized, i)
+        return quantized, codes, lvl_kind
+
+    @torch.no_grad()
+    def _encode_level_by_level(self, model_entry: dict[str, Any], z: torch.Tensor):
+        z_rest = z.float().clone()
+        z_hat = torch.zeros_like(z_rest)
+        codes_per_level: list[list[int]] = []
+        z_hats: list[torch.Tensor] = []
+        z_rests: list[torch.Tensor] = []
+        level_kinds: list[str] = []
+
+        for i in range(len(model_entry["levels"])):
+            z_rests.append(z_rest.clone())
+            quantized, codes, lvl_kind = self._quantize_single_level(model_entry, z_rest, z_hat, i)
+            codes_per_level.append(codes)
+            level_kinds.append(lvl_kind)
+            z_hat = z_hat + quantized
+            z_rest = z_rest - quantized
+            z_hats.append(z_hat.clone())
+
+        return codes_per_level, z_hats, z_rests, level_kinds
+
+    @torch.no_grad()
+    def reconstruct(self, text: str) -> dict[str, Any]:
+        if not self.available or self.pre_tok is None:
+            raise RuntimeError(f"Checkpoints are not loaded from {self.ckpt_dir}.")
+        t0 = time.perf_counter()
+        x, real_len = self._encode_text(text)
+        target_ids = x[0, :real_len].tolist()
+        target_pieces = self._token_pieces(target_ids)
+
+        variants_out = []
+        for spec in self.active_specs:
+            entry = self.models[spec["id"]]
+            s1 = entry["s1"]
+            z = s1.encode_z(x)
+            sig_power = float(z.pow(2).mean().item()) + 1e-12
+            _, z_hats, _, level_kinds = self._encode_level_by_level(entry, z)
+
+            trajectory = []
+            for lvl_idx, zh in enumerate(z_hats):
+                pred_ids = s1.decoder(zh).argmax(-1)[0, :real_len].tolist()
+                matches = [a == b for a, b in zip(target_ids, pred_ids)]
+                acc = sum(matches) / max(real_len, 1) if real_len > 0 else 0.0
+                rel_mse = float((zh - z).pow(2).mean().item() / sig_power)
+                trajectory.append({
+                    "level": lvl_idx,
+                    "size": entry["levels"][lvl_idx],
+                    "kind": level_kinds[lvl_idx],
+                    "acc": round(acc * 100.0, 2),
+                    "rel_mse": round(rel_mse, 4),
+                    "text": self.pre_tok.decode(pred_ids, skip_special_tokens=True),
+                    "pieces": self._token_pieces(pred_ids),
+                    "matches": matches,
+                })
+
+            final = trajectory[-1]
+            variants_out.append({
+                "id": spec["id"],
+                "label": spec["label"],
+                "short": spec["short"],
+                "color": spec["color"],
+                "levels": entry["levels"],
+                "final_acc": final["acc"],
+                "final_rel_mse": final["rel_mse"],
+                "trajectory": trajectory,
+            })
+
+        return {
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "n_tokens": real_len,
+            "target_text": self.pre_tok.decode(target_ids, skip_special_tokens=True),
+            "target_pieces": target_pieces,
+            "variants": variants_out,
+        }
+
+    @torch.no_grad()
+    def perturb(self, text: str, eps: float, seed: int, mode: str) -> dict[str, Any]:
+        if not self.available or self.pre_tok is None:
+            raise RuntimeError(f"Checkpoints are not loaded from {self.ckpt_dir}.")
+        t0 = time.perf_counter()
+        x, real_len = self._encode_text(text)
+        target_ids = x[0, :real_len].tolist()
+        eps = float(max(0.0, min(eps, 0.5)))
+        mode = "isolated" if mode == "isolated" else "cascaded"
+
+        variants_out = []
+        for spec in self.active_specs:
+            entry = self.models[spec["id"]]
+            s1 = entry["s1"]
+            levels = entry["levels"]
+            z = s1.encode_z(x)
+            z_std = float(z.std().item())
+
+            clean_codes, clean_zhats, clean_zrests, level_kinds = self._encode_level_by_level(entry, z)
+
+            rng = torch.Generator().manual_seed(int(seed))
+            noise = torch.randn(z.shape, generator=rng, dtype=z.dtype) * (eps * z_std)
+
+            if mode == "cascaded":
+                noisy_codes, noisy_zhats, _, _ = self._encode_level_by_level(entry, z + noise)
+                final_noisy_zhat = noisy_zhats[-1]
+            else:
+                # Perturb each level's clean residual independently and accumulate the
+                # resulting isolated quantized contributions into final_noisy_zhat.
+                noisy_codes = []
+                final_noisy_zhat = torch.zeros_like(clean_zhats[-1])
+                for i in range(len(levels)):
+                    zr = clean_zrests[i]
+                    zr_std = float(zr.std().item())
+                    n_i = torch.randn(zr.shape, generator=rng, dtype=zr.dtype) * (eps * zr_std)
+                    z_hat_prev = clean_zhats[i - 1] if i > 0 else torch.zeros_like(zr)
+                    quant_noisy, codes_noisy, _ = self._quantize_single_level(entry, zr + n_i, z_hat_prev, i)
+                    noisy_codes.append(codes_noisy)
+                    final_noisy_zhat = final_noisy_zhat + quant_noisy
+
+            per_level_flips = []
+            flip_rates = []
+            for c_clean, c_noisy in zip(clean_codes, noisy_codes):
+                flips = [1 if a != b else 0 for a, b in zip(c_clean, c_noisy)]
+                per_level_flips.append(flips)
+                flip_rates.append(round(sum(flips) / max(len(flips), 1) * 100.0, 1))
+
+            clean_pred = s1.decoder(clean_zhats[-1]).argmax(-1)[0, :real_len].tolist()
+            noisy_pred = s1.decoder(final_noisy_zhat).argmax(-1)[0, :real_len].tolist()
+            clean_acc = sum(a == b for a, b in zip(target_ids, clean_pred)) / max(real_len, 1) if real_len > 0 else 0.0
+            noisy_acc = sum(a == b for a, b in zip(target_ids, noisy_pred)) / max(real_len, 1) if real_len > 0 else 0.0
+
+            variants_out.append({
+                "id": spec["id"],
+                "label": spec["label"],
+                "short": spec["short"],
+                "color": spec["color"],
+                "levels": levels,
+                "level_kinds": level_kinds,
+                "mean_flip_pct": round(sum(flip_rates) / len(flip_rates), 1),
+                "flip_rates": flip_rates,
+                "flip_grid": per_level_flips,
+                "clean_acc": round(clean_acc * 100.0, 1),
+                "noisy_acc": round(noisy_acc * 100.0, 1),
+                "noisy_text": self.pre_tok.decode(noisy_pred, skip_special_tokens=True),
+            })
+
+        return {
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "eps": eps,
+            "mode": mode,
+            "variants": variants_out,
+        }
+
+    @torch.no_grad()
+    def generate(self, seed: int, temperature: float) -> dict[str, Any]:
+        if not self.available or self.pre_tok is None:
+            raise RuntimeError(f"Checkpoints are not loaded from {self.ckpt_dir}.")
+        t0 = time.perf_counter()
+        temperature = float(max(0.0, min(temperature, 2.0)))
+
+        variants_out = []
+        for spec in self.active_specs:
+            entry = self.models[spec["id"]]
+            s1 = entry["s1"]
+            s2 = entry["s2"]
+            vq = s1.vq
+            kind = spec["kind"]
+            levels = entry["levels"]
+            L = levels[-1]
+
+            gen_rng = torch.Generator().manual_seed(int(seed))
+            prefix_id = torch.full((1, 1), self.pre_tok.pad_token_id, dtype=torch.long)
+            prefix = s1.encoder.wte(prefix_id).detach()
+            z_hat = torch.zeros(1, L, s1.embed_dim)
+            x_so_far = s2.l0_query.clone()
+
+            level_texts = []
+            level_kinds = []
+            final_ids: list[int] = []
+            for level_idx, level in enumerate(levels):
+                h = s2.forward_partial(x_so_far, prefix)
+                h_level = h[:, -level:, :]
+
+                if kind == "rvq":
+                    idx_level = _sample_from_logits(s2.heads[level_idx](h_level), temperature, gen_rng)
+                    z_q_level = vq.embeddings[level_idx](idx_level)
+                    cond = vq._align_cond(z_hat, level_idx, level)
+                    z_q_level = vq._itad_inverse(z_q_level, cond, level_idx)
+                    quantized = vq._up_to_full(z_q_level, level_idx, L) if level_idx != len(levels) - 1 else z_q_level
+                    quantized = vq._apply_quant_resi(quantized, level_idx)
+                    level_kinds.append("ema")
+                elif kind == "omp":
+                    D = F.normalize(vq.quantizers[level_idx].dictionary, p=2, dim=-1)
+                    alpha_pred = s2.alpha_heads[level_idx](h_level)
+                    support_logits = torch.stack(
+                        [head(h_level) for head in s2.support_heads[level_idx]], dim=2
+                    )
+                    support_pred = _sample_from_logits(support_logits, temperature, gen_rng)
+                    u_hat = (alpha_pred.unsqueeze(-1) * D[support_pred]).sum(dim=2)
+                    quantized = vq._upsample(u_hat, L) if level_idx != len(levels) - 1 else u_hat
+                    quantized = vq._apply_quant_resi(quantized, level_idx)
+                    level_kinds.append("omp")
+                else:
+                    unit = vq.units[level_idx]
+                    if vq.kinds[level_idx] == "ema":
+                        idx_level = _sample_from_logits(s2.heads[level_idx](h_level), temperature, gen_rng)
+                        z_q_level = unit.embedding(idx_level)
+                        level_kinds.append("ema")
+                    else:
+                        D = F.normalize(unit.dictionary, p=2, dim=-1)
+                        alpha_pred = s2.alpha_heads[level_idx](h_level)
+                        support_logits = torch.stack(
+                            [head(h_level) for head in s2.support_heads[level_idx]], dim=2
+                        )
+                        support_pred = _sample_from_logits(support_logits, temperature, gen_rng)
+                        z_q_level = (alpha_pred.unsqueeze(-1) * D[support_pred]).sum(dim=2)
+                        level_kinds.append("omp-signed" if unit.signed else "omp")
+                    quantized = vq._upsample(z_q_level, L) if level_idx != len(levels) - 1 else z_q_level
+                    quantized = vq._apply_quant_resi(quantized, level_idx)
+
+                z_hat = z_hat + quantized
+                if level_idx + 1 < len(levels):
+                    nxt = F.interpolate(
+                        z_hat.transpose(-1, -2), size=(levels[level_idx + 1],), mode="area"
+                    ).transpose(-1, -2)
+                    x_so_far = torch.cat([x_so_far, nxt], dim=1)
+
+                tok_ids = s1.decoder(z_hat).argmax(-1)[0].tolist()
+                level_texts.append(self.pre_tok.decode(tok_ids, skip_special_tokens=True))
+                final_ids = tok_ids
+
+            final_text = level_texts[-1]
+            variants_out.append({
+                "id": spec["id"],
+                "label": spec["label"],
+                "short": spec["short"],
+                "color": spec["color"],
+                "levels": levels,
+                "level_kinds": level_kinds,
+                "level_texts": level_texts,
+                "text": final_text,
+                "metrics": _text_metrics(final_text, final_ids, special_ids=self.special_ids),
+            })
+
+        return {
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "seed": int(seed),
+            "temperature": temperature,
+            "variants": variants_out,
+        }
+
+
+class DemoRuntime(SmallCodecLabRuntime):
+    """TinyStories 4-model toy lab (Tabs 1-4)."""
+
+    def __init__(self, ckpt_dir: Path):
+        presets = self._load_presets(ckpt_dir)
+        super().__init__(ROOT / "artifacts" / "tinystories", ckpt_dir, VARIANT_SPECS, presets)
+        self.flip_data = self._load_flip_json(ckpt_dir)
+
+    @staticmethod
+    def _load_presets(ckpt_dir: Path) -> list[dict[str, str]]:
+        presets: list[dict[str, str]] = []
+        val_path = ckpt_dir / "ts_val_0.json"
+        if val_path.exists():
+            try:
+                rows = json.loads(val_path.read_text()).get("rows", [])
+                for i in [0, 3, 7, 12, 19, 25]:
+                    if i < len(rows):
+                        txt = rows[i]["row"]["text"].strip().replace("\n", " ")
+                        presets.append({"title": f"TinyStories Val #{i}", "text": txt[:520]})
+            except Exception:
+                pass
+        if not presets:
+            presets.append({
+                "title": "Sample Story",
+                "text": (
+                    "Once upon a time, there was a little girl named Lily who loved to play "
+                    "in the garden. One sunny morning she found a tiny blue bird sitting on "
+                    "the wooden fence."
+                ),
+            })
+        return presets
+
+    @staticmethod
+    def _load_flip_json(ckpt_dir: Path) -> dict[str, Any] | None:
+        p = ckpt_dir / "diag_flip_hybrid_signed_results.json"
+        if p.exists():
+            try:
+                return json.loads(p.read_text())
+            except Exception:
+                return None
+        return None
+
+    def metadata(self) -> dict[str, Any]:
+        return {
+            "available": self.available,
+            "variants": self.active_specs,
+            "presets": self.presets,
+            "results": RESULT_POINTS,
+            "seed_replication": SEED_REPLICATION,
+            "wmt14_results": WMT14_FULL_TABLE,
+            "flip_data": self.flip_data,
+        }
+
+
+class XSumRuntime:
+    """Thread-safe runtime for Large XSum conditional summarization (Tab 5)."""
+
+    def __init__(self, xsum_dir: Path):
+        self.xsum_dir = xsum_dir
+        self.available = False
+        self.device_name = "cpu"
+        self.variants: dict[str, dict[str, Any]] = {}
+        self.presets: list[dict[str, Any]] = []
+        self.benchmarks: dict[str, Any] = {}
+        self.active_specs: list[dict[str, Any]] = []
+
+        if not _XSUM_DEPS_OK:
+            return
+
+        available_specs = [
+            spec for spec in XSUM_VARIANT_SPECS
+            if (xsum_dir / spec["s1_file"]).exists() and (xsum_dir / spec["s2_file"]).exists()
+        ]
+        if not available_specs:
+            return
+        self.active_specs = available_specs
+
+        self.device = pick_xsum_device()
+        self.device_name = str(self.device)
+        self.tok = get_xsum_tokenizer()
+        self.scorer = rouge_scorer.RougeScorer(["rouge1", "rouge2", "rougeL"], use_stemmer=True)
+        self.gpt2 = GPT2Model.from_pretrained("gpt2", local_files_only=True).to(self.device).eval()
+        for p in self.gpt2.parameters():
+            p.requires_grad_(False)
+
+        for spec in self.active_specs:
+            vid = spec["id"]
+            s1, _ = load_xsum_s1(str(xsum_dir / spec["s1_file"]), self.device)
+            s2_ckpt = torch.load(xsum_dir / spec["s2_file"], map_location="cpu", weights_only=False)
+            gen = XSumNextConceptGenerator(
+                vqvae_embed_dim=s2_ckpt["vqvae_embed_dim"],
+                levels=s2_ckpt["levels"],
+                level_kinds=s2_ckpt["level_kinds"],
+                codebook_v=s2_ckpt["codebook_v"],
+                prefix_len=s2_ckpt["prefix_len"],
+                n_embd=s2_ckpt["n_embd"],
+                n_layer=s2_ckpt["n_layer"],
+                n_head=s2_ckpt["n_head"],
+                dropout=0.0,
+            )
+            gen.load_state_dict(s2_ckpt["state_dict"])
+            gen.to(self.device).eval()
+            for p in gen.parameters():
+                p.requires_grad_(False)
+            self.variants[vid] = {
+                "spec": spec,
+                "s1": s1,
+                "s2": gen,
+                "level_kinds": list(s2_ckpt["level_kinds"]),
+            }
+
+            s1_m_path = xsum_dir / spec["s1_metrics_file"]
+            s2_r_path = xsum_dir / spec["s2_results_file"]
+            s1_m = json.loads(s1_m_path.read_text())["final"] if s1_m_path.exists() else {}
+            s2_r = json.loads(s2_r_path.read_text()) if s2_r_path.exists() else {}
+            self.benchmarks[vid] = {
+                "stage1": s1_m,
+                "greedy": s2_r.get("final_greedy", {}),
+                "sampled": s2_r.get("final_sampled", {}),
+            }
+
+        samples_path = xsum_dir / "test_samples_500.json"
+        if samples_path.exists():
+            raw = json.loads(samples_path.read_text())
+            for i, row in enumerate(raw[:24]):
+                summ = row["summary"].strip()
+                title = f"BBC Test #{i}: {summ[:68]}{'...' if len(summ) > 68 else ''}"
+                self.presets.append({
+                    "idx": i,
+                    "id": row.get("id", str(i)),
+                    "title": title,
+                    "document": row["document"].strip(),
+                    "summary": summ,
+                })
+
+        self.available = True
+
+    def metadata(self) -> dict[str, Any]:
+        return {
+            "available": self.available,
+            "device": self.device_name,
+            "levels": list(XSUM_LEVELS) if _XSUM_DEPS_OK else [],
+            "variants": self.active_specs if self.active_specs else XSUM_VARIANT_SPECS,
+            "benchmarks": self.benchmarks,
+            "presets": self.presets,
+        }
+
+    def _encode_article(self, article: str) -> tuple[torch.Tensor, int]:
+        ids = self.tok.encode(article.strip(), add_special_tokens=False)[:XSUM_PREFIX_LEN]
+        n_tok = len(ids)
+        if n_tok < XSUM_PREFIX_LEN:
+            ids = ids + [XSUM_PAD_ID] * (XSUM_PREFIX_LEN - n_tok)
+        return torch.tensor([ids], dtype=torch.long), n_tok
+
+    @torch.no_grad()
+    def summarize(
+        self,
+        article: str,
+        reference: str = "",
+        temperature: float = 0.0,
+        top_p: float = 0.9,
+        seed: int = 42,
+    ) -> dict[str, Any]:
+        if not self.available:
+            raise RuntimeError("XSum checkpoints are not loaded.")
+        if not article.strip():
+            raise ValueError("Article text must not be empty.")
+        t0 = time.perf_counter()
+        temperature = float(max(0.0, min(temperature, 1.5)))
+        top_p = float(max(0.1, min(top_p, 1.0)))
+        prefix_ids, n_doc_tokens = self._encode_article(article)
+
+        variants_out = []
+        with _MPS_LOCK:
+            for spec in self.active_specs:
+                entry = self.variants[spec["id"]]
+                stage_tensors = generate_summaries_batch(
+                    entry["s2"],
+                    entry["s1"],
+                    self.gpt2,
+                    prefix_ids,
+                    self.device,
+                    temperature=temperature,
+                    top_p=top_p,
+                    return_stages=True,
+                    seed=int(seed),
+                )
+                stage_texts = [decode_summary_ids(self.tok, t[0]) for t in stage_tensors]
+                final_text = stage_texts[-1]
+                health = xsum_text_health([final_text])
+                rouge = None
+                if reference.strip():
+                    sc = self.scorer.score(reference.strip(), final_text)
+                    rouge = {
+                        "rouge1": round(sc["rouge1"].fmeasure * 100.0, 2),
+                        "rouge2": round(sc["rouge2"].fmeasure * 100.0, 2),
+                        "rougeL": round(sc["rougeL"].fmeasure * 100.0, 2),
+                    }
+                variants_out.append({
+                    "id": spec["id"],
+                    "label": spec["label"],
+                    "short": spec["short"],
+                    "color": spec["color"],
+                    "levels": list(XSUM_LEVELS),
+                    "level_kinds": [
+                        "omp-signed" if k == "omp" else "ema" for k in entry["level_kinds"]
+                    ],
+                    "stage_texts": stage_texts,
+                    "summary": final_text,
+                    "rouge": rouge,
+                    "health": health,
+                })
+
+        return {
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "device": self.device_name,
+            "n_doc_tokens": n_doc_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+            "seed": int(seed),
+            "variants": variants_out,
+        }
+
+
+class LargeTSRuntime:
+    """Thread-safe runtime for Large TinyStories (16M S1 + 20M S2, 200k stories, Tab 6)."""
+
+    def __init__(self, ts_dir: Path):
+        self.ts_dir = ts_dir
+        self.available = False
+        self.device_name = "cpu"
+        self.variants: dict[str, dict[str, Any]] = {}
+        self.benchmarks: dict[str, Any] = {}
+
+        if not _TS_LARGE_DEPS_OK:
+            return
+        required = [
+            ts_dir / "stage1_baseline.pt",
+            ts_dir / "stage1_hybrid_signed.pt",
+            ts_dir / "stage2_baseline.pt",
+            ts_dir / "stage2_hybrid_signed.pt",
+        ]
+        if not all(p.exists() for p in required):
+            return
+
+        self.device = pick_ts_large_device()
+        self.device_name = str(self.device)
+        self.bpe_tok = load_ts_large_bpe()
+
+        for spec in TS_LARGE_VARIANT_SPECS:
+            vid = spec["id"]
+            s1, _ = load_ts_large_s1(str(ts_dir / f"stage1_{vid}.pt"), self.device)
+            s2_ckpt = torch.load(ts_dir / f"stage2_{vid}.pt", map_location="cpu", weights_only=False)
+            gen = LargeTSNextConceptGenerator(
+                vqvae_embed_dim=s2_ckpt["vqvae_embed_dim"],
+                levels=s2_ckpt["levels"],
+                level_kinds=s2_ckpt["level_kinds"],
+                codebook_v=s2_ckpt["codebook_v"],
+                n_embd=s2_ckpt["n_embd"],
+                n_layer=s2_ckpt["n_layer"],
+                n_head=s2_ckpt["n_head"],
+                dropout=0.0,
+            )
+            gen.load_state_dict(s2_ckpt["state_dict"])
+            gen.to(self.device).eval()
+            for p in gen.parameters():
+                p.requires_grad_(False)
+            self.variants[vid] = {
+                "spec": spec,
+                "s1": s1,
+                "s2": gen,
+                "level_kinds": list(s2_ckpt["level_kinds"]),
+            }
+
+            s1_m_path = ts_dir / f"stage1_{vid}_metrics.json"
+            s2_r_path = ts_dir / f"stage2_{vid}_results.json"
+            s1_m = json.loads(s1_m_path.read_text())["final"] if s1_m_path.exists() else {}
+            s2_r = json.loads(s2_r_path.read_text()) if s2_r_path.exists() else {}
+            self.benchmarks[vid] = {
+                "stage1": s1_m,
+                "t1": s2_r.get("final_t1", {}),
+                "nucleus": s2_r.get("final_nucleus", {}),
+            }
+
+        self.available = True
+
+    def metadata(self) -> dict[str, Any]:
+        return {
+            "available": self.available,
+            "device": self.device_name,
+            "levels": list(TS_LARGE_LEVELS) if _TS_LARGE_DEPS_OK else [],
+            "variants": TS_LARGE_VARIANT_SPECS,
+            "benchmarks": self.benchmarks,
+        }
+
+    @torch.no_grad()
+    def generate(self, seed: int = 42, temperature: float = 0.85, top_p: float = 0.9) -> dict[str, Any]:
+        if not self.available:
+            raise RuntimeError("Large TinyStories checkpoints are not loaded.")
+        t0 = time.perf_counter()
+        temperature = float(max(0.0, min(temperature, 1.5)))
+        top_p = float(max(0.1, min(top_p, 1.0)))
+
+        variants_out = []
+        with _MPS_LOCK:
+            for spec in TS_LARGE_VARIANT_SPECS:
+                entry = self.variants[spec["id"]]
+                stages = generate_ts_large_batch(
+                    entry["s2"],
+                    entry["s1"],
+                    batch_size=1,
+                    device=self.device,
+                    temperature=temperature,
+                    top_p=top_p,
+                    return_stages=True,
+                    seed=int(seed),
+                )
+                stage_texts = [decode_ts_large_story(self.bpe_tok, st[0]) for st in stages]
+                final_text = stage_texts[-1]
+                health = ts_large_health([final_text], [stages[-1][0]])
+                variants_out.append({
+                    "id": spec["id"],
+                    "label": spec["label"],
+                    "short": spec["short"],
+                    "color": spec["color"],
+                    "levels": list(TS_LARGE_LEVELS),
+                    "level_kinds": [
+                        "omp-signed" if k == "omp" else "ema" for k in entry["level_kinds"]
+                    ],
+                    "stage_texts": stage_texts,
+                    "text": final_text,
+                    "health": health,
+                })
+
+        return {
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "device": self.device_name,
+            "seed": int(seed),
+            "temperature": temperature,
+            "top_p": top_p,
+            "variants": variants_out,
+        }
+
+
+class WMT14Runtime:
+    """WMT14 Demo Runtime (Tab 7):
+    1. Official 264M Pretrained NCM German->English Translator + live Tier-1 frozen-codebook OMP probe (lazy-loaded).
+    2. SmallCodecLabRuntime for the 4 native-vocab WMT14 domain-transfer models (RESULT2.md SS19).
+    """
+
+    def __init__(self, ckpt_dir: Path, wmt14_art_dir: Path, wmt14_data_dir: Path):
+        self.ckpt_dir = ckpt_dir
+        self.art_dir = wmt14_art_dir
+        self.data_dir = wmt14_data_dir
+        self.official_available = False
+        self.official_loaded = False
+        self.official_device_name = "mps" if torch.backends.mps.is_available() else "cpu"
+        self._official_codec = None
+        self._official_model = None
+        self._official_pre = None
+        self._official_cfg = None
+        self._official_omp_cache: dict[tuple[int, int], Any] = {}
+
+        self.presets = self._load_presets()
+        self.tier1_n300 = self._load_tier1_json()
+        self.domain = SmallCodecLabRuntime(wmt14_art_dir, ckpt_dir, WMT14_DOMAIN_SPECS, self.presets)
+
+        cfg_path = ROOT / "config" / "eval" / "wmt14.yaml"
+        if (
+            _WMT14_OFFICIAL_DEPS_OK
+            and cfg_path.exists()
+            and (wmt14_art_dir / "tokenizer.pt").exists()
+            and (wmt14_art_dir / "generator.pt").exists()
+        ):
+            self.official_available = True
+
+    @property
+    def domain_available(self) -> bool:
+        return self.domain.available
+
+    @property
+    def active_domain_specs(self) -> list[dict[str, Any]]:
+        return self.domain.active_specs
+
+    def _load_presets(self) -> list[dict[str, Any]]:
+        presets: list[dict[str, Any]] = []
+        src_path = self.data_dir / "sources.pickle"
+        ref_path = self.data_dir / "reference_translations.pickle"
+        if src_path.exists() and ref_path.exists():
+            with open(src_path, "rb") as f:
+                sources = pickle.load(f)
+            with open(ref_path, "rb") as f:
+                refs = pickle.load(f)
+            cand_idxs = [
+                1, 2, 5, 10, 15, 25, 42, 55, 70, 90, 110, 140,
+                180, 220, 260, 310, 380, 450, 520, 640, 780, 920, 1100, 1400,
+            ]
+            for idx in cand_idxs:
+                if idx < len(sources) and idx < len(refs):
+                    de = str(sources[idx]).strip()
+                    en = str(refs[idx]).strip()
+                    presets.append({
+                        "idx": idx,
+                        "title": f"newstest2014 #{idx}: {en[:66]}{'...' if len(en) > 66 else ''}",
+                        "german": de,
+                        "english": en,
+                    })
+        if not presets:
+            presets.append({
+                "idx": 1,
+                "title": "Sample WMT14 German->English",
+                "german": "Das normalerweise eher langweilige Gebiet der Straßenplanung hat plötzlich eine intensive Debatte mit bunten Allianzen entfacht.",
+                "english": "The usually dull arena of highway planning has suddenly spawned intense debate and colorful alliances.",
+            })
+        return presets
+
+    def _load_tier1_json(self) -> list[dict[str, Any]]:
+        p = self.ckpt_dir / "tier1_omp_probe_wmt14_n300_results.json"
+        if not p.exists():
+            return []
+        try:
+            raw = json.loads(p.read_text())
+            out = []
+            for row in raw:
+                out.append({
+                    "level_idx": int(row["level_idx"]),
+                    "level_len": int(row["level_len"]),
+                    "rel_mse_1nn": round(float(row["1nn"]["rel_mse"]), 4),
+                    "rel_mse_s1": round(float(row["omp_s1"]["rel_mse"]), 4),
+                    "rel_mse_s2": round(float(row["omp_s2"]["rel_mse"]), 4),
+                    "rel_mse_s4": round(float(row["omp_s4"]["rel_mse"]), 4),
+                    "util_1nn": round(float(row["1nn"]["utilization"]) * 100.0, 1),
+                    "util_s4": round(float(row["omp_s4"]["utilization"]) * 100.0, 1),
+                })
+            return out
+        except Exception:
+            return []
+
+    def _ensure_official_loaded(self) -> float:
+        if self.official_loaded:
+            return 0.0
+        if not self.official_available:
+            raise RuntimeError("Official pretrained WMT14 checkpoints are not available in artifacts/wmt14/.")
+        t0 = time.perf_counter()
+        cfg = OmegaConf.load(ROOT / "config" / "eval" / "wmt14.yaml")
+        cfg.tokenizer.vqvae.checkpoint_path = str(self.art_dir / "tokenizer.pt")
+        dev = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+        tok = VQVAETokenizer.from_config(cfg.tokenizer)
+        codec = tok.vqvae.to(dev).eval()
+        for p in codec.parameters():
+            p.requires_grad_(False)
+        model = NextConceptTransformer(vqvae_local=codec, config=cfg.model).to(dev).eval()
+        ckpt = torch.load(self.art_dir / "generator.pt", map_location="cpu", weights_only=True)
+        model.load_state_dict(ckpt["model"], strict=True)
+        for p in model.parameters():
+            p.requires_grad_(False)
+
+        self._official_cfg = cfg
+        self._official_codec = codec
+        self._official_model = model
+        self._official_pre = tok.pre_tokenizer
+        self._official_device = dev
+        self.official_device_name = str(dev)
+        self.official_loaded = True
+        return round((time.perf_counter() - t0) * 1000.0, 1)
+
+    @torch.no_grad()
+    def _run_tier1_omp_probe(self, english_text: str) -> dict[str, Any]:
+        """Compare frozen 1-NN vs. frozen Cholesky-OMP (s=1,2,4) on the official 144M WMT14 VQ-VAE."""
+        codec = self._official_codec
+        vq = codec.vq
+        pre = self._official_pre
+        dev = self._official_device
+        eos_id = pre.eos_token_id
+        pad_id = pre.pad_token_id
+        ctx_len = int(self._official_cfg.tokenizer.vqvae.context_length)
+        levels = list(vq.levels)
+        num_levels = len(levels)
+        L = levels[-1]
+
+        raw_ids = pre.encode(english_text.strip())[:ctx_len]
+        real_len = len(raw_ids)
+        if real_len == 0:
+            return {"levels": [], "mean_rel_mse_1nn": 0.0, "mean_rel_mse_s4": 0.0, "mse_drop_pct": 0.0}
+        padded = raw_ids + [pad_id] * (ctx_len - real_len)
+        x_tok = torch.tensor([padded], dtype=torch.long, device=dev)
+        z = codec.encode_z(x_tok).float()
+
+        def _dec(ids_list: list[int]) -> str:
+            return pre.decode([t for t in ids_list if t not in (eos_id, pad_id)], skip_special_tokens=True)
+
+        z_rest = z.clone()
+        z_hat_1nn = torch.zeros_like(z)
+        z_rest_s4 = z.clone()
+        z_hat_s4 = torch.zeros_like(z)
+        per_level = []
+
+        for i, level in enumerate(levels):
+            flat_in = vq._down_for_quant(z_rest, i, level) if i != num_levels - 1 else z_rest
+            cond = vq._align_cond(z_hat_1nn, i, level)
+            flat_in_itad = vq._itad_forward(flat_in, cond, i)
+            emb_w = vq.embeddings[i].weight.float()
+            V_i, C = emb_w.shape
+            u_flat = flat_in_itad.reshape(-1, C)
+            u_norm_sq = (u_flat ** 2).mean().clamp(min=1e-12)
+
+            dists = vq._distances(u_flat, emb_w)
+            idx_1nn = torch.argmin(dists, dim=1)
+            q_1nn = emb_w[idx_1nn]
+            rel_1nn = float(((u_flat - q_1nn) ** 2).mean() / u_norm_sq)
+
+            D_norm = F.normalize(emb_w, p=2, dim=-1)
+            rel_omp = {}
+            for s_val in (1, 2, 4):
+                omp = self._official_omp_cache.get((i, s_val))
+                if omp is None:
+                    omp = BatchedCholeskyOMP(num_atoms=V_i, dim=C, sparsity=s_val, eps=1e-4, signed=False).to(dev)
+                    omp.dictionary.data.copy_(D_norm)
+                    omp.eval()
+                    self._official_omp_cache[(i, s_val)] = omp
+                u_hat_s, _, _ = omp(flat_in_itad)
+                rel_omp[s_val] = float(((u_flat - u_hat_s.reshape(-1, C)) ** 2).mean() / u_norm_sq)
+
+            q_blc = vq._itad_inverse(q_1nn.view(1, level, C), cond, i)
+            quant_1nn = vq._up_to_full(q_blc, i, L) if i != num_levels - 1 else q_blc
+            quant_1nn = vq._apply_quant_resi(quant_1nn, i)
+            z_hat_1nn = z_hat_1nn + quant_1nn
+            z_rest = z_rest - quant_1nn
+
+            flat_s4 = vq._down_for_quant(z_rest_s4, i, level) if i != num_levels - 1 else z_rest_s4
+            cond_s4 = vq._align_cond(z_hat_s4, i, level)
+            flat_s4_itad = vq._itad_forward(flat_s4, cond_s4, i)
+            u_hat_s4_casc, _, _ = self._official_omp_cache[(i, 4)](flat_s4_itad)
+            q_s4_blc = vq._itad_inverse(u_hat_s4_casc, cond_s4, i)
+            quant_s4 = vq._up_to_full(q_s4_blc, i, L) if i != num_levels - 1 else q_s4_blc
+            quant_s4 = vq._apply_quant_resi(quant_s4, i)
+            z_hat_s4 = z_hat_s4 + quant_s4
+            z_rest_s4 = z_rest_s4 - quant_s4
+
+            pred_1nn_lvl = codec.decoder(z_hat_1nn).argmax(-1)[0, :real_len].tolist()
+            pred_s4_lvl = codec.decoder(z_hat_s4).argmax(-1)[0, :real_len].tolist()
+            acc_1nn_lvl = sum(a == b for a, b in zip(raw_ids, pred_1nn_lvl)) / max(real_len, 1)
+            acc_s4_lvl = sum(a == b for a, b in zip(raw_ids, pred_s4_lvl)) / max(real_len, 1)
+
+            per_level.append({
+                "level_idx": i,
+                "level_len": int(level),
+                "rel_mse_1nn": round(rel_1nn, 4),
+                "rel_mse_s1": round(rel_omp[1], 4),
+                "rel_mse_s2": round(rel_omp[2], 4),
+                "rel_mse_s4": round(rel_omp[4], 4),
+                "drop_s4_pct": round((1.0 - rel_omp[4] / max(rel_1nn, 1e-8)) * 100.0, 1),
+                "acc_1nn_pct": round(acc_1nn_lvl * 100.0, 1),
+                "acc_s4_pct": round(acc_s4_lvl * 100.0, 1),
+                "text_1nn": _dec(pred_1nn_lvl),
+                "text_s4": _dec(pred_s4_lvl),
+            })
+
+        mean_1nn = sum(r["rel_mse_1nn"] for r in per_level) / len(per_level)
+        mean_s4 = sum(r["rel_mse_s4"] for r in per_level) / len(per_level)
+        return {
+            "target_text": _dec(raw_ids),
+            "n_tokens": real_len,
+            "levels": per_level,
+            "mean_rel_mse_1nn": round(mean_1nn, 4),
+            "mean_rel_mse_s4": round(mean_s4, 4),
+            "mse_drop_pct": round((1.0 - mean_s4 / max(mean_1nn, 1e-8)) * 100.0, 1),
+            "acc_1nn_pct": per_level[-1]["acc_1nn_pct"],
+            "acc_s4_pct": per_level[-1]["acc_s4_pct"],
+            "text_1nn": per_level[-1]["text_1nn"],
+            "text_s4": per_level[-1]["text_s4"],
+        }
+
+    @torch.inference_mode()
+    def translate(
+        self,
+        german: str,
+        reference: str = "",
+        temperature: float = 1.0,
+        top_k: int = 1,
+        soft_decisions: bool = True,
+        seed: int = 42,
+        run_omp_probe: bool = True,
+    ) -> dict[str, Any]:
+        if not german.strip():
+            raise ValueError("German source text must not be empty.")
+        with _MPS_LOCK:
+            first_load_ms = self._ensure_official_loaded()
+            t0 = time.perf_counter()
+            pre = self._official_pre
+            codec = self._official_codec
+            model = self._official_model
+            dev = self._official_device
+            pad_id = pre.pad_token_id
+            eos_id = pre.eos_token_id
+            prefix_len = int(self._official_cfg.model.prefix_len)
+            levels = [int(l) for l in codec.vq.levels]
+
+            src_ids = pre.encode(german.strip())[:prefix_len]
+            n_src_tokens = len(src_ids)
+            if n_src_tokens == 0:
+                raise ValueError("German source text encoded to zero tokens.")
+            padded = src_ids + [pad_id] * (prefix_len - n_src_tokens)
+            prefix = torch.tensor([padded], dtype=torch.long, device=dev)
+
+            torch.manual_seed(int(seed))
+            temperature = float(max(0.05, min(temperature, 1.5)))
+            top_k = int(max(1, min(top_k, 100)))
+            soft = bool(soft_decisions)
+            # top_p=1.0 disables nucleus pruning so top_k>1 actually samples in hard mode;
+            # soft_temperature=temperature lets the Temperature slider steer soft decisions.
+            _, latents = model.generate(
+                None,
+                prefix,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=1.0,
+                cfg_scale=0.0,
+                cfg_null_eos=eos_id,
+                soft_decisions=soft,
+                soft_temperature=temperature if soft else 1.0,
+                use_kv_cache=True,
+                return_latent=True,
+                return_trajectory=True,
+            )
+
+            level_texts: list[str] = []
+            for lvl_i in range(len(levels)):
+                out_ids = codec.decoder(latents[:, lvl_i]).argmax(-1)[0].tolist()
+                if eos_id in out_ids:
+                    out_ids = out_ids[: out_ids.index(eos_id)]
+                txt = pre.decode([t for t in out_ids if t not in (eos_id, pad_id)], skip_special_tokens=True)
+                level_texts.append(txt)
+
+            final_text = level_texts[-1]
+            bleu4 = _sentence_bleu4(reference, final_text) if reference.strip() else None
+            translate_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+            probe = None
+            if run_omp_probe:
+                probe_target = reference.strip() or final_text
+                probe = self._run_tier1_omp_probe(probe_target)
+
+            return {
+                "elapsed_ms": translate_ms,
+                "first_load_ms": first_load_ms,
+                "device": self.official_device_name,
+                "n_src_tokens": n_src_tokens,
+                "levels": levels,
+                "level_texts": level_texts,
+                "translation": final_text,
+                "bleu4": bleu4,
+                "soft_decisions": soft,
+                "temperature": temperature,
+                "top_k": top_k,
+                "omp_probe": probe,
+            }
+
+    def domain_reconstruct(self, text: str) -> dict[str, Any]:
+        return self.domain.reconstruct(text)
+
+    def domain_perturb(self, text: str, eps: float, seed: int, mode: str) -> dict[str, Any]:
+        return self.domain.perturb(text, eps, seed, mode)
+
+    def domain_generate(self, seed: int, temperature: float) -> dict[str, Any]:
+        return self.domain.generate(seed, temperature)
+
+    def metadata(self) -> dict[str, Any]:
+        return {
+            "official_available": self.official_available,
+            "official_loaded": self.official_loaded,
+            "official_device": self.official_device_name,
+            "domain_available": self.domain_available,
+            "domain_variants": self.active_domain_specs,
+            "presets": self.presets,
+            "full_table": WMT14_FULL_TABLE,
+            "tier1_n300": self.tier1_n300,
+        }
