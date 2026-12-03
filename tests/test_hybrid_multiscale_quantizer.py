@@ -350,3 +350,49 @@ def test_non_divisible_levels_work_on_mps_and_match_cpu():
     assert z_hyb_grad.grad is not None and torch.isfinite(z_hyb_grad.grad).all()
     assert hyb_mps.units[-1].dictionary.grad is not None
     assert torch.isfinite(hyb_mps.units[-1].dictionary.grad).all()
+
+
+def test_clean_ste_matches_forward_and_isolates_encoder_gradient():
+    """With clean_ste=True, forward z_hat matches default, downstream loss applies exact
+    identity STE to z while still training OMP dictionaries, and codebook vq_loss does not
+    leak a 1.0-weight gradient back into z when commitment_cost=0."""
+    torch.manual_seed(7)
+    levels = [4, 8, 16]
+    kinds = ["ema", "ema", "omp"]
+    vs = [32, 32, 32]
+    D = 16
+    qr = {"enabled": True, "ratio": 0.5, "share_mode": 0, "learnable_ratio": False}
+
+    base = _make_hybrid(levels, kinds, vs, D, sparsity=1, signed=True, commitment_cost=0.0, quant_resi=qr).eval()
+    clean = _make_hybrid(
+        levels, kinds, vs, D, sparsity=1, signed=True, commitment_cost=0.0, quant_resi=qr, clean_ste=True
+    ).eval()
+    clean.load_state_dict(base.state_dict())
+
+    z0 = torch.randn(2, 16, D)
+    z_a = z0.clone().requires_grad_(True)
+    z_b = z0.clone().requires_grad_(True)
+
+    zh_a, vl_a, _, _, _ = base(z_a)
+    zh_b, vl_b, _, _, _ = clean(z_b)
+
+    # 1. Exact forward equivalence
+    assert torch.allclose(zh_a, zh_b, atol=1e-6)
+    assert torch.allclose(vl_a, vl_b, atol=1e-6)
+
+    # 2. With commitment_cost=0, vq_loss must produce zero gradient on z under clean_ste=True
+    #    while still training OMP dictionary & quant_resi.
+    vl_b.backward()
+    assert z_b.grad is None or z_b.grad.abs().max().item() == 0.0
+    assert clean.units[-1].dictionary.grad is not None
+    assert clean.units[-1].dictionary.grad.abs().max().item() > 0.0
+
+    # 3. Downstream loss on z_hat applies exact identity STE to z and trains OMP dictionary.
+    clean.zero_grad()
+    z_c = z0.clone().requires_grad_(True)
+    zh_c, _, _, _, _ = clean(z_c)
+    w = torch.randn_like(zh_c)
+    (zh_c * w).sum().backward()
+    assert torch.allclose(z_c.grad, w, atol=1e-6)
+    assert clean.units[-1].dictionary.grad is not None
+    assert clean.units[-1].dictionary.grad.abs().max().item() > 0.0

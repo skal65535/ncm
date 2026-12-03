@@ -1165,12 +1165,14 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
         restart_decay=0.99,
         ema_scale_by_world_size=False,
         signed=False,
+        clean_ste=False,
     ):
         super().__init__()
         self.embed_dim = embed_dim
         self.commitment_cost = commitment_cost
         self.sparsity = int(sparsity)
         self.ema_scale_by_world_size = bool(ema_scale_by_world_size)
+        self.clean_ste = bool(clean_ste)
 
         self.levels = self._resolve_levels(levels)
 
@@ -1214,7 +1216,7 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
         unit = self.units[i]
         if self.kinds[i] == "ema":
             q_BLC, idx = unit(flat_input_BLC, self.training)
-            if self._has_omp:
+            if self._has_omp and not self.clean_ste:
                 # Per-level STE keeps encoder gradients flowing through EMA levels without
                 # detaching downstream OMP dictionaries or quant_resi at the end of forward().
                 q_BLC = flat_input_BLC + (q_BLC - flat_input_BLC).detach()
@@ -1230,7 +1232,8 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
         B, L, C = z.shape
         num_levels = len(self.levels)
 
-        z_rest = z
+        z_no_grad = z.detach()
+        z_rest = z_no_grad if self.clean_ste else z
         z_hat = torch.zeros_like(z)
         vq_loss = 0
 
@@ -1248,10 +1251,14 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
             z_rest = z_rest - quantized
 
             vq_loss = vq_loss + self.commitment_cost * F.mse_loss(z_hat.detach(), z)
-            vq_loss = vq_loss + F.mse_loss(z_hat, z.detach())
+            vq_loss = vq_loss + F.mse_loss(z_hat, z_no_grad)
 
         vq_loss = vq_loss / num_levels
-        if not self._has_omp:
+        if self.clean_ste:
+            # Exact identity STE to encoder z while keeping full gradients into OMP dictionaries
+            # and quant_resi (Phi) without leaking 1.0-weight codebook MSE back into z.
+            z_hat = z + (z_hat - z_no_grad)
+        elif not self._has_omp:
             z_hat = z + (z_hat - z).detach()
 
         per_level_codebook_utilization, global_codebook_utilization = self._codebook_utilization()
