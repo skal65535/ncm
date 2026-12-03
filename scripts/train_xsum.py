@@ -170,14 +170,14 @@ def cmd_prepare(_args):
 # Stage 1: VQ-VAE Tokenizer (baseline EMA vs hybrid_signed 6 EMA + 3 OMP)
 # ---------------------------------------------------------------------------
 
-def build_stage1_vqvae(variant: str):
+def build_stage1_vqvae(variant: str, restart_threshold: float = 0.0, clean_ste: bool = False):
     if variant == "baseline":
         vq_cfg = {
             "clss": "multiscale_residual_vector_quantizer",
             "decay": 0.99,
             "epsilon": 1e-5,
             "commitment_cost": 0.25,
-            "restart_threshold": 0.0,
+            "restart_threshold": float(restart_threshold),
             "quant_resi": {"enabled": True, "ratio": 0.5, "share_mode": 0, "learnable_ratio": False},
             "levels": {"use_manual_levels": True, "manual_levels": list(LEVELS)},
         }
@@ -187,10 +187,11 @@ def build_stage1_vqvae(variant: str):
             "kinds": ["ema"] * 6 + ["omp"] * 3,
             "sparsity": 1,
             "signed": True,
+            "clean_ste": bool(clean_ste),
             "decay": 0.99,
             "epsilon": 1e-5,
             "commitment_cost": 0.25,
-            "restart_threshold": 0.0,
+            "restart_threshold": float(restart_threshold),
             "quant_resi": {"enabled": True, "ratio": 0.5, "share_mode": 0, "learnable_ratio": False},
             "levels": {"use_manual_levels": True, "manual_levels": list(LEVELS)},
         }
@@ -399,7 +400,9 @@ def cmd_stage1(args):
     n_train = train_sums.shape[0]
     print(f"[stage1] train_sums={tuple(train_sums.shape)}, val_sums={tuple(val_sums.shape)}", flush=True)
 
-    model, common, vocab_sizes, vq_cfg = build_stage1_vqvae(args.variant)
+    model, common, vocab_sizes, vq_cfg = build_stage1_vqvae(
+        args.variant, restart_threshold=args.restart_threshold, clean_ste=args.clean_ste
+    )
 
     # Identical semantic initialization from pretrained GPT-2 PCA-256 embeddings
     pca_path = os.path.join(OUT_DIR, "gpt2_wte_pca256.pt")
@@ -468,9 +471,11 @@ def cmd_stage1(args):
                 flush=True,
             )
 
-    ckpt_path = os.path.join(OUT_DIR, f"stage1_{args.variant}.pt")
+    tag_sfx = f"_{args.tag}" if args.tag else ""
+    ckpt_path = os.path.join(OUT_DIR, f"stage1_{args.variant}{tag_sfx}.pt")
     torch.save({
         "variant": args.variant,
+        "tag": args.tag,
         "common": common,
         "vqvae_vocab_size": vocab_sizes,
         "vq_cfg": vq_cfg,
@@ -479,12 +484,13 @@ def cmd_stage1(args):
         "history": history,
         "steps": args.steps,
         "batch_size": args.batch_size,
+        "lr": args.lr,
         "seed": args.seed,
     }, ckpt_path)
-    metrics_path = os.path.join(OUT_DIR, f"stage1_{args.variant}_metrics.json")
+    metrics_path = os.path.join(OUT_DIR, f"stage1_{args.variant}{tag_sfx}_metrics.json")
     with open(metrics_path, "w") as f:
-        json.dump({"variant": args.variant, "final": history[-1], "history": history}, f, indent=2)
-    print(f"[stage1:{args.variant}] Saved {ckpt_path} and {metrics_path}", flush=True)
+        json.dump({"variant": args.variant, "tag": args.tag, "lr": args.lr, "final": history[-1], "history": history}, f, indent=2)
+    print(f"[stage1:{args.variant}{tag_sfx}] Saved {ckpt_path} and {metrics_path}", flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -867,7 +873,8 @@ def cmd_stage2(args):
         test_meta = json.load(f)
     test_refs = [m["summary"] for m in test_meta]
 
-    s1_ckpt_path = os.path.join(OUT_DIR, f"stage1_{args.variant}.pt")
+    tag_sfx = f"_{args.tag}" if args.tag else ""
+    s1_ckpt_path = args.s1_ckpt if args.s1_ckpt else os.path.join(OUT_DIR, f"stage1_{args.variant}{tag_sfx}.pt")
     frozen_s1, s1_ckpt = load_stage1_checkpoint(s1_ckpt_path, device)
     level_kinds = vq_level_kinds(frozen_s1.vq)
     print(f"[stage2] Loaded frozen Stage 1 {s1_ckpt_path}, kinds={level_kinds}", flush=True)
@@ -985,9 +992,10 @@ def cmd_stage2(args):
         flush=True,
     )
 
-    ckpt_path = os.path.join(OUT_DIR, f"stage2_{args.variant}.pt")
+    ckpt_path = os.path.join(OUT_DIR, f"stage2_{args.variant}{tag_sfx}.pt")
     torch.save({
         "variant": args.variant,
+        "tag": args.tag,
         "stage1_ckpt": s1_ckpt_path,
         "levels": list(LEVELS),
         "level_kinds": level_kinds,
@@ -1004,18 +1012,21 @@ def cmd_stage2(args):
         "history": history,
         "steps": args.steps,
         "batch_size": args.batch_size,
+        "lr": args.lr,
         "seed": args.seed,
     }, ckpt_path)
 
-    res_path = os.path.join(OUT_DIR, f"stage2_{args.variant}_results.json")
+    res_path = os.path.join(OUT_DIR, f"stage2_{args.variant}{tag_sfx}_results.json")
     with open(res_path, "w") as f:
         json.dump({
             "variant": args.variant,
+            "tag": args.tag,
+            "stage1_ckpt": s1_ckpt_path,
             "final_greedy": history[-1],
             "final_sampled": ev_sampled,
             "history": history,
         }, f, indent=2)
-    print(f"[stage2:{args.variant}] Saved {ckpt_path} and {res_path}", flush=True)
+    print(f"[stage2:{args.variant}{tag_sfx}] Saved {ckpt_path} and {res_path}", flush=True)
 
 
 def main():
@@ -1032,6 +1043,9 @@ def main():
     p1.add_argument("--seed", type=int, default=0)
     p1.add_argument("--log-every", type=int, default=200)
     p1.add_argument("--eval-every", type=int, default=1500)
+    p1.add_argument("--tag", type=str, default="")
+    p1.add_argument("--restart-threshold", type=float, default=0.0)
+    p1.add_argument("--clean-ste", action="store_true")
 
     p2 = sub.add_parser("stage2")
     p2.add_argument("--variant", choices=["baseline", "hybrid_signed"], required=True)
@@ -1041,6 +1055,8 @@ def main():
     p2.add_argument("--seed", type=int, default=0)
     p2.add_argument("--log-every", type=int, default=100)
     p2.add_argument("--eval-every", type=int, default=1000)
+    p2.add_argument("--tag", type=str, default="")
+    p2.add_argument("--s1-ckpt", type=str, default="")
 
     args = p.parse_args()
     if args.cmd == "prepare":

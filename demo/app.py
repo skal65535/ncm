@@ -52,6 +52,21 @@ try:
 except Exception:
     _XSUM_DEPS_OK = False
 
+try:
+    from scripts.train_tinystories_large import (
+        LEVELS as TS_LARGE_LEVELS,
+        LargeTSNextConceptGenerator,
+        decode_story_ids as decode_ts_large_story,
+        generate_stories_batch as generate_ts_large_batch,
+        load_bpe_tokenizer as load_ts_large_bpe,
+        load_stage1_checkpoint as load_ts_large_s1,
+        pick_device as pick_ts_large_device,
+        story_health_metrics as ts_large_health,
+    )
+    _TS_LARGE_DEPS_OK = True
+except Exception:
+    _TS_LARGE_DEPS_OK = False
+
 DEFAULT_SCRATCH = (
     "/private/tmp/claude-501/-Users-skal-gskal-ncm/"
     "9b759aad-6732-4095-83fd-bfbc04f72708/scratchpad"
@@ -700,6 +715,10 @@ class DemoRuntime:
 XSUM_VARIANT_SPECS = [
     {
         "id": "baseline",
+        "s1_file": "stage1_baseline.pt",
+        "s2_file": "stage2_baseline.pt",
+        "s1_metrics_file": "stage1_baseline_metrics.json",
+        "s2_results_file": "stage2_baseline_results.json",
         "label": "XSum Baseline (EMA 0-8)",
         "short": "Baseline EMA",
         "color": "#38bdf8",
@@ -707,10 +726,25 @@ XSUM_VARIANT_SPECS = [
     },
     {
         "id": "hybrid_signed",
-        "label": "XSum Hybrid Signed (EMA 0-5, signed OMP 6-8)",
-        "short": "Hybrid Signed (Ours)",
+        "s1_file": "stage1_hybrid_signed.pt",
+        "s2_file": "stage2_hybrid_signed.pt",
+        "s1_metrics_file": "stage1_hybrid_signed_metrics.json",
+        "s2_results_file": "stage2_hybrid_signed_results.json",
+        "label": "XSum Hybrid Signed v1 (old STE)",
+        "short": "Hybrid Signed v1",
+        "color": "#fbbf24",
+        "description": "6 EMA + 3 signed-OMP s=1 (old per-level STE: 79.2% S1, 15.27 greedy R1, 6.3% rep)",
+    },
+    {
+        "id": "hybrid_signed_v4",
+        "s1_file": "stage1_hybrid_signed_v4.pt",
+        "s2_file": "stage2_hybrid_signed_v4.pt",
+        "s1_metrics_file": "stage1_hybrid_signed_v4_metrics.json",
+        "s2_results_file": "stage2_hybrid_signed_v4_results.json",
+        "label": "XSum Hybrid Signed v4 (clean_ste=True, Ours)",
+        "short": "Hybrid Signed v4 (clean_ste)",
         "color": "#34d399",
-        "description": "6 coarse EMA + 3 fine signed=True OMP s=1 (33.8M S1 + 18.1M S2 + frozen GPT-2 124M)",
+        "description": "6 EMA + 3 signed-OMP s=1 with clean_ste=True: 93.1% S1 (+2.1pp), best T=0.7 ROUGE (14.17/1.25/11.15)",
     },
 ]
 
@@ -730,14 +764,13 @@ class XSumRuntime:
         if not _XSUM_DEPS_OK:
             return
 
-        required = [
-            xsum_dir / "stage1_baseline.pt",
-            xsum_dir / "stage1_hybrid_signed.pt",
-            xsum_dir / "stage2_baseline.pt",
-            xsum_dir / "stage2_hybrid_signed.pt",
+        available_specs = [
+            spec for spec in XSUM_VARIANT_SPECS
+            if (xsum_dir / spec["s1_file"]).exists() and (xsum_dir / spec["s2_file"]).exists()
         ]
-        if not all(p.exists() for p in required):
+        if not available_specs:
             return
+        self.active_specs = available_specs
 
         self.device = pick_xsum_device()
         self.device_name = str(self.device)
@@ -747,10 +780,10 @@ class XSumRuntime:
         for p in self.gpt2.parameters():
             p.requires_grad_(False)
 
-        for spec in XSUM_VARIANT_SPECS:
+        for spec in self.active_specs:
             vid = spec["id"]
-            s1, _ = load_xsum_s1(str(xsum_dir / f"stage1_{vid}.pt"), self.device)
-            s2_ckpt = torch.load(xsum_dir / f"stage2_{vid}.pt", map_location="cpu", weights_only=False)
+            s1, _ = load_xsum_s1(str(xsum_dir / spec["s1_file"]), self.device)
+            s2_ckpt = torch.load(xsum_dir / spec["s2_file"], map_location="cpu", weights_only=False)
             gen = XSumNextConceptGenerator(
                 vqvae_embed_dim=s2_ckpt["vqvae_embed_dim"],
                 levels=s2_ckpt["levels"],
@@ -773,8 +806,8 @@ class XSumRuntime:
                 "level_kinds": list(s2_ckpt["level_kinds"]),
             }
 
-            s1_m_path = xsum_dir / f"stage1_{vid}_metrics.json"
-            s2_r_path = xsum_dir / f"stage2_{vid}_results.json"
+            s1_m_path = xsum_dir / spec["s1_metrics_file"]
+            s2_r_path = xsum_dir / spec["s2_results_file"]
             s1_m = json.loads(s1_m_path.read_text())["final"] if s1_m_path.exists() else {}
             s2_r = json.loads(s2_r_path.read_text()) if s2_r_path.exists() else {}
             self.benchmarks[vid] = {
@@ -804,7 +837,7 @@ class XSumRuntime:
             "available": self.available,
             "device": self.device_name,
             "levels": list(XSUM_LEVELS) if _XSUM_DEPS_OK else [],
-            "variants": XSUM_VARIANT_SPECS,
+            "variants": getattr(self, "active_specs", XSUM_VARIANT_SPECS),
             "benchmarks": self.benchmarks,
             "presets": self.presets,
         }
@@ -834,7 +867,7 @@ class XSumRuntime:
 
         variants_out = []
         with self._lock:
-            for spec in XSUM_VARIANT_SPECS:
+            for spec in self.active_specs:
                 entry = self.variants[spec["id"]]
                 stage_tensors = generate_summaries_batch(
                     entry["s2"],
@@ -880,6 +913,145 @@ class XSumRuntime:
             "temperature": temperature,
             "top_p": top_p,
             "seed": int(seed),
+            "variants": variants_out,
+        }
+
+
+TS_LARGE_VARIANT_SPECS = [
+    {
+        "id": "baseline",
+        "label": "Large TinyStories Baseline (12 EMA)",
+        "short": "Baseline EMA",
+        "color": "#38bdf8",
+        "description": "16.0M S1 + 20.2M S2, 200k stories: 99.68% S1, 258.6 PPL @ T=1.0, 124.9 @ T=0.85",
+    },
+    {
+        "id": "hybrid_signed",
+        "label": "Large TinyStories Hybrid Signed (clean_ste=True)",
+        "short": "Hybrid Signed (clean_ste)",
+        "color": "#34d399",
+        "description": "16.0M S1 + 20.2M S2, 8 EMA + 4 signed-OMP: 99.93% S1 (4.6x lower MSE), 343.0 PPL @ T=1.0",
+    },
+]
+
+
+class LargeTSRuntime:
+    """Thread-safe runtime for Large TinyStories (16M S1 + 20M S2, 200k stories)."""
+
+    def __init__(self, ts_dir: Path):
+        self.ts_dir = ts_dir
+        self.available = False
+        self.device_name = "cpu"
+        self.variants: dict[str, dict[str, Any]] = {}
+        self.benchmarks: dict[str, Any] = {}
+        self._lock = threading.Lock()
+
+        if not _TS_LARGE_DEPS_OK:
+            return
+        required = [
+            ts_dir / "stage1_baseline.pt",
+            ts_dir / "stage1_hybrid_signed.pt",
+            ts_dir / "stage2_baseline.pt",
+            ts_dir / "stage2_hybrid_signed.pt",
+        ]
+        if not all(p.exists() for p in required):
+            return
+
+        self.device = pick_ts_large_device()
+        self.device_name = str(self.device)
+        self.bpe_tok = load_ts_large_bpe()
+
+        for spec in TS_LARGE_VARIANT_SPECS:
+            vid = spec["id"]
+            s1, _ = load_ts_large_s1(str(ts_dir / f"stage1_{vid}.pt"), self.device)
+            s2_ckpt = torch.load(ts_dir / f"stage2_{vid}.pt", map_location="cpu", weights_only=False)
+            gen = LargeTSNextConceptGenerator(
+                vqvae_embed_dim=s2_ckpt["vqvae_embed_dim"],
+                levels=s2_ckpt["levels"],
+                level_kinds=s2_ckpt["level_kinds"],
+                codebook_v=s2_ckpt["codebook_v"],
+                n_embd=s2_ckpt["n_embd"],
+                n_layer=s2_ckpt["n_layer"],
+                n_head=s2_ckpt["n_head"],
+                dropout=0.0,
+            )
+            gen.load_state_dict(s2_ckpt["state_dict"])
+            gen.to(self.device).eval()
+            for p in gen.parameters():
+                p.requires_grad_(False)
+            self.variants[vid] = {
+                "spec": spec,
+                "s1": s1,
+                "s2": gen,
+                "level_kinds": list(s2_ckpt["level_kinds"]),
+            }
+
+            s1_m_path = ts_dir / f"stage1_{vid}_metrics.json"
+            s2_r_path = ts_dir / f"stage2_{vid}_results.json"
+            s1_m = json.loads(s1_m_path.read_text())["final"] if s1_m_path.exists() else {}
+            s2_r = json.loads(s2_r_path.read_text()) if s2_r_path.exists() else {}
+            self.benchmarks[vid] = {
+                "stage1": s1_m,
+                "t1": s2_r.get("final_t1", {}),
+                "nucleus": s2_r.get("final_nucleus", {}),
+            }
+
+        self.available = True
+
+    def metadata(self) -> dict[str, Any]:
+        return {
+            "available": self.available,
+            "device": self.device_name,
+            "levels": list(TS_LARGE_LEVELS) if _TS_LARGE_DEPS_OK else [],
+            "variants": TS_LARGE_VARIANT_SPECS,
+            "benchmarks": self.benchmarks,
+        }
+
+    @torch.no_grad()
+    def generate(self, seed: int = 42, temperature: float = 0.85, top_p: float = 0.9) -> dict[str, Any]:
+        if not self.available:
+            raise RuntimeError("Large TinyStories checkpoints are not loaded.")
+        t0 = time.perf_counter()
+        temperature = float(max(0.0, min(temperature, 1.5)))
+        top_p = float(max(0.1, min(top_p, 1.0)))
+
+        variants_out = []
+        with self._lock:
+            for spec in TS_LARGE_VARIANT_SPECS:
+                entry = self.variants[spec["id"]]
+                stages = generate_ts_large_batch(
+                    entry["s2"],
+                    entry["s1"],
+                    batch_size=1,
+                    device=self.device,
+                    temperature=temperature,
+                    top_p=top_p,
+                    return_stages=True,
+                    seed=int(seed),
+                )
+                stage_texts = [decode_ts_large_story(self.bpe_tok, st[0]) for st in stages]
+                final_text = stage_texts[-1]
+                health = ts_large_health([final_text], [stages[-1][0]])
+                variants_out.append({
+                    "id": spec["id"],
+                    "label": spec["label"],
+                    "short": spec["short"],
+                    "color": spec["color"],
+                    "levels": list(TS_LARGE_LEVELS),
+                    "level_kinds": [
+                        "omp-signed" if k == "omp" else "ema" for k in entry["level_kinds"]
+                    ],
+                    "stage_texts": stage_texts,
+                    "text": final_text,
+                    "health": health,
+                })
+
+        return {
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "device": self.device_name,
+            "seed": int(seed),
+            "temperature": temperature,
+            "top_p": top_p,
             "variants": variants_out,
         }
 
@@ -1014,9 +1186,10 @@ HTML_PAGE = r"""<!doctype html>
     <p>Live side-by-side comparison of Baseline (EMA) vs. Pure abs() OMP vs. Hybrid abs() vs. <strong>Hybrid Signed (Ours)</strong></p>
   </div>
   <div class="hero-pills">
-    <span class="pill win">TinyStories (3-seed &sect;20): Hybrid Signed 1,132.9&plusmn;9.5 vs EMA 1,135.3&plusmn;19.7 (+5.4pp S1)</span>
-    <span class="pill warn">WMT14 Uncond (&sect;19): 8,281 vs EMA 4,951 (domain-specific)</span>
-    <span class="pill win">Large XSum BBC (Cond): Hybrid Signed 15.3 R1 &middot; 6.3% rep vs EMA 11.8 R1 &middot; 38.7% rep</span>
+    <span class="pill win">TinyStories Toy (3-seed &sect;20): Hybrid Signed 1,132.9 vs EMA 1,135.3</span>
+    <span class="pill warn">WMT14 Uncond (&sect;19): 8,281 vs EMA 4,951</span>
+    <span class="pill win">Large XSum BBC: Hybrid Signed v4 93.1% S1 &middot; 14.2 R1 &middot; 9.7% rep vs EMA 90.9% &middot; 13.7 &middot; 20.6%</span>
+    <span class="pill">Large TinyStories (36M): Hybrid 99.93% S1 / 343 PPL vs EMA 99.68% S1 / 259 PPL</span>
   </div>
 </header>
 
@@ -1026,6 +1199,7 @@ HTML_PAGE = r"""<!doctype html>
   <button data-tab="generate">3. Free-Running Generation</button>
   <button data-tab="results">4. Full Study Results (&sect;1&ndash;&sect;20)</button>
   <button data-tab="xsum">5. Large XSum News Summarizer (BBC)</button>
+  <button data-tab="tslarge">6. Large TinyStories Scale Check (36M)</button>
 </nav>
 
 <main>
@@ -1178,16 +1352,49 @@ HTML_PAGE = r"""<!doctype html>
       <div style="overflow-x:auto"><table id="xsum-bench-table"></table></div>
     </div>
   </section>
+
+  <!-- TAB 6: LARGE TINYSTORIES SCALE CHECK -->
+  <section id="tab-tslarge" class="tab">
+    <div class="controls">
+      <div class="row">
+        <label style="font-size:13px">Seed:</label>
+        <input type="number" id="tsl-seed" value="42" min="0" max="99999" style="width:82px" />
+        <label style="font-size:13px">Temp: <strong id="tsl-temp-lbl" style="color:var(--accent)">0.85</strong></label>
+        <input type="range" id="tsl-temp" min="0.50" max="1.20" step="0.05" value="0.85" style="width:140px" />
+        <label style="font-size:13px">Top-p: <strong id="tsl-topp-lbl" style="color:var(--accent)">0.90</strong></label>
+        <input type="range" id="tsl-topp" min="0.50" max="1.00" step="0.05" value="0.90" style="width:120px" />
+        <button class="btn" id="tsl-run">Generate Side-by-Side</button>
+        <button class="btn secondary" id="tsl-random">Random Seed</button>
+        <span class="status-line" id="tsl-status"></span>
+      </div>
+      <div class="row">
+        <label style="font-size:13px;font-weight:600">Coarse-to-Fine Crystallization: <span id="tsl-lvl-label" style="color:var(--accent)">L11 (size 128 — Final)</span></label>
+        <input type="range" id="tsl-slider" min="0" max="11" value="11" style="flex:1;min-width:220px" />
+        <button class="btn secondary" id="tsl-play">&#9654; Animate L0 (1) &rarr; L11 (128)</button>
+      </div>
+    </div>
+    <div id="tsl-grid" class="grid-2" style="margin-bottom:18px"></div>
+    <div class="card">
+      <div class="card-head">
+        <div class="card-title">Scale Check: Toy TinyStories (1.5M, 2k docs) vs. Large TinyStories (36M, 200k docs, N=256 eval)</div>
+        <span class="status-line">16.0M Stage 1 VQ-VAE (5k steps) + 20.2M Stage 2 Generator (4k steps) &middot; Directly tests PAPER.md Future Work #3</span>
+      </div>
+      <div style="overflow-x:auto"><table id="tsl-bench-table"></table></div>
+    </div>
+  </section>
 </main>
 
 <script>
 let META = null;
 let XSUM_META = null;
+let TSL_META = null;
 let lastRec = null;
 let lastGen = null;
 let lastXsum = null;
+let lastTsl = null;
 let animTimer = null;
 let xsumAnimTimer = null;
+let tslAnimTimer = null;
 
 function esc(s) {
   return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -1508,6 +1715,7 @@ async function init() {
   renderCharts();
   await Promise.all([runReconstruct(), runPerturb(), runGenerate()]);
   await initXsum();
+  await initTsLarge();
 }
 
 function renderXsumLevel(lvl) {
@@ -1516,7 +1724,7 @@ function renderXsumLevel(lvl) {
   document.getElementById("xsum-lvl-label").textContent = `L${lvl} (size ${sizes[lvl]}${lvl === sizes.length - 1 ? " — Final" : ""})`;
   const grid = document.getElementById("xsum-grid");
   grid.innerHTML = lastXsum.variants.map(v => {
-    const featured = v.id === "hybrid_signed" ? " featured" : "";
+    const featured = v.id === "hybrid_signed_v4" ? " featured" : "";
     const kind = v.level_kinds[lvl];
     const r = v.rouge;
     const h = v.health;
@@ -1570,7 +1778,7 @@ function renderXsumBenchTable() {
     const g = entry.greedy || {};
     const s = entry.sampled || {};
     rows.push({
-      highlight: spec.id === "hybrid_signed",
+      highlight: spec.id === "hybrid_signed_v4",
       label: spec.label + " — Greedy (T=0.0)",
       s1_acc: s1.content_token_acc != null ? (s1.content_token_acc * 100).toFixed(2) + "%" : "—",
       s1_mse: s1.rel_mse != null ? s1.rel_mse.toFixed(4) : "—",
@@ -1640,6 +1848,127 @@ async function initXsum() {
   renderXsumBenchTable();
   await runXsum();
 }
+
+function renderTsLargeLevel(lvl) {
+  if (!lastTsl) return;
+  const sizes = (TSL_META && TSL_META.levels) || [1, 8, 16, 24, 32, 40, 52, 64, 76, 92, 108, 128];
+  document.getElementById("tsl-lvl-label").textContent = `L${lvl} (size ${sizes[lvl]}${lvl === sizes.length - 1 ? " — Final" : ""})`;
+  const grid = document.getElementById("tsl-grid");
+  grid.innerHTML = lastTsl.variants.map(v => {
+    const featured = v.id === "hybrid_signed" ? " featured" : "";
+    const kind = v.level_kinds[lvl];
+    const h = v.health;
+    const repPct = (h.word_repeat_rate * 100).toFixed(1);
+    const charPct = (h.char_repeat_rate * 100).toFixed(1);
+    const collapsed = h.mean_entropy_H < 3.0 || h.word_repeat_rate > 0.35 || h.char_repeat_rate > 0.15;
+    return `
+      <div class="card${featured}">
+        <div class="card-head">
+          <div class="card-title"><span class="dot" style="background:${v.color}"></span>${esc(v.label)}</div>
+          <div style="display:flex;gap:6px;align-items:center">
+            <span class="badge ${kind}">L${lvl}: ${kind}</span>
+            <span class="badge ${collapsed ? "collapse" : "healthy"}">${collapsed ? "collapse" : "healthy"}</span>
+          </div>
+        </div>
+        <div class="metrics">
+          <span>Entropy H: <span class="metric-val">${h.mean_entropy_H.toFixed(3)}</span></span>
+          <span>Word-rep: <span class="metric-val">${repPct}%</span></span>
+          <span>Char-rep: <span class="metric-val">${charPct}%</span></span>
+          <span>Words: <span class="metric-val">${h.avg_words}</span></span>
+        </div>
+        <div class="text-box" style="min-height:140px">${esc(v.stage_texts[lvl] || "(empty)")}</div>
+      </div>
+    `;
+  }).join("");
+}
+
+async function runTsLarge() {
+  if (!TSL_META || !TSL_META.available) return;
+  const seed = Number(document.getElementById("tsl-seed").value);
+  const temperature = Number(document.getElementById("tsl-temp").value);
+  const top_p = Number(document.getElementById("tsl-topp").value);
+  document.getElementById("tsl-status").textContent = `Sampling both 36M Large TinyStories models on ${TSL_META.device}...`;
+  lastTsl = await api("/api/ts_large/generate", { seed, temperature, top_p });
+  document.getElementById("tsl-status").textContent =
+    `Generated in ${lastTsl.elapsed_ms} ms (${lastTsl.device}, seed=${lastTsl.seed}, T=${lastTsl.temperature.toFixed(2)}, top_p=${lastTsl.top_p.toFixed(2)})`;
+  renderTsLargeLevel(Number(document.getElementById("tsl-slider").value));
+}
+
+function renderTsLargeBenchTable() {
+  if (!TSL_META || !TSL_META.available) return;
+  const b = TSL_META.benchmarks;
+  const rows = [
+    { hl: false, label: "Toy TinyStories — Baseline EMA (1.5M, 3-seed §20)", s1: "87.49%", mse: "—", flip: "11.1%", tf_mse: "0.682", ppl1: "1,135.3 ± 19.7", ppl2: "—", H: "4.118", rep: "18.6%" },
+    { hl: false, label: "Toy TinyStories — Hybrid Signed (1.5M, 3-seed §20)", s1: "92.92%", mse: "—", flip: "—", tf_mse: "0.696", ppl1: "1,132.9 ± 9.5", ppl2: "—", H: "4.158", rep: "14.3%" },
+  ];
+  for (const spec of TSL_META.variants) {
+    const e = b[spec.id] || {};
+    const s1 = e.stage1 || {};
+    const t1 = e.t1 || {};
+    const nuc = e.nucleus || {};
+    rows.push({
+      hl: spec.id === "baseline",
+      label: spec.label + " — T=1.0, top_p=1.0",
+      s1: s1.content_token_acc != null ? (s1.content_token_acc * 100).toFixed(2) + "%" : "—",
+      mse: s1.rel_mse != null ? s1.rel_mse.toFixed(4) : "—",
+      flip: s1.mean_flip_rate_eps005 != null ? (s1.mean_flip_rate_eps005 * 100).toFixed(2) + "%" : "—",
+      tf_mse: t1.teacher_forced_rel_mse != null ? t1.teacher_forced_rel_mse.toFixed(4) : "—",
+      ppl1: t1.gen_ppl_gpt2 != null ? t1.gen_ppl_gpt2.toFixed(2) : "—",
+      ppl2: t1.gen_ppl_gpt2_medium != null ? t1.gen_ppl_gpt2_medium.toFixed(2) : "—",
+      H: t1.mean_entropy_H != null ? t1.mean_entropy_H.toFixed(3) : "—",
+      rep: t1.word_repeat_rate != null ? (t1.word_repeat_rate * 100).toFixed(1) + "%" : "—",
+    });
+    rows.push({
+      hl: false,
+      label: spec.label + " — T=0.85, top_p=0.9",
+      s1: s1.content_token_acc != null ? (s1.content_token_acc * 100).toFixed(2) + "%" : "—",
+      mse: s1.rel_mse != null ? s1.rel_mse.toFixed(4) : "—",
+      flip: s1.mean_flip_rate_eps005 != null ? (s1.mean_flip_rate_eps005 * 100).toFixed(2) + "%" : "—",
+      tf_mse: nuc.teacher_forced_rel_mse != null ? nuc.teacher_forced_rel_mse.toFixed(4) : "—",
+      ppl1: nuc.gen_ppl_gpt2 != null ? nuc.gen_ppl_gpt2.toFixed(2) : "—",
+      ppl2: nuc.gen_ppl_gpt2_medium != null ? nuc.gen_ppl_gpt2_medium.toFixed(2) : "—",
+      H: nuc.mean_entropy_H != null ? nuc.mean_entropy_H.toFixed(3) : "—",
+      rep: nuc.word_repeat_rate != null ? (nuc.word_repeat_rate * 100).toFixed(1) + "%" : "—",
+    });
+  }
+  document.getElementById("tsl-bench-table").innerHTML =
+    `<thead><tr><th>Variant &amp; Decode</th><th>S1 Acc</th><th>S1 rel-MSE</th><th>Flip @ 0.05</th><th>S2 TF rel-MSE</th><th>Gen. PPL (GPT-2)</th><th>Gen. PPL (GPT-2 Med)</th><th>Entropy H</th><th>Word-Rep</th></tr></thead><tbody>` +
+    rows.map(r => `<tr class="${r.hl ? "highlight-row" : ""}"><td>${esc(r.label)}</td><td>${r.s1}</td><td>${r.mse}</td><td>${r.flip}</td><td>${r.tf_mse}</td><td><strong>${r.ppl1}</strong></td><td><strong>${r.ppl2}</strong></td><td>${r.H}</td><td>${r.rep}</td></tr>`).join("") +
+    `</tbody>`;
+}
+
+async function initTsLarge() {
+  TSL_META = await api("/api/ts_large/meta");
+  if (!TSL_META.available) {
+    document.getElementById("tsl-status").textContent = "Large TinyStories checkpoints not found in artifacts/ts_large/.";
+    return;
+  }
+  document.getElementById("tsl-temp").addEventListener("input", e => {
+    document.getElementById("tsl-temp-lbl").textContent = Number(e.target.value).toFixed(2);
+  });
+  document.getElementById("tsl-topp").addEventListener("input", e => {
+    document.getElementById("tsl-topp-lbl").textContent = Number(e.target.value).toFixed(2);
+  });
+  document.getElementById("tsl-run").addEventListener("click", runTsLarge);
+  document.getElementById("tsl-random").addEventListener("click", () => {
+    document.getElementById("tsl-seed").value = Math.floor(Math.random() * 10000);
+    runTsLarge();
+  });
+  document.getElementById("tsl-slider").addEventListener("input", e => renderTsLargeLevel(Number(e.target.value)));
+  document.getElementById("tsl-play").addEventListener("click", () => {
+    if (tslAnimTimer) { clearInterval(tslAnimTimer); tslAnimTimer = null; return; }
+    let l = 0;
+    const slider = document.getElementById("tsl-slider");
+    slider.value = 0; renderTsLargeLevel(0);
+    tslAnimTimer = setInterval(() => {
+      l += 1;
+      if (l > 11) { clearInterval(tslAnimTimer); tslAnimTimer = null; return; }
+      slider.value = l; renderTsLargeLevel(l);
+    }, 320);
+  });
+  renderTsLargeBenchTable();
+  await runTsLarge();
+}
 init();
 </script>
 </body>
@@ -1647,7 +1976,7 @@ init();
 """
 
 
-def make_handler(runtime: DemoRuntime, xsum_runtime: XSumRuntime):
+def make_handler(runtime: DemoRuntime, xsum_runtime: XSumRuntime, ts_large_runtime: LargeTSRuntime):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             return
@@ -1678,6 +2007,8 @@ def make_handler(runtime: DemoRuntime, xsum_runtime: XSumRuntime):
                 self._send_json(runtime.metadata())
             elif path == "/api/xsum/meta":
                 self._send_json(xsum_runtime.metadata())
+            elif path == "/api/ts_large/meta":
+                self._send_json(ts_large_runtime.metadata())
             else:
                 self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
@@ -1713,6 +2044,14 @@ def make_handler(runtime: DemoRuntime, xsum_runtime: XSumRuntime):
                             seed=int(body.get("seed", 42)),
                         )
                     )
+                elif path == "/api/ts_large/generate":
+                    self._send_json(
+                        ts_large_runtime.generate(
+                            seed=int(body.get("seed", 42)),
+                            temperature=float(body.get("temperature", 0.85)),
+                            top_p=float(body.get("top_p", 0.9)),
+                        )
+                    )
                 else:
                     self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
             except Exception as exc:
@@ -1725,6 +2064,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Interactive NCM Sparse Coding Playground")
     parser.add_argument("--ckpt-dir", type=Path, default=Path(DEFAULT_SCRATCH))
     parser.add_argument("--xsum-dir", type=Path, default=ROOT / "artifacts" / "xsum_exp")
+    parser.add_argument("--ts-large-dir", type=Path, default=ROOT / "artifacts" / "ts_large")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
@@ -1734,13 +2074,17 @@ def main() -> None:
     runtime = DemoRuntime(args.ckpt_dir)
     print(f"Loading Large XSum checkpoints from {args.xsum_dir}...", flush=True)
     xsum_runtime = XSumRuntime(args.xsum_dir)
+    print(f"Loading Large TinyStories checkpoints from {args.ts_large_dir}...", flush=True)
+    ts_large_runtime = LargeTSRuntime(args.ts_large_dir)
     print(
-        f"Ready in {time.perf_counter() - t0:.2f}s (XSum={'ON on ' + xsum_runtime.device_name if xsum_runtime.available else 'OFF'}). "
+        f"Ready in {time.perf_counter() - t0:.2f}s "
+        f"(XSum={'ON on ' + xsum_runtime.device_name if xsum_runtime.available else 'OFF'}, "
+        f"TS-Large={'ON on ' + ts_large_runtime.device_name if ts_large_runtime.available else 'OFF'}). "
         f"Open http://{args.host}:{args.port}",
         flush=True,
     )
 
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(runtime, xsum_runtime))
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(runtime, xsum_runtime, ts_large_runtime))
     try:
         server.serve_forever()
     except KeyboardInterrupt:
