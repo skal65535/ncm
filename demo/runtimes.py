@@ -314,17 +314,31 @@ XSUM_VARIANT_SPECS = [
 TS_LARGE_VARIANT_SPECS = [
     {
         "id": "baseline",
-        "label": "Large TinyStories Baseline (12 EMA)",
+        "label": "Large TinyStories Baseline (12 EMA, V=2048)",
         "short": "Baseline EMA",
         "color": "#38bdf8",
-        "description": "16.0M S1 + 20.2M S2, 200k stories: 99.68% S1, 258.6 PPL @ T=1.0, 124.9 @ T=0.85",
+        "description": "16.0M S1 + 20.2M S2, 200k stories: 99.68% S1, 4.15% flip, 258.6 PPL @ T=1.0, 124.9 @ T=0.85",
     },
     {
         "id": "hybrid_signed",
-        "label": "Large TinyStories Hybrid Signed (clean_ste=True)",
-        "short": "Hybrid Signed (clean_ste)",
+        "label": "Hybrid Signed V=2048 (8 EMA + 4 OMP, clean_ste)",
+        "short": "Hybrid Signed (V=2048)",
+        "color": "#fbbf24",
+        "description": "8 EMA + 4 signed-OMP (V=2048): 99.93% S1 (4.6x lower MSE), 8.61% flip, 200.0 PPL @ T=0.85",
+    },
+    {
+        "id": "hybrid_signed_omp1024",
+        "label": "Hybrid Signed OMP-V1024 (8 EMA V=2048 + 4 OMP V=1024)",
+        "short": "Hybrid Signed (OMP V=1024)",
+        "color": "#a78bfa",
+        "description": "8 EMA (V=2048) + 4 signed-OMP (V=1024): intermediate codebook-size V-sweep on OMP levels",
+    },
+    {
+        "id": "hybrid_signed_omp512",
+        "label": "Hybrid Signed OMP-V512 (8 EMA V=2048 + 4 OMP V=512)",
+        "short": "Hybrid Signed (OMP V=512)",
         "color": "#34d399",
-        "description": "16.0M S1 + 20.2M S2, 8 EMA + 4 signed-OMP: 99.93% S1 (4.6x lower MSE), 343.0 PPL @ T=1.0",
+        "description": "8 EMA (V=2048) + 4 signed-OMP (V=512): 4.06% flip, 152.1 PPL @ T=0.85 (~64% gap closed), lowest word-rep",
     },
 ]
 
@@ -1101,87 +1115,131 @@ class XSumRuntime:
 
 
 class LargeTSRuntime:
-    """Thread-safe runtime for Large TinyStories (16M S1 + 20M S2, 200k stories, Tab 6)."""
+    """Thread-safe runtime for Large TinyStories (36M, 200k stories, Tab 6).
+
+    Dynamically discovers any completed Stage 1 + Stage 2 checkpoint pairs from
+    TS_LARGE_VARIANT_SPECS (including in-flight V-sweep runs such as
+    ``hybrid_signed_omp1024`` once their Stage 2 checkpoint lands on disk).
+    """
 
     def __init__(self, ts_dir: Path):
         self.ts_dir = ts_dir
         self.available = False
+        self.device: torch.device | None = None
         self.device_name = "cpu"
+        self.bpe_tok = None
         self.variants: dict[str, dict[str, Any]] = {}
+        self.active_specs: list[dict[str, Any]] = []
         self.benchmarks: dict[str, Any] = {}
 
         if not _TS_LARGE_DEPS_OK:
             return
-        required = [
-            ts_dir / "stage1_baseline.pt",
-            ts_dir / "stage1_hybrid_signed.pt",
-            ts_dir / "stage2_baseline.pt",
-            ts_dir / "stage2_hybrid_signed.pt",
-        ]
-        if not all(p.exists() for p in required):
-            return
+        with _MPS_LOCK:
+            self._sync_variants_locked()
 
-        self.device = pick_ts_large_device()
-        self.device_name = str(self.device)
-        self.bpe_tok = load_ts_large_bpe()
+    @staticmethod
+    def _normalize_codebook_vs(raw_v: Any, num_levels: int) -> list[int]:
+        if isinstance(raw_v, (list, tuple)):
+            return [int(v) for v in raw_v]
+        return [int(raw_v)] * num_levels
+
+    def _refresh_benchmark_entry(self, vid: str) -> None:
+        s1_m_path = self.ts_dir / f"stage1_{vid}_metrics.json"
+        s2_r_path = self.ts_dir / f"stage2_{vid}_results.json"
+        s1_m: dict[str, Any] = {}
+        s2_r: dict[str, Any] = {}
+        if s1_m_path.exists():
+            try:
+                s1_m = json.loads(s1_m_path.read_text()).get("final", {})
+            except (OSError, json.JSONDecodeError):
+                s1_m = self.benchmarks.get(vid, {}).get("stage1", {})
+        if s2_r_path.exists():
+            try:
+                s2_r = json.loads(s2_r_path.read_text())
+            except (OSError, json.JSONDecodeError):
+                s2_r = {}
+        if s1_m or s2_r or vid in self.variants:
+            prev = self.benchmarks.get(vid, {})
+            self.benchmarks[vid] = {
+                "stage1": s1_m or prev.get("stage1", {}),
+                "t1": s2_r.get("final_t1", prev.get("t1", {})),
+                "nucleus": s2_r.get("final_nucleus", prev.get("nucleus", {})),
+                "stage2_ready": vid in self.variants,
+            }
+
+    def _sync_variants_locked(self) -> None:
+        if not _TS_LARGE_DEPS_OK or not self.ts_dir.exists():
+            return
 
         for spec in TS_LARGE_VARIANT_SPECS:
             vid = spec["id"]
-            s1, _ = load_ts_large_s1(str(ts_dir / f"stage1_{vid}.pt"), self.device)
-            s2_ckpt = torch.load(ts_dir / f"stage2_{vid}.pt", map_location="cpu", weights_only=False)
-            gen = LargeTSNextConceptGenerator(
-                vqvae_embed_dim=s2_ckpt["vqvae_embed_dim"],
-                levels=s2_ckpt["levels"],
-                level_kinds=s2_ckpt["level_kinds"],
-                codebook_v=s2_ckpt["codebook_v"],
-                n_embd=s2_ckpt["n_embd"],
-                n_layer=s2_ckpt["n_layer"],
-                n_head=s2_ckpt["n_head"],
-                dropout=0.0,
-            )
-            gen.load_state_dict(s2_ckpt["state_dict"])
-            gen.to(self.device).eval()
-            for p in gen.parameters():
-                p.requires_grad_(False)
-            self.variants[vid] = {
-                "spec": spec,
-                "s1": s1,
-                "s2": gen,
-                "level_kinds": list(s2_ckpt["level_kinds"]),
-            }
+            if vid not in self.variants:
+                s1_path = self.ts_dir / f"stage1_{vid}.pt"
+                s2_path = self.ts_dir / f"stage2_{vid}.pt"
+                if s1_path.exists() and s2_path.exists():
+                    try:
+                        if self.device is None:
+                            self.device = pick_ts_large_device()
+                            self.device_name = str(self.device)
+                            self.bpe_tok = load_ts_large_bpe()
+                        s1, _ = load_ts_large_s1(str(s1_path), self.device)
+                        s2_ckpt = torch.load(s2_path, map_location="cpu", weights_only=False)
+                        levels = list(s2_ckpt["levels"])
+                        codebook_vs = self._normalize_codebook_vs(s2_ckpt["codebook_v"], len(levels))
+                        gen = LargeTSNextConceptGenerator(
+                            vqvae_embed_dim=s2_ckpt["vqvae_embed_dim"],
+                            levels=levels,
+                            level_kinds=s2_ckpt["level_kinds"],
+                            codebook_v=codebook_vs,
+                            n_embd=s2_ckpt["n_embd"],
+                            n_layer=s2_ckpt["n_layer"],
+                            n_head=s2_ckpt["n_head"],
+                            dropout=0.0,
+                        )
+                        gen.load_state_dict(s2_ckpt["state_dict"])
+                        gen.to(self.device).eval()
+                        for p in gen.parameters():
+                            p.requires_grad_(False)
+                        self.variants[vid] = {
+                            "spec": spec,
+                            "s1": s1,
+                            "s2": gen,
+                            "levels": levels,
+                            "level_kinds": list(s2_ckpt["level_kinds"]),
+                            "codebook_vs": codebook_vs,
+                        }
+                    except Exception:
+                        # Skip partially written or incompatible checkpoint; will retry next sync.
+                        pass
+            self._refresh_benchmark_entry(vid)
 
-            s1_m_path = ts_dir / f"stage1_{vid}_metrics.json"
-            s2_r_path = ts_dir / f"stage2_{vid}_results.json"
-            s1_m = json.loads(s1_m_path.read_text())["final"] if s1_m_path.exists() else {}
-            s2_r = json.loads(s2_r_path.read_text()) if s2_r_path.exists() else {}
-            self.benchmarks[vid] = {
-                "stage1": s1_m,
-                "t1": s2_r.get("final_t1", {}),
-                "nucleus": s2_r.get("final_nucleus", {}),
-            }
-
-        self.available = True
+        self.active_specs = [spec for spec in TS_LARGE_VARIANT_SPECS if spec["id"] in self.variants]
+        self.available = len(self.active_specs) > 0
 
     def metadata(self) -> dict[str, Any]:
-        return {
-            "available": self.available,
-            "device": self.device_name,
-            "levels": list(TS_LARGE_LEVELS) if _TS_LARGE_DEPS_OK else [],
-            "variants": TS_LARGE_VARIANT_SPECS,
-            "benchmarks": self.benchmarks,
-        }
+        with _MPS_LOCK:
+            self._sync_variants_locked()
+            return {
+                "available": self.available,
+                "device": self.device_name,
+                "levels": list(TS_LARGE_LEVELS) if _TS_LARGE_DEPS_OK else [],
+                "variants": list(self.active_specs),
+                "all_specs": TS_LARGE_VARIANT_SPECS,
+                "benchmarks": {k: dict(v) for k, v in self.benchmarks.items()},
+            }
 
     @torch.no_grad()
     def generate(self, seed: int = 42, temperature: float = 0.85, top_p: float = 0.9) -> dict[str, Any]:
-        if not self.available:
-            raise RuntimeError("Large TinyStories checkpoints are not loaded.")
         t0 = time.perf_counter()
         temperature = float(max(0.0, min(temperature, 1.5)))
         top_p = float(max(0.1, min(top_p, 1.0)))
 
         variants_out = []
         with _MPS_LOCK:
-            for spec in TS_LARGE_VARIANT_SPECS:
+            self._sync_variants_locked()
+            if not self.available or self.device is None or self.bpe_tok is None:
+                raise RuntimeError("Large TinyStories checkpoints are not loaded.")
+            for spec in self.active_specs:
                 entry = self.variants[spec["id"]]
                 stages = generate_ts_large_batch(
                     entry["s2"],
@@ -1201,18 +1259,20 @@ class LargeTSRuntime:
                     "label": spec["label"],
                     "short": spec["short"],
                     "color": spec["color"],
-                    "levels": list(TS_LARGE_LEVELS),
+                    "levels": list(entry["levels"]),
                     "level_kinds": [
                         "omp-signed" if k == "omp" else "ema" for k in entry["level_kinds"]
                     ],
+                    "codebook_vs": list(entry["codebook_vs"]),
                     "stage_texts": stage_texts,
                     "text": final_text,
                     "health": health,
                 })
+            device_name = self.device_name
 
         return {
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-            "device": self.device_name,
+            "device": device_name,
             "seed": int(seed),
             "temperature": temperature,
             "top_p": top_p,

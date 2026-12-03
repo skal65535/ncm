@@ -530,8 +530,9 @@ function renderTsLargeLevel(lvl) {
   const sizes = levelSizesFromVariants(lastTsl.variants, (TSL_META && TSL_META.levels) || []);
   document.getElementById("tsl-lvl-label").textContent = `L${lvl} (size ${sizes[lvl]}${lvl === sizes.length - 1 ? " — Final" : ""})`;
   document.getElementById("tsl-grid").innerHTML = lastTsl.variants.map(v => {
-    const featured = v.id === "hybrid_signed" ? " featured" : "";
+    const featured = v.id === "hybrid_signed_omp512" ? " featured" : "";
     const kind = v.level_kinds[lvl];
+    const vStr = v.codebook_vs && v.codebook_vs[lvl] != null ? ` · V=${v.codebook_vs[lvl]}` : "";
     const h = v.health;
     const repPct = (h.word_repeat_rate * 100).toFixed(1);
     const charPct = (h.char_repeat_rate * 100).toFixed(1);
@@ -541,7 +542,7 @@ function renderTsLargeLevel(lvl) {
         <div class="card-head">
           <div class="card-title"><span class="dot" style="background:${v.color}"></span>${esc(v.label)}</div>
           <div style="display:flex;gap:6px;align-items:center">
-            <span class="badge ${kind}">L${lvl}: ${kind}</span>
+            <span class="badge ${kind}">L${lvl}: ${kind}${vStr}</span>
             <span class="badge ${collapsed ? "collapse" : "healthy"}">${collapsed ? "collapse" : "healthy"}</span>
           </div>
         </div>
@@ -563,12 +564,16 @@ async function runTsLarge() {
   const seed = Number(document.getElementById("tsl-seed").value);
   const temperature = Number(document.getElementById("tsl-temp").value);
   const top_p = Number(document.getElementById("tsl-topp").value);
-  setStatus("tsl-status", `Sampling ${TSL_META.variants.length} 36M Large TinyStories models on ${TSL_META.device}...`);
+  setStatus("tsl-status", `Sampling ${TSL_META.variants.length} Large TinyStories models on ${TSL_META.device}...`);
   try {
     const data = await api("/api/ts_large/generate", { seed, temperature, top_p });
     if (seq !== reqSeq["tsl"]) return;
     lastTsl = data;
-    setStatus("tsl-status", `Generated in ${lastTsl.elapsed_ms} ms (${lastTsl.device}, seed=${lastTsl.seed}, T=${lastTsl.temperature.toFixed(2)}, top_p=${lastTsl.top_p.toFixed(2)})`);
+    if (data.variants.length !== TSL_META.variants.length) {
+      TSL_META = await api("/api/ts_large/meta");
+      renderTsLargeBenchTable();
+    }
+    setStatus("tsl-status", `Generated ${lastTsl.variants.length} models in ${lastTsl.elapsed_ms} ms (${lastTsl.device}, seed=${lastTsl.seed}, T=${lastTsl.temperature.toFixed(2)}, top_p=${lastTsl.top_p.toFixed(2)})`);
     renderTsLargeLevel(Number(document.getElementById("tsl-slider").value));
   } catch (err) {
     if (seq === reqSeq["tsl"]) setStatus("tsl-status", "Error: " + err.message, true);
@@ -577,24 +582,48 @@ async function runTsLarge() {
 
 function renderTsLargeBenchTable() {
   if (!TSL_META || !TSL_META.available) return;
-  const b = TSL_META.benchmarks;
+  const b = TSL_META.benchmarks || {};
+  const specs = TSL_META.all_specs || TSL_META.variants || [];
   const rows = [
     { hl: false, label: "Toy TinyStories — Baseline EMA (1.5M, 3-seed §20)", s1: "87.49%", mse: "—", flip: "11.1%", tf_mse: "0.682", ppl1: "1,135.3 ± 19.7", ppl2: "—", H: "4.118", rep: "18.6%" },
     { hl: false, label: "Toy TinyStories — Hybrid Signed (1.5M, 3-seed §20)", s1: "92.92%", mse: "—", flip: "—", tf_mse: "0.696", ppl1: "1,132.9 ± 9.5", ppl2: "—", H: "4.158", rep: "14.3%" },
   ];
-  for (const spec of TSL_META.variants) {
-    const e = b[spec.id] || {};
+  for (const spec of specs) {
+    const e = b[spec.id];
+    if (!e) continue;
     const s1 = e.stage1 || {};
+    const hasT1 = e.t1 && Object.keys(e.t1).length > 0;
+    const hasNuc = e.nucleus && Object.keys(e.nucleus).length > 0;
+    const s1Acc = s1.content_token_acc != null ? (s1.content_token_acc * 100).toFixed(2) + "%" : "—";
+    const s1Mse = s1.rel_mse != null ? s1.rel_mse.toFixed(4) : "—";
+    const s1Flip = s1.mean_flip_rate_eps005 != null ? (s1.mean_flip_rate_eps005 * 100).toFixed(2) + "%" : "—";
+    if (!hasT1 && !hasNuc) {
+      if (Object.keys(s1).length > 0) {
+        rows.push({
+          hl: false,
+          label: spec.label + " — Stage 2 running…",
+          s1: s1Acc,
+          mse: s1Mse,
+          flip: s1Flip,
+          tf_mse: "—",
+          ppl1: "pending",
+          ppl2: "pending",
+          H: "—",
+          rep: "—",
+        });
+      }
+      continue;
+    }
     for (const [suffix, m, hl] of [
-      [" — T=1.0, top_p=1.0", e.t1 || {}, spec.id === "baseline"],
-      [" — T=0.85, top_p=0.9", e.nucleus || {}, false],
+      [" — T=1.0, top_p=1.0", e.t1 || {}, false],
+      [" — T=0.85, top_p=0.9", e.nucleus || {}, spec.id === "hybrid_signed_omp512"],
     ]) {
       rows.push({
         hl,
         label: spec.label + suffix,
-        s1: s1.content_token_acc != null ? (s1.content_token_acc * 100).toFixed(2) + "%" : "—",
-        mse: s1.rel_mse != null ? s1.rel_mse.toFixed(4) : "—",
-        flip: s1.mean_flip_rate_eps005 != null ? (s1.mean_flip_rate_eps005 * 100).toFixed(2) + "%" : "—",
+        s1: s1Acc,
+        mse: s1Mse,
+        flip: s1Flip,
         tf_mse: m.teacher_forced_rel_mse != null ? m.teacher_forced_rel_mse.toFixed(4) : "—",
         ppl1: m.gen_ppl_gpt2 != null ? m.gen_ppl_gpt2.toFixed(2) : "—",
         ppl2: m.gen_ppl_gpt2_medium != null ? m.gen_ppl_gpt2_medium.toFixed(2) : "—",

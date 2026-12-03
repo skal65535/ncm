@@ -211,3 +211,32 @@ def test_http_handler_security_validation_and_static_allowlist(tmp_path: Path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_large_ts_runtime_codebook_vs_and_dynamic_stage1_pending(tmp_path: Path):
+    assert LargeTSRuntime._normalize_codebook_vs(2048, 4) == [2048, 2048, 2048, 2048]
+    assert LargeTSRuntime._normalize_codebook_vs([2048, 2048, 512, 512], 4) == [2048, 2048, 512, 512]
+
+    # Stage 1 finished for omp1024 while Stage 2 is still in flight (plus a partial .pt write)
+    (tmp_path / "stage1_hybrid_signed_omp1024_metrics.json").write_text(
+        json.dumps({"final": {"content_token_acc": 0.9987, "rel_mse": 0.1953, "mean_flip_rate_eps005": 0.0364}})
+    )
+    (tmp_path / "stage1_hybrid_signed_omp1024.pt").write_bytes(b"not-a-valid-pt-yet")
+    (tmp_path / "stage2_hybrid_signed_omp1024.pt").write_bytes(b"partial-write")
+
+    rt = LargeTSRuntime(tmp_path)
+    meta = rt.metadata()
+    assert meta["available"] is False
+    assert meta["variants"] == []
+    assert [s["id"] for s in meta["all_specs"]] == [
+        "baseline",
+        "hybrid_signed",
+        "hybrid_signed_omp1024",
+        "hybrid_signed_omp512",
+    ]
+    b = meta["benchmarks"]["hybrid_signed_omp1024"]
+    assert b["stage2_ready"] is False
+    assert b["stage1"]["mean_flip_rate_eps005"] == pytest.approx(0.0364)
+    assert b["t1"] == {}
+    assert b["nucleus"] == {}
+
