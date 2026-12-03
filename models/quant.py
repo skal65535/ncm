@@ -1166,6 +1166,7 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
         ema_scale_by_world_size=False,
         signed=False,
         clean_ste=False,
+        aux=None,
     ):
         super().__init__()
         self.embed_dim = embed_dim
@@ -1173,6 +1174,16 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
         self.sparsity = int(sparsity)
         self.ema_scale_by_world_size = bool(ema_scale_by_world_size)
         self.clean_ste = bool(clean_ste)
+        # Fine-level dropout (mirrors MultiscaleResidualVectorQuantizer): hand the decoder a
+        # z_hat truncated at a random level >= min_keep during training so coarse EMA levels
+        # stay active instead of offloading reconstruction onto the final OMP levels.
+        _fd = _cfg_get(aux, 'fine_drop', None)
+        self.fine_drop_prob = float(_cfg_get(_fd, 'prob', 0.0))
+        self.fine_drop_min_keep = int(_cfg_get(_fd, 'min_keep', 2))
+        _ps = _cfg_get(_fd, 'prob_start', None)
+        self.fine_drop_prob_start = float(_ps) if _ps is not None else None
+        self.fine_drop_anneal_steps = int(_cfg_get(_fd, 'anneal_steps', 0) or 0)
+        self.register_buffer('_fd_step', torch.zeros((), dtype=torch.long), persistent=False)
 
         self.levels = self._resolve_levels(levels)
 
@@ -1227,6 +1238,13 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
                 unit.revive_dead_atoms(flat_input_BLC.reshape(-1, self.embed_dim), support)
         return q_BLC, support, alpha
 
+    def _current_fine_drop_prob(self):
+        if self.fine_drop_prob_start is None or self.fine_drop_anneal_steps <= 0:
+            return self.fine_drop_prob
+        t = float(self._fd_step.item()) / float(self.fine_drop_anneal_steps)
+        t = min(max(t, 0.0), 1.0)
+        return self.fine_drop_prob_start + t * (self.fine_drop_prob - self.fine_drop_prob_start)
+
     def forward(self, z):
         z = z.float()
         B, L, C = z.shape
@@ -1235,6 +1253,11 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
         z_no_grad = z.detach()
         z_rest = z_no_grad if self.clean_ste else z
         z_hat = torch.zeros_like(z)
+        z_hat_keep = []
+        _fd_p = self._current_fine_drop_prob()
+        if self.training:
+            self._fd_step += 1
+        do_fine_drop = (self.training and _fd_p > 0.0 and float(torch.rand(())) < _fd_p)
         vq_loss = 0
 
         for i, level in enumerate(self.levels):
@@ -1248,12 +1271,20 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
             quantized = self._apply_quant_resi(quantized, i)
 
             z_hat = z_hat + quantized
+            if do_fine_drop:
+                z_hat_keep.append(z_hat)
             z_rest = z_rest - quantized
 
             vq_loss = vq_loss + self.commitment_cost * F.mse_loss(z_hat.detach(), z)
             vq_loss = vq_loss + F.mse_loss(z_hat, z_no_grad)
 
         vq_loss = vq_loss / num_levels
+        if do_fine_drop and len(z_hat_keep) >= 2:
+            kmin = max(self.fine_drop_min_keep - 1, 0)
+            kmax = len(z_hat_keep) - 2
+            if kmax >= kmin:
+                K = int(torch.randint(kmin, kmax + 1, ()))
+                z_hat = z_hat_keep[K]
         if self.clean_ste:
             # Exact identity STE to encoder z while keeping full gradients into OMP dictionaries
             # and quant_resi (Phi) without leaking 1.0-weight codebook MSE back into z.

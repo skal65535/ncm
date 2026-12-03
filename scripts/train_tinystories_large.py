@@ -154,17 +154,26 @@ def cmd_prepare(args):
 # ---------------------------------------------------------------------------
 
 def build_stage1_vqvae(variant: str):
-    if variant == "baseline":
+    if variant in ("baseline", "baseline_depth"):
         vq_cfg = {
             "clss": "multiscale_residual_vector_quantizer",
             "decay": 0.99,
             "epsilon": 1e-5,
             "commitment_cost": 0.25,
-            "restart_threshold": 0.0,
+            "restart_threshold": 0.005 if variant == "baseline_depth" else 0.0,
             "quant_resi": {"enabled": True, "ratio": 0.5, "share_mode": 0, "learnable_ratio": False},
             "levels": {"use_manual_levels": True, "manual_levels": list(LEVELS)},
         }
-    elif variant == "hybrid_signed":
+        if variant == "baseline_depth":
+            vq_cfg["aux"] = {"fine_drop": {"prob": 0.25, "min_keep": 3}}
+    elif variant in (
+        "hybrid_signed",
+        "hybrid_signed_depth",
+        "hybrid_signed_omp512",
+        "hybrid_signed_omp512_depth",
+        "hybrid_signed_omp1024",
+    ):
+        is_depth = variant.endswith("_depth")
         vq_cfg = {
             "clss": "hybrid_multiscale_quantizer",
             "kinds": ["ema"] * 8 + ["omp"] * 4,
@@ -174,31 +183,15 @@ def build_stage1_vqvae(variant: str):
             "decay": 0.99,
             "epsilon": 1e-5,
             "commitment_cost": 0.25,
-            "restart_threshold": 0.0,
+            "restart_threshold": 0.005 if is_depth else 0.0,
             "quant_resi": {"enabled": True, "ratio": 0.5, "share_mode": 0, "learnable_ratio": False},
             "levels": {"use_manual_levels": True, "manual_levels": list(LEVELS)},
         }
-    elif variant in ("hybrid_signed_omp512", "hybrid_signed_omp1024"):
-        # Same as hybrid_signed, but the 4 "omp" levels get a smaller per-level dictionary
-        # (512 or 1024 instead of 2048) to test whether the TS-L EMA/OMP flip-rate cliff
-        # (RESULT2.md SS21.3) is an argmax-over-V order-statistics effect: with sparsity=1,
-        # signed correlation selection is argmax over V candidate atoms, and the top-1/top-2
-        # margin among V noisy correlation values shrinks as V grows, making the OMP levels
-        # disproportionately more flip-sensitive to small input perturbations at V=2048 than
-        # at the V=512 regime where the signed+hybrid fix was found to close 98.8% of the gap.
-        vq_cfg = {
-            "clss": "hybrid_multiscale_quantizer",
-            "kinds": ["ema"] * 8 + ["omp"] * 4,
-            "sparsity": 1,
-            "signed": True,
-            "clean_ste": True,
-            "decay": 0.99,
-            "epsilon": 1e-5,
-            "commitment_cost": 0.25,
-            "restart_threshold": 0.0,
-            "quant_resi": {"enabled": True, "ratio": 0.5, "share_mode": 0, "learnable_ratio": False},
-            "levels": {"use_manual_levels": True, "manual_levels": list(LEVELS)},
-        }
+        if is_depth:
+            # RESULT2.md §22.4 depth fix: combine EMA dead-code revival (restart_threshold=0.005,
+            # scaled by level inside HybridMultiscaleQuantizer) with fine-level dropout (25% of
+            # training steps decode from a random prefix L2..L10) to prevent L2-L4 starvation.
+            vq_cfg["aux"] = {"fine_drop": {"prob": 0.25, "min_keep": 3}}
     else:
         raise ValueError(f"Unknown variant: {variant}")
 
@@ -213,7 +206,7 @@ def build_stage1_vqvae(variant: str):
         pre_quant_groupnorm=8,
         use_qk_norm=True,
     )
-    if variant == "hybrid_signed_omp512":
+    if variant in ("hybrid_signed_omp512", "hybrid_signed_omp512_depth"):
         vocab_sizes = [S1_CODEBOOK_V] * 8 + [S1_OMP_CODEBOOK_V] * 4
     elif variant == "hybrid_signed_omp1024":
         vocab_sizes = [S1_CODEBOOK_V] * 8 + [1024] * 4
@@ -921,8 +914,17 @@ def main():
     pp = sub.add_parser("prepare")
     pp.add_argument("--max-train", type=int, default=200000)
 
+    variant_choices = [
+        "baseline",
+        "baseline_depth",
+        "hybrid_signed",
+        "hybrid_signed_depth",
+        "hybrid_signed_omp512",
+        "hybrid_signed_omp512_depth",
+        "hybrid_signed_omp1024",
+    ]
     p1 = sub.add_parser("stage1")
-    p1.add_argument("--variant", choices=["baseline", "hybrid_signed", "hybrid_signed_omp512", "hybrid_signed_omp1024"], required=True)
+    p1.add_argument("--variant", choices=variant_choices, required=True)
     p1.add_argument("--steps", type=int, default=5000)
     p1.add_argument("--batch-size", type=int, default=64)
     p1.add_argument("--lr", type=float, default=5e-4)
@@ -931,7 +933,7 @@ def main():
     p1.add_argument("--eval-every", type=int, default=1000)
 
     p2 = sub.add_parser("stage2")
-    p2.add_argument("--variant", choices=["baseline", "hybrid_signed", "hybrid_signed_omp512", "hybrid_signed_omp1024"], required=True)
+    p2.add_argument("--variant", choices=variant_choices, required=True)
     p2.add_argument("--steps", type=int, default=5000)
     p2.add_argument("--batch-size", type=int, default=32)
     p2.add_argument("--lr", type=float, default=5e-4)

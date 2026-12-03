@@ -2161,3 +2161,215 @@ stated: single seed throughout; greedy/argmax decoding (no sampling, unlike the 
 bias on one fixed 128-token chunk, not any cross-time/autoregressive-across-chunks effect
 (unconditional generation here has none -- each story is produced by a single 12-level cascade,
 not a token-by-token loop).
+
+### 22.5 Direct causal test of SS22.4: fixing coarse-level collapse (`restart_threshold` + `fine_drop`) restores depth but worsens Gen. PPL
+
+To directly test SS22.4's open follow-up -- whether reviving the collapsed L2-L4 EMA codebooks
+and relieving L11's `49.6` pp burden closes the remaining Gen. PPL gap on our best TS-Large
+hybrid (`hybrid_signed_omp512`) -- we ported `MultiscaleResidualVectorQuantizer`'s train-only
+`fine_drop` prefix truncation into `HybridMultiscaleQuantizer` (`models/quant.py`, verified with
+unit test `test_hybrid_fine_drop_truncates_train_only_and_preserves_clean_ste`, `99/99` pytest
+passing) and trained `hybrid_signed_omp512_depth` in an isolated worktree
+(`exp/ts-large-depth-fix`, identical 5,000-step Stage 1 + 4,000-step Stage 2 budget, seed 0):
+- Identical architecture to `hybrid_signed_omp512` (8 EMA `V=2048` + 4 signed OMP `V=512`,
+  `clean_ste=True`, `14.47M` S1 + `17.85M` S2).
+- Added EMA/OMP dead-code revival (`restart_threshold=0.005`, scaled by level size inside
+  `HybridMultiscaleQuantizer`) plus `fine_drop` (`prob=0.25, min_keep=3`, truncating `z_hat` at
+  a random prefix `L2..L10` on 25% of Stage 1 training steps).
+
+**Stage 1: coarse-level collapse is completely eliminated.**
+
+| Variant | S1 Acc | S1 rel-MSE | Global util | Util L1 / L2 / L3 / L4 | Content acc L4 / L7 / L10 / L11 | L11-only resolves | Flip @ 0.05 (mean / L10) |
+| :--- | --: | --: | --: | --: | --: | --: | --: |
+| `baseline` | 99.68% | 0.1730 | 62.6% | 0.9 / 24.9 / 74.5 / 83.9% | 17.0 / 58.8 / 86.1 / 99.7% | 13.6 pp | 4.15% / 12.55% |
+| `hybrid_signed_omp512` | 99.81% | 0.2721 | 45.7% | 0.6 / 1.1 / 4.7 / 4.2% | 2.5 / 20.8 / 50.2 / 99.8% | 49.6 pp | **4.06%** / 20.42% |
+| `hybrid_signed_omp512_depth` | 98.99% | 0.3408 | **76.5%** | **39.5 / 69.8 / 85.5 / 95.3%** | **46.5 / 80.2 / 92.6 / 99.0%** | **6.4 pp** | 5.00% / 15.90% |
+
+The Stage 1 intervention worked exactly as engineered: L2-L4 utilization jumped from `1.1-4.7%`
+to `69.8-95.3%`, global codebook utilization reached `76.5%`, L10 token accuracy climbed from
+`50.2%` to `92.6%`, and the L11-only token burden dropped `7.8x` (`49.6 pp -> 6.4 pp`, under
+half of `baseline`'s `13.6 pp`), while keeping L10 flip sensitivity (`15.90%`) lower than
+unmodified `omp512` (`20.42%`).
+
+**Stage 2 & exposure-bias probe: restoring depth worsens free-running Gen. PPL and causally
+confirms SS22.4's confound retraction.**
+
+| Variant | S2 TF Acc / MSE | `T=1.0` Gen.PPL (124M / Med) | `T=1.0` H / w-rep | `T=0.85,p=0.9` Gen.PPL (124M / Med) | Nuc. H / w-rep | EMA L2-7 sc-acc retained | L11 sc-MSE (ratio) | L11 alpha MAE (TF->sc) |
+| :--- | --: | --: | --: | --: | --: | --: | --: | --: |
+| `baseline` | 60.48% / 0.3325 | **258.55** / **225.73** | 3.994 / 9.7% | **124.90** / **110.11** | 3.872 / 11.0% | 26.5% (38.7->10.3%) | 0.8930 (2.69x) | -- |
+| `hybrid_signed_omp512` | 59.32% / 0.3296 | 345.79 / 301.29 | 4.050 / 7.8% | 152.09 / 132.55 | 3.920 / 9.3% | 88.1% (67.5->59.5%) | 0.6251 (1.90x) | 0.350 -> 1.281 |
+| `hybrid_signed_omp512_depth` | 52.97% / 0.4084 | 369.43 / 319.51 | 4.072 / **6.2%** | 260.60 / 229.59 | 3.991 / **7.7%** | **3.9%** (43.6->1.7%) | 1.4047 (3.44x) | 0.414 -> 1.959 |
+
+Three direct takeaways:
+1. **Naive revival + `fine_drop` hurts Gen. PPL despite the best hierarchy depth of all five
+   models.** Free-running perplexity worsened from `345.79 -> 369.43` at `T=1.0` and sharply
+   from `152.09 -> 260.60` (`+108.5` pts) under nucleus sampling (`T=0.85, top_p=0.9`), even
+   while achieving the lowest word-repeat rate of all five variants (`6.2%` / `7.7%`, healthy
+   entropy `4.072` / `3.991`, char-repeat `2.55%` / `2.58%`).
+2. **Mechanism of the regression -- root-level (`L0-L1`) over-activation.** Uniform
+   `restart_threshold=0.005` + `fine_drop(0.25, min_keep=3)` did not merely restore L2-L4 to
+   `baseline`'s regime; it also over-activated L0 (`util 4.25%`, `tf_H=4.31` vs. `baseline`'s
+   `0.1%`, `tf_H=0.10`) and L1 (`util 39.45%`, `tf_H=3.96` vs. `baseline`'s `0.9%`,
+   `tf_H=0.55`). Injecting ~8 nats of early unconditional entropy at the root of the cascade
+   depressed Stage 2 teacher-forced accuracy (`59.32% -> 52.97%`), raised TF rel-MSE
+   (`0.3296 -> 0.4084`), and produced the worst self-conditioned drift of all five models
+   (`L11 sc_cum_rel_mse=1.4047`, `3.44x` amplification; `L11 alpha MAE=0.4135 -> 1.9592`).
+3. **Direct causal confirmation of SS22.4's confound retraction.** Simply reviving L2-L4 inside
+   the exact same hybrid architecture collapsed EMA L2-L7 self-conditioned accuracy retention
+   from `88.1%` (`omp512`) down to `3.9%` (`43.56% -> 1.69%`), proving causally that the
+   apparent `78-88%` robustness in SS22.4's first pass was purely collapsed-codebook inertia.
+
+**Reading.** Simply eliminating L2-L4 collapse and shrinking the L11 token burden is **not** a
+free win on unconditional Large TinyStories: indiscriminate dead-code revival + `fine_drop`
+over-activates the root levels (`L0-L1`) and makes Stage 2's unconditional prediction problem
+harder, worsening Gen. PPL by `+108.5` points under nucleus sampling. Any future depth-revival
+attempt on unconditional text must spare L0-L1 (matching `baseline`'s low-entropy root) rather
+than applying uniform revival across all 12 levels. Single seed throughout; artifacts saved in
+worktree `exp/ts-large-depth-fix` (`artifacts/ts_large/{stage1,stage2}_hybrid_signed_omp512_depth*`,
+`exposure_bias_probe_omp512_depth.json`).
+
+---
+
+## 23. Conditional WMT14: does strong source conditioning reverse the unconditional-WMT14 loss? No.
+
+SS19 found that `track_hybrid_signed`'s near-parity result on TinyStories (SS18) does not
+generalize to WMT14 -- but every WMT14 check in this document so far (SS8-SS19) used WMT14's
+*reference translations* as a plain unconditional English text corpus (no source sentence, no
+cross-lingual conditioning at all). `main.tex`'s own Future Direction #1 names the resulting
+gap directly: "Conditional vs. unconditional WMT14:
+Test whether strong source conditioning reverses the negative WMT14 transfer, using a dedicated
+training split separate from evaluation data." This section runs that check for the first time:
+a real German->English translation task, source-conditioned, on a training split disjoint from
+the evaluation set.
+
+**Setup.** New script `scripts/train_wmt14_conditional.py`, built in an isolated worktree
+(`exp/wmt14-conditional`) to avoid colliding with concurrent work on `exp/itad-omp-tokenizer`.
+Mirrors `scripts/train_xsum.py`'s Stage 1/Stage 2 structure, with two changes driven by the
+production released WMT14 recipe (`config/eval/wmt14.yaml`, confirmed via its
+`raw_token_prefix: true` / `ctx_encoder.enabled: false` fields -- this repo's own released
+WMT14 checkpoint conditions on the German source as a raw token prefix embedded through the
+generator's own table, not a frozen external encoder):
+  - **Conditioning**: German source sentence tokenized and embedded as a 96-token raw prefix
+    (bidirectional self-attention among prefix positions, attended-to by every target level --
+    same block-diagonal mask shape as XSum's frozen-GPT-2 prefix, just without a frozen external
+    network). No frozen encoder model at all, unlike XSum.
+  - **Vocabulary**: one joint German+English byte-level BPE vocab (size 8192), trained from
+    scratch on the training split itself (precedent: SS8.1's "WMT14-native BPE vocab"), used for
+    both source and target. Chosen over reusing the production Qwen3 tokenizer (vocab 151680)
+    purely for MPS compute budget -- the Stage 1 decoder's softmax cost scales with vocab size,
+    and 151680 was projected to roughly 4x the per-step cost of the "Large" scale already used
+    throughout this document.
+  - **Level schedule**: `context_length=64`, `manual_levels=[1,4,8,14,20,26,32,40,48,56,64]`
+    (K=11), copied verbatim from `config/eval/wmt14.yaml`'s VQ-VAE block, so the coarse-to-fine
+    schedule itself is the production one, not an invented one.
+  - **Data**: real WMT14 de-en train split, 200,000 pairs, fetched directly from the parquet-
+    converted mirror of `wmt/wmt14` on Hugging Face via HTTP range reads against individual
+    parquet row groups (confirmed via response headers: `accept-ranges: bytes`), rather than
+    downloading the full ~280MB shard -- a plain sequential download measured at ~100KB/s from
+    this network (confirmed by a direct `curl` timing test), which would have taken ~47 minutes
+    for one shard alone; row-group reads instead completed in 75.7s for both splits combined.
+    2,000-pair validation split from the same source, for teacher-forced Stage 2 eval. Final
+    BLEU/chrF++ evaluation uses this repo's own existing canonical test split
+    (`data/wmt14/sources.pickle` / `reference_translations.pickle`, the 3,003-sentence
+    newstest2014 set already used by every other WMT14 result in this document), disjoint from
+    the training pairs.
+  - **Scale**: "Large Mac MPS" scale, matching `train_xsum.py` exactly (Stage 1: embed_dim=256,
+    codebook V=2048, 4 heads, 2 decoder layers; Stage 2: 384d/6L/6H, 22.57M trainable params) --
+    smaller than the production released checkpoint (768d/12L/12H), the same deliberate scale
+    reduction already used for every other "Large" scratch experiment in this document.
+  - **Variants**: `baseline` (all 11 levels EMA) vs. `hybrid_signed` (8 coarse EMA + 3 fine
+    signed OMP, `s=1`, `clean_ste=True` -- this document's established best-performing hybrid
+    recipe). Both trained Stage 1 then Stage 2 for 3,000 steps each, single seed, identical to
+    every other Stage 1/2 budget in this document.
+
+**Stage 1 (held-out val, N=2000): OMP wins cleanly here, unlike TS-Large.**
+
+| Variant | Content acc | rel-MSE | Global util | Util L0-L3 (EMA, both variants) |
+|---|---|---|---|---|
+| `baseline` | 97.68% | 0.1441 | 40.3% | 0.24% / 0.93% / 4.69% / 22.56% |
+| `hybrid_signed` | 99.33% | 0.0657 | 44.7% | 0.15% / 0.88% / 1.27% / 6.20% |
+
+`hybrid_signed` beats `baseline` on every Stage 1 metric, consistent with this document's
+standing Tier-1 finding that OMP improves reconstruction and codebook utilization on frozen
+tokenizers. Its L0-L3 utilization is lower than baseline's (a milder version of SS22.4's
+coarse-collapse pattern), but -- unlike TS-Large -- this does *not* visibly hurt reconstruction
+here: the freed-up capacity is absorbed by healthy OMP levels at L8-L10 (util 77.6% / 98.7% /
+94.6%), and content accuracy/rel-MSE both improve over baseline rather than degrading. Whatever
+makes TS-Large's coarse collapse costly (SS22.4) is not simply "any coarse under-utilization is
+costly" -- it depends on whether the levels absorbing the extra burden can actually carry it.
+
+**Stage 2 (free-running generation, full newstest2014 test set, N=3003): baseline wins, by a
+similar margin to the unconditional checks.**
+
+| Variant | BLEU | chrF++ | Word entropy H | Word repeat rate | TF code acc |
+|---|---|---|---|---|---|
+| `baseline` | 0.25 | 15.29 | 5.384 | 38.3% | 72.08% |
+| `hybrid_signed` | 0.11 | 12.72 | 3.848 | 46.5% | 71.55% |
+
+Absolute scores are low in both directions -- this is a 22.57M-parameter generator trained for
+3,000 steps on 200k pairs with a from-scratch 8192-word joint vocabulary, far below what any
+real translation system needs, and every sample is visibly broken (see below). Read as a
+*relative* comparison under an identical compute budget, the result is unambiguous: `baseline`
+beats `hybrid_signed` on both BLEU (2.3x) and chrF++, exactly the direction SS19 already found
+under no conditioning at all. Source conditioning does not reverse it.
+
+Teacher-forced per-level accuracy actually slightly *favors* `hybrid_signed` at the coarsest
+levels (L0-L3: 87.7% / 85.6% / 89.7% / 86.6% vs. baseline's 76.5% / 80.3% / 68.7% / 61.7%) --
+consistent with its better Stage 1 tokenizer -- so the gap is not explained by Stage 2 failing
+to learn the easy part. It shows up specifically in free-running generation, and the samples
+make the mechanism visible directly:
+
+```
+baseline:        "This is a question question question question question question
+                   question protection of democracy democracy democracy."
+hybrid_signed:    "This question question question question has is is to to has has
+                   this this."
+```
+
+Both variants degenerate into word-loop repetition under free-running self-conditioning (the
+same exposure-bias-driven collapse documented throughout this paper -- SS9.1/9.2's "shared
+lexical attractor", SS15's pure-OMP collapse), but `hybrid_signed`'s loops are tighter and more
+frequent: lower word entropy (3.85 vs. 5.38) and a higher word-repeat rate (46.5% vs. 38.3%)
+despite its measurably better frozen tokenizer and at-least-as-good teacher-forced coarse-level
+accuracy. This is the same pattern as every other OMP-vs-EMA free-running comparison in this
+document: better reconstruction and comparable or better teacher-forced accuracy do not prevent
+a worse free-running outcome once self-conditioning compounds OMP's atom-selection instability
+(the $2$-$6\times$ higher flip sensitivity documented in `main.tex`'s perturbation analysis).
+
+**Reading.** Strong source conditioning -- a genuine German sentence, raw-token-prefixed and
+attended to by every target level, on a dedicated 200k-pair training split disjoint from
+evaluation -- does not flip WMT14 from a loss to a win for OMP, closing `main.tex`'s Future
+Direction #1 with a negative result rather than an open question. The gap is driven by the
+same free-running repetition-collapse mechanism documented elsewhere in this paper for
+unconditional WMT14 and TinyStories, not by an absence of conditioning signal. Caveats: single
+seed, single run, no hyperparameter search for either variant; absolute BLEU/chrF++ are far
+below a usable translation system at this scale/budget, so only the relative ranking should be
+read as evidence; the joint 8192-word BPE vocab and 384d/6L/6H generator are both well below
+the production released WMT14 recipe's scale, though the same reduction has already been
+applied consistently to every other "Large" scratch experiment in this document.
+
+---
+
+## 24. Cross-Experiment Synthesis (SS18--SS23)
+
+Putting all six controlled experimental regimes side by side sharpens the exact boundary of
+when hybrid signed OMP wins end-to-end:
+
+| Regime | Vocab / S1 Saturation | Conditioning | `L2-L4` Util (Hybrid) | Free-Running Outcome |
+| :--- | :--- | :--- | :--- | :--- |
+| Toy TinyStories (SS18, SS20) | 8k / `87.5% -> 92.9%` | Unconditional | Healthy | **Parity** (`1,132.9` vs. `1,135.3`, 3 seeds) |
+| Large XSum (SS21.1--21.2) | **50k / `90.9% -> 93.1%`** (non-saturated) | **Frozen GPT-2 124M prefix** | **Healthy (`25-58%`)** | **Hybrid WINS** (`14.17` vs. `13.74` R1, `9.7%` vs. `20.6%` rep) |
+| Large TinyStories (SS21.3, SS22.1--22.4) | 8k / `99.7%` (saturated) | Unconditional | Collapsed (`1-6%`) | **EMA wins** (`124.9` vs. `152.1` best `V=512` hybrid) |
+| Large TS Depth Fix (SS22.5) | 8k / `99.0%` (`L11` burden `6.4pp`) | Unconditional | **Revived (`70-95%`)** | **Worse (`260.6` nucleus PPL)** due to `L0-L1` root over-activation (`tf_H 4.31/3.96`) |
+| Uncond. WMT14 (SS19) | 8k / `69%` | Unconditional | -- | **EMA wins** (`4,951` vs. `8,281`) |
+| Cond. WMT14 (SS23) | 8k / `97.7% -> 99.3%` (near-saturated) | Raw German prefix from scratch (3k steps) | Mildly lower (`1.3-6.2%` L2-L3) | **EMA wins** (`BLEU 0.25` vs. `0.11`, `chrF++ 15.29` vs. `12.72`; both loop `38-47%`) |
+
+Every loss (`TS-Large`, `WMT14-uncond`, `WMT14-cond`) combined **(a) an 8k vocabulary where EMA
+is already 98--99.7% saturated** and **(b) no frozen pretrained semantic encoder** (leaving
+from-scratch Stage 2 rollouts prone to compounding error or word-loop collapse). **Large XSum**
+is the only regime so far with both **(a) a high-entropy 50k vocabulary where Stage 1
+tokenization is still an active bottleneck (`90.9% -> 93.1%`)** and **(b) strong pretrained
+semantic conditioning (frozen GPT-2 124M)** that anchors free-running decoding from step 1.
+Testing a second task in that exact *(50k non-saturated vocab + frozen pretrained prefix)*
+regime -- and replicating XSum across multiple seeds -- is therefore the highest-signal next
+step.

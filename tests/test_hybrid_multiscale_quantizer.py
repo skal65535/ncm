@@ -396,3 +396,47 @@ def test_clean_ste_matches_forward_and_isolates_encoder_gradient():
     assert torch.allclose(z_c.grad, w, atol=1e-6)
     assert clean.units[-1].dictionary.grad is not None
     assert clean.units[-1].dictionary.grad.abs().max().item() > 0.0
+
+
+def test_hybrid_fine_drop_truncates_train_only_and_preserves_clean_ste():
+    """fine_drop truncates z_hat to a prefix only in train() mode, leaves eval() identical,
+    keeps exact identity STE into z under clean_ste=True, and still trains fine OMP via vq_loss."""
+    torch.manual_seed(11)
+    levels = [4, 8, 16]
+    kinds = ["ema", "ema", "omp"]
+    vs = [32, 32, 32]
+    D = 16
+    qr = {"enabled": True, "ratio": 0.5, "share_mode": 0, "learnable_ratio": False}
+
+    ref = _make_hybrid(
+        levels, kinds, vs, D, sparsity=1, signed=True, commitment_cost=0.0, quant_resi=qr, clean_ste=True
+    )
+    dropped = _make_hybrid(
+        levels, kinds, vs, D, sparsity=1, signed=True, commitment_cost=0.0, quant_resi=qr, clean_ste=True,
+        aux={"fine_drop": {"prob": 1.0, "min_keep": 2}},
+    )
+    dropped.load_state_dict(ref.state_dict())
+
+    z0 = torch.randn(2, 16, D)
+
+    # 1. eval() mode ignores fine_drop and matches ref exactly.
+    ref.eval()
+    dropped.eval()
+    with torch.no_grad():
+        zh_ref, vl_ref, _, _, _ = ref(z0)
+        zh_ev, vl_ev, _, _, _ = dropped(z0)
+    assert torch.allclose(zh_ref, zh_ev, atol=1e-6)
+    assert torch.allclose(vl_ref, vl_ev, atol=1e-6)
+
+    # 2. train() mode truncates to K=1 (prefix of 2 levels, excluding final OMP level),
+    #    passes exact identity STE to z, and still trains the fine OMP dictionary via vq_loss.
+    dropped.train()
+    z_tr = z0.clone().requires_grad_(True)
+    zh_tr, vl_tr, _, _, _ = dropped(z_tr)
+    assert not torch.allclose(zh_tr, zh_ref, atol=1e-4)
+
+    w = torch.randn_like(zh_tr)
+    ((zh_tr * w).sum() + vl_tr).backward()
+    assert torch.allclose(z_tr.grad, w, atol=1e-6)
+    assert dropped.units[-1].dictionary.grad is not None
+    assert dropped.units[-1].dictionary.grad.abs().max().item() > 0.0
