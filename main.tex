@@ -25,7 +25,7 @@ in Next-Concept Modeling}}
 \author{
     Pascal Massimino\\
     \texttt{pascal.massimino@gmail.com}\\
-    \small Code \& Logs: \url{https://github.com/skal65535/ncm/tree/exp/itad-omp-tokenizer}
+    \small Code: \url{https://github.com/skal65535/ncm/tree/exp/itad-omp-tokenizer}
 }
 
 \date{November 2026}
@@ -40,49 +40,51 @@ Next-Concept Modeling (NCM) generates text in two stages: a multiscale tokenizer
 
 \section{Introduction}
 
-Next-Concept Modeling (NCM)~\cite{kumbong2026ncm} tokenizes text with a multiscale residual vector quantizer, architecturally a Residual VQ-VAE~\cite{zeghidour2021soundstream,lee2022autoregressive}. Across $K$ levels, coarsest first, each level quantizes the residual left by all coarser levels against a level-specific codebook, via plain 1-nearest-neighbor (1-NN) lookup. A Stage~2 Transformer then predicts these $K$ levels autoregressively, generating all positions within a level in parallel via block-diagonal attention.
+Next-Concept Modeling (NCM)~\cite{kumbong2026ncm} generates text in two stages. First, a multiscale residual vector quantizer (Stage~1, architecturally a Residual VQ-VAE~\cite{zeghidour2021soundstream,lee2022autoregressive}) compresses text across $K$ levels, from coarsest to finest. Each level matches the remaining residual to its single nearest neighbor (1-NN) in a level-specific codebook updated by exponential moving average (EMA). Second, a Transformer (Stage~2) predicts these $K$ levels autoregressively, generating all positions within each level in parallel via block-diagonal attention.
 
-1-NN residual quantization is a decades-old baseline in classical image and video compression, long superseded there by two refinements~\cite{zepeda2010itd,zepeda2011itad}:
+Plain 1-NN residual quantization is a classical baseline in image and video compression. Two sparse-coding refinements have long outperformed it there:
 \begin{enumerate}
-    \item \textbf{Iteration-Tuned and Aligned Dictionaries (ITAD):} rotate each level's dictionary (or, equivalently, the residual before lookup) by an orthogonal transform conditioned on the coarser signal already decoded.
-    \item \textbf{$s$-Sparse Orthogonal Matching Pursuit (OMP):} represent each residual as a weighted combination of $s > 1$ dictionary atoms chosen greedily, instead of one unscaled nearest atom.
+    \item \textbf{Aligned Dictionaries (ITAD)~\cite{zepeda2010itd,zepeda2011itad}:} Rotate each level's dictionary (or, equivalently, the residual before lookup) using an orthogonal transform conditioned on the coarser levels already decoded.
+    \item \textbf{Sparse Orthogonal Matching Pursuit (OMP)~\cite{pati1993omp,rubinstein2008batchomp}:} Represent each residual as a weighted sum of $s > 1$ greedily chosen dictionary atoms, rather than one unscaled nearest neighbor.
 \end{enumerate}
 
-\paragraph{The problem.} Do these two refinements improve NCM's tokenizer -- and, since Stage~2 is built to predict exactly one discrete index per position, do any such gains survive into \emph{free-running} generation once a Stage~2 model has to consume them? The second question is not a given. NCM's own ablations (Appendix~F.1.1 in~\cite{kumbong2026ncm}) already show reconstruction and generation diverging along one axis: shrinking the hierarchy depth $K$ barely hurts reconstruction accuracy ($\ge 99.95\%$ regardless of $K$) while generative perplexity degrades monotonically. If that divergence already happens along one axis, a tokenizer-side change along a \emph{different} axis -- dictionary geometry, not depth -- should not be assumed to transfer cleanly either. This paper tests that assumption directly, rather than taking it on faith.
+\paragraph{The question.} Do these refinements improve NCM's tokenizer, and do any gains survive into \emph{free-running} Stage~2 generation? The second part is not guaranteed. NCM's own ablations (Appendix~F.1.1 in~\cite{kumbong2026ncm}) show that shrinking the hierarchy depth $K$ barely affects reconstruction ($\ge 99.95\%$) while steadily hurting generative perplexity. Because reconstruction and generation already diverge with depth, changing dictionary geometry cannot be assumed to transfer automatically. This paper tests that transfer directly.
 
 \section{Method and Experimental Tracks}
 
-We organize our modifications around three modular tracks implemented on top of the official NCM codebase:
+We study three modular extensions of the NCM architecture:
 
 \begin{itemize}
-    \item \textbf{Track A (ITAD Orthogonal Residual Alignment):} Prior to level-$k$ 1-NN lookup, we apply a conditioning-dependent orthogonal transformation $Q_k(\hat{z}^{(k-1)})$ parameterized via Householder reflections predicted from $\hat{z}^{(k-1)}$, using a fixed nonzero offset $v_0$ to avoid gradient singularities at initialization. Track~A preserves Stage~2's exact discrete interface (one index per position).
-    \item \textbf{Track B ($s$-Sparse Cholesky-OMP Quantizer):} We replace 1-NN lookup with batched greedy OMP maintaining incremental rank-1 Cholesky updates of the active Gram matrix $G_S = D_S^\top D_S + \epsilon I$ in FP32, solving for exact orthogonal projection weights $\alpha_S = (D_S^\top D_S + \epsilon I)^{-1} D_S^\top u_k$ in $O(s^2 d)$ time. During backpropagation, support $S$ is held fixed while analytical gradients flow through the closed-form ridge-stabilized projection into both encoder and dictionary parameters.
-    \item \textbf{Track C (Stage~2 Multi-Atom Generator Adaptation):} When $s > 1$, the Stage~2 Transformer predicts an ordered $s$-tuple of distinct dictionary indices per position via $s$ parallel classification heads aligned with OMP's canonical greedy selection order (avoiding Hungarian matching), paired with a lightweight MLP regressing continuous projection weights $\hat{\alpha}_S \in \mathbb{R}^s$.
+    \item \textbf{Track A (ITAD Residual Alignment):} Before level-$k$ lookup, we apply a conditioning-dependent orthogonal transform $Q_k(\hat{z}^{(k-1)})$ built from Householder reflections. A fixed nonzero offset $v_0$ keeps gradients well-behaved at initialization. Crucially, Track~A preserves Stage~2's discrete representation (one index per position).
+    \item \textbf{Track B ($s$-Sparse Cholesky-OMP):} We replace 1-NN lookup with batched greedy OMP. At each step, incremental Cholesky updates of $G_S = D_S^\top D_S + \epsilon I$ yield exact projection weights $\alpha_S = G_S^{-1} D_S^\top u_k$ in $O(s^2 d)$ time. During backpropagation, the selected support $S$ stays fixed while gradients flow through the closed-form projection into both the encoder and dictionary.
+    \item \textbf{Track C (Multi-Atom Stage~2 Generator):} When $s > 1$, the Stage~2 Transformer predicts $s$ ordered atom indices per position using $s$ parallel heads matched to OMP's greedy selection order. A linear head regresses the continuous weights $\hat{\alpha}_S \in \mathbb{R}^s$.
 \end{itemize}
 
 \section{Experimental Setup}
 
-Because the public NCM repository ships evaluation and inference scripts without Stage~1 or Stage~2 training loops, we implement self-contained training harnesses for controlled ablations while keeping production quantizer modules strictly additive and covered by 91 unit tests.
+Because the official NCM release provides pretrained tokenizers and evaluation protocols without training scripts, we train our Stage~1 and Stage~2 models from scratch under controlled protocols across three experimental regimes:
 
 \begin{enumerate}
-    \item \textbf{Tier 1 (Frozen-Codebook Probe):} We load released pretrained NCM checkpoints unmodified, intercept per-level residuals on $N=300$ held-out samples from TinyStories~\cite{eldan2023tinystories} and WMT14 De--En~\cite{bojar2014wmt}, and compare 1-NN against 4-sparse Cholesky-OMP on the identical frozen codebooks using scale-invariant relative MSE ($\text{MSE} / \text{signal power}$) and codebook utilization ($\text{unique codes} / V$).
-    \item \textbf{Phase 1 (Trained Stage~1 Ablations):} We train from-scratch VQ-VAE tokenizers ($d=64$, $V=512$, 3,000 steps, batch size 32, AdamW) on 2,000 real TinyStories sequences and evaluate on 2,000 held-out stories across three primary variants: \texttt{baseline} (1-NN, EMA updates, $K=12$), \texttt{track\_a} (1-NN + Householder ITAD, EMA, $K=12$, 3 seeds), and \texttt{track\_b} (Cholesky-OMP, $s=4$, gradient-trained dictionary, $K=6$). To isolate dictionary-update dynamics from $s$-sparse projection, we also train a matched control \texttt{track\_b\_s1\_k12} ($s=1, K=12$, gradient-trained dictionary).
-    \item \textbf{Phase 2 (Stage~2 Generator \& Free-Running Evaluation):} Using a decoder-only Transformer (3 layers, $d_{\text{model}}=128$, 4 heads) with per-level block-diagonal attention and level-reset RoPE, we train 10 generator variants for 3,000 steps on TinyStories. Alongside teacher-forced code accuracy and latent relative MSE, we evaluate \textbf{free-running unconditional generation} (256 samples, temperature 1.0, no teacher forcing) scored with a reference GPT-2 (124M) model for generative perplexity (Gen.\ PPL), mean per-sample unigram entropy $H$, and consecutive word-repeat rate. We also test NCM's Appendix~F.3 conditioning-corruption schedule ($\text{linspace}(1.0, 0.0, K)$, mean rate $0.50$) and a coupled-head variant (\texttt{track\_c3\_gen}) where head~2 conditions on atom~1's embedding.
+    \item \textbf{Tier 1 (Frozen-Codebook Probe):} Using the official pretrained NCM tokenizers, we extract per-level residuals on $N=300$ held-out texts from TinyStories~\cite{eldan2023tinystories} and WMT14 De--En~\cite{bojar2014wmt}. On these identical frozen codebooks, we compare 1-NN against 4-sparse OMP using relative MSE ($\text{MSE}/\text{signal power}$) and codebook utilization ($\text{unique codes}/V$).
+    \item \textbf{Phase 1 (Trained Stage~1 Ablations):} We train compact VQ-VAE tokenizers from scratch ($d=64$, $V=512$, 3,000 steps, batch size 32) on 2,000 TinyStories sequences and evaluate on 2,000 held-out stories. We compare \texttt{baseline} (1-NN EMA, $K=12$), \texttt{track\_a} (ITAD + EMA, $K=12$, 3 seeds), and \texttt{track\_b} (gradient-trained OMP, $s=4, K=6$). A matched control, \texttt{track\_b\_s1\_k12} ($s=1, K=12$), separates gradient-based dictionary updates from multi-atom sparsity.
+    \item \textbf{Phase 2 (Stage~2 Free-Running Evaluation):} Using a 3-layer Transformer ($d_{\text{model}}=128$, 4 heads) with block-diagonal attention and level-reset RoPE, we train 10 generator variants for 3,000 steps on TinyStories. Beyond teacher-forced code accuracy and latent relative MSE, we score 256 \textbf{free-running} samples (temperature 1.0) with GPT-2 (124M) for generative perplexity (Gen.\ PPL), mean unigram entropy $H$, and consecutive word-repeat rate. We also test NCM's Appendix~F.3 conditioning corruption (mean rate $0.50$) and a coupled-head variant (\texttt{track\_c3\_gen}) where head~2 conditions on atom~1's embedding.
 \end{enumerate}
 
 \section{Results}
 
-\subsection{Stage 1 Tokenization: ITAD and Cholesky-OMP Improve Reconstruction}
+\subsection{Stage 1 Tokenization: ITAD and OMP Improve Reconstruction}
 
-On unmodified pretrained checkpoints (Tier~1, $N=300$), 4-sparse OMP substantially reduces relative reconstruction MSE and raises utilization across both datasets (Table~\ref{tab:tier1}). Utilization gains are largest on WMT14 ($2.60\times$), where baseline utilization is lowest ($23.2\%$), whereas relative MSE reductions are largest on TinyStories ($-56.8\%$).
+On frozen pretrained tokenizers (Table~\ref{tab:tier1}), 4-sparse OMP substantially improves both reconstruction error and codebook usage on every dataset tested. The two datasets highlight complementary strengths: relative MSE drops by more than half on TinyStories, while codebook utilization more than doubles on WMT14, where 1-NN leaves most codes unused.
 
 \begin{table}[t]
 \centering
-\caption{Tier 1 frozen-dictionary comparison ($N=300$ held-out texts) on released NCM checkpoints.}
+\caption{Tier 1 frozen-dictionary probe ($N=300$ held-out texts) on pretrained NCM tokenizers.}
 \label{tab:tier1}
+\small
+\setlength{\tabcolsep}{5pt}
 \begin{tabular}{lrrrr}
 \toprule
-Method & TinyStories rel-MSE $\downarrow$ & WMT14 rel-MSE $\downarrow$ & TinyStories Util.\ $\uparrow$ & WMT14 Util.\ $\uparrow$ \\
+Method & TS rel-MSE $\downarrow$ & WMT14 rel-MSE $\downarrow$ & TS Util.\ $\uparrow$ & WMT14 Util.\ $\uparrow$ \\
 \midrule
 1-NN (baseline) & 0.603 & 0.788 & 0.517 & 0.232 \\
 OMP ($s=4$)     & 0.261 & 0.530 & 0.723 & 0.604 \\
@@ -92,160 +94,160 @@ OMP ($s=4$)     & 0.261 & 0.530 & 0.723 & 0.604 \\
 \end{tabular}
 \end{table}
 
-When trained from scratch (Phase~1, Table~\ref{tab:stage1}), \texttt{track\_a} (ITAD) achieves a consistent $+0.7$ to $+0.9$\,pp token accuracy gain over \texttt{baseline} across all three seeds ($88.0\%, 88.4\%, 88.4\%$ vs.\ $87.4\%, 87.6\%, 87.5\%$). \texttt{track\_b} ($K=6, s=4$) reaches $96.3\%$ token accuracy at half the hierarchy depth ($K=6$ vs.\ $12$). However, the \texttt{track\_b\_s1\_k12} control decomposes this $+8.9$\,pp margin into two distinct components: $+5.2$\,pp accuracy ($+9.5$\,pp utilization) comes from replacing EMA codebook updates with gradient-trained dictionary parameters, while $+3.7$\,pp accuracy ($+1.3$\,pp utilization) represents the isolated $s$-sparse OMP subspace advantage.
+The same advantage holds when tokenizers are trained from scratch (Table~\ref{tab:stage1}). Adding ITAD alignment yields a small but consistent accuracy gain of roughly $+0.8$ percentage points across three seeds. Switching to 4-sparse OMP goes much further, reaching $96.3\%$ token accuracy at half the hierarchy depth ($K=6$ vs.\ $12$). Comparing against the matched $s=1$ control (\texttt{track\_b\_s1\_k12}) shows that roughly three-fifths of this gain comes from gradient-based dictionary learning, while the remaining two-fifths is the isolated benefit of multi-atom sparsity.
 
 \begin{table}[t]
 \centering
-\caption{Stage 1 trained tokenizer ablations on 2,000 held-out TinyStories sequences (3,000 training steps).}
+\caption{Stage 1 trained tokenizers on 2,000 held-out TinyStories sequences (3,000 steps).}
 \label{tab:stage1}
+\small
+\setlength{\tabcolsep}{5pt}
 \begin{tabular}{llrrrr}
 \toprule
-Variant & Mechanism & $K$ & $s$ & Token Acc.\ $\uparrow$ & Utilization $\uparrow$ \\
+Variant & Mechanism & $K$ & $s$ & Tok.\ Acc.\ $\uparrow$ & Util.\ $\uparrow$ \\
 \midrule
-\texttt{baseline}          & 1-NN, EMA codebook             & 12 & 1 & 87.4\% & 75.9\% \\
-\texttt{track\_a}          & 1-NN + Householder ITAD (EMA)  & 12 & 1 & 88.0\% & 77.0\% \\
-\texttt{track\_b\_s1\_k12} & Cholesky-OMP, grad-trained dict & 12 & 1 & 92.6\% & 85.4\% \\
-\texttt{track\_b}          & Cholesky-OMP, grad-trained dict &  6 & 4 & \textbf{96.3\%} & \textbf{86.7\%} \\
+\texttt{baseline}          & 1-NN, EMA codebook         & 12 & 1 & 87.4\% & 75.9\% \\
+\texttt{track\_a}          & 1-NN + ITAD (EMA)          & 12 & 1 & 88.0\% & 77.0\% \\
+\texttt{track\_b\_s1\_k12} & OMP, grad-trained dict     & 12 & 1 & 92.6\% & 85.4\% \\
+\texttt{track\_b}          & OMP, grad-trained dict     &  6 & 4 & \textbf{96.3\%} & \textbf{86.7\%} \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\subsection{Stage 2 Generation: Teacher-Forced Gains Do Not Transfer to Free-Running Rollouts}
+\subsection{Stage 2 Generation: Teacher-Forced Gains Do Not Transfer}
 
-Table~\ref{tab:stage2} summarizes all ten Stage~2 generator variants. Decoupling sparsity from depth (\texttt{track\_c1\_gen}, $K=12, s=2$) reverses our initial $K=6$ negative result (\texttt{track\_c\_gen}) on teacher-forced rel-MSE ($0.668$ vs.\ $0.674$ baseline), and \texttt{track\_a\_gen} achieves the best teacher-forced rel-MSE of all variants ($0.611$).
+When these tokenizers are paired with Stage~2 generators (Table~\ref{tab:stage2} and Figure~\ref{fig:ppl-vs-mse}), teacher-forced reconstruction looks encouraging: both ITAD and full-depth OMP outperform the EMA baseline on teacher-forced MSE. In \textbf{free-running generation}, however, the ordering reverses completely:
 
-In \textbf{free-running generation}, however, the ranking inverts:
 \begin{itemize}
-    \item \textbf{Uncorrupted OMP / Gradient-Dictionary Variants:} Despite superior teacher-forced rel-MSE, \texttt{track\_d0\_gen}, \texttt{track\_c1\_gen}, and \texttt{track\_c3\_gen} degrade free-running Gen.\ PPL by $3.3$--$4.4\times$ ($3,750$--$4,960$ vs.\ $1,119$ for \texttt{baseline\_gen}). Denser Voronoi cells and continuous projection weights $\alpha$ widen the exposure-bias surface when early predictions err. Sequential head coupling (\texttt{track\_c3\_gen}) modestly improves free-running PPL over independent heads ($3,750$ vs.\ $3,940$) at equal entropy ($3.72$).
-    \item \textbf{Conditioning Corruption and Repetition Collapse:} Training with Appendix~F.3's $50\%$ mean corruption schedule superficially lowers raw Gen.\ PPL for \texttt{track\_d0\_gen\_corr} ($228$) and \texttt{track\_c3\_gen\_corr} ($455$), but unigram entropy collapses ($2.54$ and $2.74$) and consecutive word-repeat rates jump to $43$--$52\%$ (vs.\ $15$--$17\%$ for \texttt{baseline\_gen}), visibly separating from every other variant in Figure~\ref{fig:ppl-vs-mse}(b). Substituted mean weights $\bar{\alpha}_k$ collapse entropy further to $0.94$, confirming that position-varying continuous gains $\alpha$ are load-bearing.
-    \item \textbf{Zero-Interface ITAD Control (\texttt{track\_a\_gen}):} Auditing the autoregressive sampling loop revealed an initial bug where raw embedding lookup skipped \texttt{track\_a}'s conditioning-dependent inverse rotation ($7.8\%$ relative MSE discrepancy). Once fixed (verified via bit-identical regression on \texttt{baseline\_gen}), \texttt{track\_a\_gen} achieves $1,153$ Gen.\ PPL and $4.111$ entropy---statistically tied with \texttt{baseline\_gen} ($1,119$ PPL, $4.109$ entropy) despite its $0.611$ teacher-forced rel-MSE lead.
+    \item \textbf{Naive OMP degrades rollouts severely.} Despite stronger teacher-forced reconstruction, every uncorrupted OMP generator degrades free-running perplexity by roughly $3$--$4\times$ relative to the EMA baseline. Conditioning the second atom head on the first (\texttt{track\_c3\_gen}) offers only a minor improvement.
+    \item \textbf{Conditioning corruption induces repetition collapse.} Applying NCM's $50\%$ corruption schedule appears to yield dramatic perplexity wins for two OMP variants (Table~\ref{tab:stage2}). However, tracking unigram entropy and word repetition exposes both as degenerate collapse modes (Figure~\ref{fig:ppl-vs-mse}(b)): text loops on repeated words nearly half the time, artificially lowering reference perplexity. Replacing predicted continuous weights $\alpha$ with per-level averages worsens this collapse dramatically, confirming that position-varying weights are essential.
+    \item \textbf{ITAD transfers neutrally.} With inverse rotation properly applied during autoregressive sampling (omitting it adds $7.8\%$ MSE error), ITAD matches the EMA baseline in both perplexity and entropy. Its clear teacher-forced MSE lead neither helps nor hurts free-running text.
 \end{itemize}
 
 \begin{figure}[t]
 \centering
 \includegraphics[width=\textwidth]{figure1.png}
-\caption{\textbf{(a)} Teacher-forced relative MSE vs.\ free-running Gen.\ PPL (log scale) for
-all 10 Stage~2 variants: the two metrics are not positively correlated, and the two
-lowest-PPL OMP points are the repetition-collapse artifacts, not genuine improvements.
-\textbf{(b)} Mean unigram entropy $H$ vs.\ consecutive word-repeat rate, the diagnostic that
-exposes those two artifacts (shaded region) and separates them from every non-degenerate
-variant, including \texttt{track\_a\_gen} after the inverse-rotation bug fix.}
+\caption{\textbf{(a)} Teacher-forced relative MSE vs.\ free-running Gen.\ PPL (log scale) across all 10 Stage~2 variants: better teacher-forced MSE does not predict lower Gen.\ PPL, and the two lowest-PPL OMP points are repetition-collapse artifacts. \textbf{(b)} Mean unigram entropy $H$ vs.\ consecutive word-repeat rate separates those two collapsed runs (shaded zone) from every healthy variant, including \texttt{track\_a\_gen} with inverse rotation applied.}
 \label{fig:ppl-vs-mse}
 \end{figure}
-
-Table~\ref{tab:stage2} and Figure~\ref{fig:ppl-vs-mse}(a) summarize all ten Stage~2 generator
-variants.
 
 \begin{table}[t]
 \centering
 \caption{Stage 2 teacher-forced vs.\ free-running generation ($N=256$ samples, GPT-2 reference) across 10 variants.}
 \label{tab:stage2}
-\small
+\scriptsize
+\setlength{\tabcolsep}{4pt}
 \begin{tabular}{lccccrrr}
 \toprule
-Variant & Stage 1 Tokenizer & $K$ & $s$ & Corr. & TF rel-MSE $\downarrow$ & Gen.\ PPL $\downarrow$ & Entropy $H$ \\
+Variant & Stage 1 Tokenizer & $K$ & $s$ & Corr. & TF MSE $\downarrow$ & Gen.\ PPL $\downarrow$ & $H$ \\
 \midrule
-\texttt{baseline\_gen}       & EMA 1-NN               & 12 & 1 & No  & 0.674 & \textbf{1,119} & 4.11 \\
-\texttt{track\_a\_gen}       & EMA 1-NN + ITAD (fixed)& 12 & 1 & No  & \textbf{0.611} & 1,153 & 4.11 \\
-\texttt{baseline\_gen\_corr} & EMA 1-NN               & 12 & 1 & Yes & 0.776 & 1,776 & 4.32 \\
-\texttt{track\_d0\_gen}      & Grad-dict OMP          & 12 & 1 & No  & 0.661 & 4,960 & 4.06 \\
-\texttt{track\_c\_gen}       & Grad-dict OMP          &  6 & 2 & No  & 0.694 & 4,168 & 4.08 \\
-\texttt{track\_c1\_gen}      & Grad-dict OMP          & 12 & 2 & No  & 0.668 & 3,940 & 3.72 \\
-\texttt{track\_c3\_gen}      & Grad-dict OMP (coupled)& 12 & 2 & No  & 0.674 & 3,750 & 3.72 \\
-\texttt{track\_c1\_gen\_corr}& Grad-dict OMP          & 12 & 2 & Yes & 0.678 & 2,575 & 3.33 \\
-\texttt{track\_d0\_gen\_corr}& Grad-dict OMP          & 12 & 1 & Yes & 0.678 & \emph{228 (collapse)} & \emph{2.54} \\
-\texttt{track\_c3\_gen\_corr}& Grad-dict OMP (coupled)& 12 & 2 & Yes & 0.681 & \emph{455 (collapse)} & \emph{2.74} \\
+\texttt{baseline\_gen}        & EMA 1-NN               & 12 & 1 & No  & 0.674 & \textbf{1,119} & 4.11 \\
+\texttt{track\_a\_gen}        & EMA 1-NN + ITAD        & 12 & 1 & No  & \textbf{0.611} & 1,153 & 4.11 \\
+\texttt{baseline\_gen\_corr}  & EMA 1-NN               & 12 & 1 & Yes & 0.776 & 1,776 & 4.32 \\
+\texttt{track\_d0\_gen}       & Grad-dict OMP          & 12 & 1 & No  & 0.661 & 4,960 & 4.06 \\
+\texttt{track\_c\_gen}        & Grad-dict OMP          &  6 & 2 & No  & 0.694 & 4,168 & 4.08 \\
+\texttt{track\_c1\_gen}       & Grad-dict OMP          & 12 & 2 & No  & 0.668 & 3,940 & 3.72 \\
+\texttt{track\_c3\_gen}       & Grad-dict OMP (coupled)& 12 & 2 & No  & 0.674 & 3,750 & 3.72 \\
+\texttt{track\_c1\_gen\_corr} & Grad-dict OMP          & 12 & 2 & Yes & 0.678 & 2,575 & 3.33 \\
+\texttt{track\_d0\_gen\_corr} & Grad-dict OMP          & 12 & 1 & Yes & 0.678 & \emph{228 (collapse)} & \emph{2.54} \\
+\texttt{track\_c3\_gen\_corr} & Grad-dict OMP (coupled)& 12 & 2 & Yes & 0.681 & \emph{455 (collapse)} & \emph{2.74} \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\subsection{Root Cause and Fix: A Selection-Rule Fragility, Not a Representation Problem}
+\subsection{Root Cause and Fix: A Selection-Rule Fragility}
 
-The ten-variant picture in Table~\ref{tab:stage2} raises an obvious question: is OMP's multi-atom representation \emph{inherently} harder to generate from, or is something more specific and fixable going on? A perturbation diagnostic answers this directly: encode real held-out text through a frozen tokenizer, add small Gaussian noise to the pre-quantization latent $z$, and measure what fraction of per-level atom assignments flip. At every noise magnitude, on both TinyStories and WMT14, OMP's selection flips $2$--$6\times$ more often than EMA's under identical perturbations (e.g.\ TinyStories, $\epsilon=0.05$: $11.1\%$ vs.\ $22.4\%$; WMT14: $2.2\%$ vs.\ $13.5\%$).
+\paragraph{Perturbation analysis.} Why does OMP degrade free-running rollouts? Adding small Gaussian noise to the pre-quantization latent $z$ gives a direct answer: across all noise levels on both TinyStories and WMT14, OMP atom assignments flip $2$--$6\times$ more often than EMA assignments. Small prediction errors early in generation therefore cascade rapidly into unfamiliar codes.
 
-Two decomposition controls rule out the obvious suspects. \textbf{Control A} (gradient-trained Euclidean 1-NN, isolating gradient training alone) has the \emph{same} near-random dictionary geometry as OMP, yet is \emph{more} stable than EMA ($3.6\%$ flip-rate) and generates at near-parity with \texttt{baseline\_gen} ($1{,}168$ vs.\ $1{,}119$ Gen.\ PPL) -- geometry is not the cause. \textbf{Control B} (OMP with selection switched from $|\langle u,d_j\rangle|$ to signed $\langle u,d_j\rangle$, plus a margin hinge) cuts flip-rate to $7.2\%$ while matching OMP's accuracy. Splitting Control B's two changes apart isolates the real lever: \textbf{B0a} (signed selection alone) closes $68\%$ of the free-running log-gap to EMA on its own, while \textbf{B0b} (the margin hinge alone, keeping \texttt{abs()}) makes things \emph{worse} than plain OMP ($-13.7\%$). The cause is specifically \texttt{abs()}-correlation's tolerance for near-opposite atoms tying at the same selection score -- not dictionary geometry, gradient training, or unit-norm dictionaries.
+\paragraph{Isolating the culprit.} Two controlled ablations rule out gradient training and dictionary geometry. First, a gradient-trained Euclidean 1-NN tokenizer (\textbf{Control~A}) shares OMP's near-random dictionary geometry, yet flips less often than EMA ($3.6\%$) and matches baseline generation quality. Second, switching OMP from absolute-value correlation $|\langle u, d_j\rangle|$ to signed correlation $\langle u, d_j\rangle$ (\textbf{Control~B}) slashes flip rates without hurting reconstruction. Further splitting Control~B confirms that signed selection alone closes two-thirds of the log-perplexity gap (Table~\ref{tab:fix}), whereas adding a margin loss on top of unsigned selection makes generation worse. The root cause is specifically absolute-value correlation allowing near-opposite atoms to tie and flip under tiny perturbations.
 
 \begin{table}[t]
 \centering
-\caption{Decomposing OMP's selection-rule fix and its combination with hybrid level placement (TinyStories, $N=256$).}
+\caption{Decomposing OMP's selection-rule fix and hybrid level placement (TinyStories, $N=256$).}
 \label{tab:fix}
 \scriptsize
+\setlength{\tabcolsep}{4pt}
 \begin{tabular}{llrrrrr}
 \toprule
-Variant & Mechanism & Tok.\ acc. & TF rel-MSE & Gen.\ PPL $\downarrow$ & $H$ & Log-gap \\
+Variant & Mechanism & Tok.\ acc. & TF MSE & Gen.\ PPL $\downarrow$ & $H$ & Log-gap \\
 \midrule
 \texttt{baseline\_gen}        & EMA, all 12                & 87.4\% & 0.674 & \textbf{1,119} & 4.11 & 100\% \\
-\texttt{track\_d0\_gen}       & OMP \texttt{abs()}, all 12  & 92.6\% & 0.661 & 4,960 & 4.06 & 0\% \\
-\texttt{control\_b0a\_gen}    & OMP signed, all 12          & 92.8\% & 0.767 & 1,802 & 4.39 & 68.0\% \\
-\texttt{track\_hybrid\_gen}   & EMA(0--7)+\texttt{abs()}(8--11)  & 93.0\% & 0.737 & 1,534 & 4.19 & -- \\
-\texttt{track\_hybrid\_signed\_gen} & EMA(0--7)+signed(8--11)   & 93.0\% & 0.699 & \textbf{1,123} & 4.15 & 98.8\%$^\dagger$ \\
+\texttt{track\_d0\_gen}       & OMP abs, all 12            & 92.6\% & 0.661 & 4,960 & 4.06 & 0\% \\
+\texttt{control\_b0a\_gen}    & OMP signed, all 12         & 92.8\% & 0.767 & 1,802 & 4.39 & 68.0\% \\
+\texttt{track\_hybrid\_gen}   & EMA(0--7)+abs(8--11)       & 93.0\% & 0.737 & 1,534 & 4.19 & -- \\
+\texttt{track\_hybrid\_signed\_gen} & EMA(0--7)+signed(8--11) & 93.0\% & 0.699 & \textbf{1,123} & 4.15 & 98.8\%$^\dagger$ \\
 \bottomrule
 \end{tabular}
 
-\footnotesize $^\dagger$Relative to \texttt{track\_hybrid\_gen}, not \texttt{track\_d0\_gen} -- the hybrid and pure-OMP gaps are not on the same scale.
+\footnotesize $^\dagger$Relative to \texttt{track\_hybrid\_gen} (the hybrid and pure-OMP gaps sit on different scales).
 \end{table}
 
-Two zero-retrain diagnostics on \texttt{control\_b0a} attribute its residual $32\%$ gap: swapping the true support into an otherwise teacher-forced forward pass recovers almost the entire gap to the tokenizer's own reconstruction floor, while swapping only the oracle $\alpha$ for the (possibly wrong) predicted support recovers far less---support misselection dominates $\alpha$ error roughly $7\times$. A seemingly principled fix (projecting $\alpha$ onto whichever atom is actually sampled, attenuating it when that atom is wrong) was built and tested: it is a \emph{negative} result, collapsing entropy to $2.72$ and word-repeat to $41.6\%$ despite an attractive-looking raw Gen.\ PPL of $386$---with only $\sim\!21\%$ support accuracy, the projection attenuates most levels simultaneously, starving the whole reconstruction cascade rather than suppressing individual wrong guesses.
+\paragraph{Closing the remaining gap.} Oracle-substitution tests on signed OMP show that mispredicted atom indices hurt reconstruction roughly $7\times$ more than errors in the continuous weights $\alpha$. Trying to dampen wrong guesses by projecting $\alpha$ onto the sampled atom backfires: because index accuracy is low, attenuation starves the entire cascade and triggers another repetition collapse.
 
-Combining the production-wired signed-selection fix (verified via a test that fails under the original \texttt{abs()}-sentinel code, per our standing test-proven-fix discipline) with hybrid level placement -- EMA for the $8$ coarsest levels, signed OMP only for the $4$ deepest, most data-rich ones, where the diagnostics above show OMP's disadvantage is smallest -- closes $98.8\%$ of the remaining log-gap, landing within $0.4\%$ of \texttt{baseline\_gen}'s Gen.\ PPL (Table~\ref{tab:fix}), with entropy and word-repeat-rate both squarely inside \texttt{baseline\_gen}'s own healthy range.
+A simpler structural choice works far better. Routing the $8$ coarsest levels through EMA and restricting signed OMP to the $4$ finest levels closes $98.8\%$ of the remaining gap, matching the EMA baseline with healthy entropy and repetition (Table~\ref{tab:fix}). Across three random seeds, both models achieve statistically indistinguishable perplexity ($1{,}132.9\pm9.5$ vs.\ $1{,}135.3\pm19.7$), with the per-seed winner alternating across runs.
 
-A 3-seed replication (full Stage~1/Stage~2/Gen.\ PPL pipeline, seeds $0$--$2$) confirms this is not seed luck: mean Gen.\ PPL is $1{,}135.3\pm19.7$ for \texttt{baseline\_gen} and $1{,}132.9\pm9.5$ for \texttt{track\_hybrid\_signed\_gen}, with the per-seed sign of the difference flipping between seeds.
-
-The fix is domain-specific, however. Retrained identically on WMT14, \texttt{track\_hybrid\_signed\_gen\_wmt14} is $6.7\%$ \emph{worse} than its unsigned counterpart ($8{,}281$ vs.\ $7{,}758$), moving further from \texttt{baseline\_gen\_wmt14} rather than closer -- consistent with (not proven by) a rate-distortion mechanism in which OMP's flatter coarse-level code distribution, measured directly on \texttt{control\_b0a}, costs more on WMT14's higher-entropy text.
+\paragraph{Domain boundary on WMT14.} This parity does not transfer to unconditional WMT14. Retrained identically there, signed hybrid performs slightly worse than its unsigned counterpart ($8{,}281$ vs.\ $7{,}758$, compared with $4{,}951$ for EMA), though the EMA coarse levels still prevent character-level collapse. OMP's flatter code distribution likely carries a steeper prediction cost on higher-entropy text.
 
 \subsection{Scale and Conditioning Checks: Large XSum and Large TinyStories}
 
-To test whether these conclusions are toy-scale artifacts and how conditioning affects transfer, we scale up $10$--$25\times$ in parameters and $100\times$ in training data across two Apple Silicon MPS benchmarks ($d=256$, $V=2048$): (i) \textbf{Large Conditional XSum}~\cite{narayan2018xsum} (204k train BBC articles, 50,304 GPT-2 BPE vocab, official 9-level schedule $[4,6,\dots,48]$, $33.8$M Stage~1 + $18.1$M Stage~2 conditioned on frozen GPT-2 124M article states, $N=256$ held-out test articles), and (ii) \textbf{Large Unconditional TinyStories} (200k train stories, 8,192 BPE vocab, 12-level schedule $[1,8,\dots,128]$, $16.0$M Stage~1 + $20.2$M Stage~2, $N=256$ samples scored by GPT-2 124M and GPT-2-Medium 355M).
+To test whether these patterns hold at larger scale -- and how strong conditioning changes the trade-off -- we scale up $10$--$25\times$ in parameters and $100\times$ in training data ($d=256$, $V=2048$):
+\begin{itemize}
+    \item \textbf{Large Conditional XSum}~\cite{narayan2018xsum}: 204k BBC news articles (50k vocabulary, 9 levels), $33.8$M Stage~1 + $18.1$M Stage~2 conditioned on frozen GPT-2 (124M) article states, evaluated on 256 held-out articles with ROUGE.
+    \item \textbf{Large Unconditional TinyStories}: 200k stories (8k vocabulary, 12 levels), $16.0$M Stage~1 + $20.2$M Stage~2, evaluated on 256 samples with GPT-2 (124M) and GPT-2-Medium (355M).
+\end{itemize}
 
-Scaling to 50k-vocab XSum immediately exposed a gradient bug in the hybrid quantizer: per-level EMA straight-through estimation (STE) caused the $1.0$-weight codebook MSE term $\text{MSE}(\hat{z}, \text{sg}[z])$ to leak a strong collapse gradient back into encoder $z$ (unlike RVQ, where codebook MSE has zero encoder gradient), depressing Stage~1 accuracy to $79.2\%$ vs.\ $90.9\%$ for EMA and triggering a step-500 \texttt{vq} spike ($861.8$) at $\text{lr}=10^{-3}$. Running the quantizer loop on $\text{sg}[z]$ and applying a single clean identity STE $\hat{z}_{\text{out}} = z + (\hat{z} - \text{sg}[z])$ (\texttt{clean\_ste=True}, preserving full cross-entropy gradients to OMP dictionaries and $\Phi$ while isolating $z$) eliminates the spike and lifts XSum Stage~1 content accuracy by $+13.8$\,pp to $93.1\%$ (Table~\ref{tab:scale}), beating EMA on accuracy, val CE ($0.350$ vs.\ $0.425$), and single-code flip-rate at all 9 levels.
+\paragraph{Decoupling the hybrid STE.} Scaling to 50k-vocabulary XSum revealed a gradient coupling in the hybrid tokenizer. Because per-level EMA straight-through estimation kept encoder gradients alive inside $\hat{z}$, the codebook MSE loss pushed an unintended contraction signal into the encoder, causing an early loss spike and depressing Stage~1 accuracy to $79.2\%$. Evaluating the quantizer on stop-gradient inputs $\text{sg}[z]$ and applying a single identity STE, $\hat{z}_{\text{out}} = z + (\hat{z} - \text{sg}[z])$, isolates the encoder while preserving cross-entropy gradients to the OMP dictionaries and residual projections $\Phi$. This decoupled STE eliminates the spike and boosts XSum Stage~1 accuracy to $93.1\%$, ahead of EMA on accuracy, validation cross-entropy, and single-code stability at every level (Table~\ref{tab:scale}).
 
 \begin{table}[t]
 \centering
-\caption{Large-scale MPS checks ($N=256$ eval): conditional 50k-vocab XSum ($33.8$M+$18.1$M) and unconditional 8k-vocab TinyStories ($16.0$M+$20.2$M).}
+\caption{Larger-scale evaluation ($N=256$): conditional 50k-vocab XSum ($33.8$M+$18.1$M) and unconditional 8k-vocab TinyStories ($16.0$M+$20.2$M).}
 \label{tab:scale}
 \scriptsize
-\setlength{\tabcolsep}{2.8pt}
+\setlength{\tabcolsep}{2.4pt}
 \begin{tabular}{llrrrrr}
 \toprule
 Task & Variant & S1 Acc.\ $\uparrow$ & S1 MSE $\downarrow$ & TF MSE $\downarrow$ & Primary Metric & W-Rep $\downarrow$ \\
 \midrule
-XSum ($T{=}0.0$) & \texttt{baseline} (EMA)          & 90.94\% & 0.287 & 0.625 & R1/RL: 11.79 / 9.80  & 38.7\% \\
-XSum ($T{=}0.0$) & \texttt{hybrid} v1 (old STE)     & 79.23\% & \textbf{0.122} & \textbf{0.181} & R1/RL: \textbf{15.27} / \textbf{12.64} & \textbf{6.4\%} \\
-XSum ($T{=}0.0$) & \texttt{hybrid} v4 (\texttt{clean\_ste}) & \textbf{93.06\%} & 0.463 & 0.733 & R1/RL: 13.37 / 10.95 & 22.9\% \\
-XSum ($T{=}0.7$) & \texttt{baseline} (EMA)          & 90.94\% & 0.287 & 0.625 & R1/2/L: 13.74/1.14/10.72 & 20.6\% \\
-XSum ($T{=}0.7$) & \texttt{hybrid} v4 (\texttt{clean\_ste}) & \textbf{93.06\%} & 0.463 & 0.733 & R1/2/L: \textbf{14.17}/\textbf{1.25}/\textbf{11.15} & \textbf{9.7\%} \\
+XSum ($T{=}0.0$) & Baseline (EMA)            & 90.94\% & 0.287 & 0.625 & R1/RL: 11.79 / 9.80  & 38.7\% \\
+XSum ($T{=}0.0$) & Hybrid (coupled STE)      & 79.23\% & \textbf{0.122} & \textbf{0.181} & R1/RL: \textbf{15.27} / \textbf{12.64} & \textbf{6.4\%} \\
+XSum ($T{=}0.0$) & Hybrid (decoupled STE)    & \textbf{93.06\%} & 0.463 & 0.733 & R1/RL: 13.37 / 10.95 & 22.9\% \\
+XSum ($T{=}0.7$) & Baseline (EMA)            & 90.94\% & 0.287 & 0.625 & R1/2/L: 13.74/1.14/10.72 & 20.6\% \\
+XSum ($T{=}0.7$) & Hybrid (decoupled STE)    & \textbf{93.06\%} & 0.463 & 0.733 & R1/2/L: \textbf{14.17}/\textbf{1.25}/\textbf{11.15} & \textbf{9.7\%} \\
 \midrule
-TS-L ($T{=}1.0$) & \texttt{baseline} (EMA)          & 99.68\% & 0.173 & 0.333 & PPL (124M/M): \textbf{258.6} / \textbf{225.7} & 9.7\% \\
-TS-L ($T{=}1.0$) & \texttt{hybrid} (\texttt{clean\_ste})    & \textbf{99.93\%} & \textbf{0.038} & \textbf{0.080} & PPL (124M/M): 343.0 / 300.3 & \textbf{9.2\%} \\
-TS-L ($T{=}0.85^\dagger$) & \texttt{baseline} (EMA) & 99.68\% & 0.173 & 0.333 & PPL (124M/M): \textbf{124.9} / \textbf{110.1} & \textbf{11.0\%} \\
-TS-L ($T{=}0.85^\dagger$) & \texttt{hybrid} (\texttt{clean\_ste}) & \textbf{99.93\%} & \textbf{0.038} & \textbf{0.080} & PPL (124M/M): 200.0 / 174.0 & 11.7\% \\
+TS-L ($T{=}1.0$) & Baseline (EMA)            & 99.68\% & 0.173 & 0.333 & PPL (124M/M): \textbf{258.6} / \textbf{225.7} & 9.7\% \\
+TS-L ($T{=}1.0$) & Hybrid (decoupled STE)    & \textbf{99.93\%} & \textbf{0.038} & \textbf{0.080} & PPL (124M/M): 343.0 / 300.3 & \textbf{9.2\%} \\
+TS-L ($T{=}0.85^\dagger$) & Baseline (EMA)   & 99.68\% & 0.173 & 0.333 & PPL (124M/M): \textbf{124.9} / \textbf{110.1} & \textbf{11.0\%} \\
+TS-L ($T{=}0.85^\dagger$) & Hybrid (decoupled STE) & \textbf{99.93\%} & \textbf{0.038} & \textbf{0.080} & PPL (124M/M): 200.0 / 174.0 & 11.7\% \\
 \bottomrule
 \end{tabular}
 
 \footnotesize $^\dagger$Nucleus sampling (top-$p{=}0.9$); all TS-Large runs are healthy ($H \approx 3.87$--$4.01$, char-repeat $2.2$--$2.5\%$). S1/TF MSE = relative MSE.
 \end{table}
 
-Table~\ref{tab:scale} reveals a sharp, consistent split across the two scale regimes. On \textbf{conditional XSum}, where 50k-vocab Stage~1 is not saturated and frozen GPT-2 article states anchor generation, \texttt{hybrid\_signed} (\texttt{clean\_ste}) outperforms EMA end-to-end -- winning Stage~1 accuracy ($+2.1$\,pp), all three sampled ROUGE scores ($14.17/1.25/11.15$ vs.\ $13.74/1.14/10.72$), greedy R1/RL ($13.37/10.95$ vs.\ $11.79/9.80$), and cutting parallel-decoding word repetition roughly in half ($9.7\%$ vs.\ $20.6\%$ at $T=0.7$; $22.9\%$ vs.\ $38.7\%$ greedy). On \textbf{unconditional Large TinyStories}, scaling cuts absolute Gen.\ PPL over $4\times$ ($1{,}135 \to 258.6$ at $T=1.0$, $124.9$ under nucleus sampling) and \texttt{hybrid\_signed} cuts both Stage~1 and teacher-forced rel-MSE over $4\times$ ($0.038$ vs.\ $0.173$; $0.080$ vs.\ $0.333$), yet EMA retains the free-running Gen.\ PPL lead ($258.6$ vs.\ $343.0$ at $T=1.0$; $124.9$ vs.\ $200.0$ at $T=0.85$). Because EMA Stage~1 already saturates at $99.68\%$ on 8k-vocab TinyStories, extra Stage~1 capacity cannot pay back the persistent L7$\to$L8 EMA-to-OMP flip-rate cliff ($6.1\% \to 15.5\%$, peaking at $37.7\%$ on L10 vs.\ $12.6\%$ for EMA; mean flip-rate $8.61\%$ vs.\ $4.15\%$) during unguided rollouts.
+\paragraph{Two regimes, one explanation.} Table~\ref{tab:scale} exposes a sharp contrast between conditional summarization and unconditional story generation:
+\begin{itemize}
+    \item \textbf{Conditional XSum (hybrid wins end-to-end).} Because 50k-vocabulary tokenization is not yet saturated and article representations anchor the rollout, the decoupled-STE hybrid beats EMA on Stage~1 accuracy, achieves the best sampled ROUGE-1/2/L, improves greedy ROUGE-1 and ROUGE-L, and cuts parallel-decoding word repetition roughly in half.
+    \item \textbf{Unconditional Large TinyStories (EMA stays ahead).} Scaling improves baseline perplexity more than $4\times$, and signed hybrid cuts both Stage~1 and teacher-forced MSE more than $4\times$ further. Yet EMA keeps a clear free-running perplexity lead across both sampling settings and both GPT-2 evaluators. Because EMA already reconstructs $99.7\%$ of 8k-vocabulary tokens, extra tokenizer precision cannot pay back the $2.5\times$ flip-rate jump at the EMA-to-OMP boundary (mean flip-rate $8.6\%$ vs.\ $4.2\%$) during unguided rollouts.
+\end{itemize}
 
 \section{Conclusion and Future Work}
 
-Classical sparse-coding refinements -- Householder ITAD alignment and $s$-sparse Cholesky-OMP -- deliver substantial, reproducible gains in NCM Stage~1 tokenization, cutting reconstruction error and enabling shallower hierarchies. Naively combining either with Stage~2 does not translate these gains into better free-running generation: the plain, unmodified EMA-codebook baseline beat every one of the first ten Stage~2 variants we tried, several by a wide margin even with better teacher-forced reconstruction.
+Classical sparse coding -- ITAD dictionary alignment and $s$-sparse Cholesky-OMP -- reliably improves NCM Stage~1 tokenization. Yet better reconstruction does not transfer automatically to free-running generation: the unmodified EMA baseline beat all ten of our initial Stage~2 variants, often by a wide margin.
 
-But the gap is not intrinsic to OMP's representation. A direct perturbation diagnostic located it in one specific, previously-hidden property of OMP's \texttt{abs()}-correlation atom-selection rule. Fixing that one property -- first in isolation, then combined with a hybrid architecture that routes signed OMP only to the levels where its disadvantage is smallest -- closes $98.8\%$ of the free-running gap on toy TinyStories, replicated across three seeds. Our $36$--$52$M scale checks further uncover a hybrid STE gradient leak (\texttt{clean\_ste}) and delineate where the fix pays off: signed hybrid beats EMA end-to-end on conditional 50k-vocab XSum summarization (ROUGE-1/2/L and $2\times$ lower repetition), whereas on unconditional 8k-vocab Large TinyStories -- where EMA Stage~1 already saturates at $99.7\%$ -- the persistent L7$\to$L8 perturbation cliff leaves EMA ahead on free-running Gen.\ PPL.
+Perturbation diagnostics exposed why. The main bottleneck was not OMP's sparse representation, but its absolute-value correlation selection rule, which flips $2$--$6\times$ more often under noise. Switching to signed selection and restricting OMP to the finest hierarchy levels restores baseline parity on TinyStories across three seeds.
 
-To our knowledge this is the first demonstration in this line of work that a Stage~1 sparse-coding gain can be made to survive into -- and on conditional summarization, surpass EMA in -- free-running generation, once routed around specific, measured failure modes. Teacher-forced reconstruction metrics still do not predict free-running coherence anywhere in this study, including at $36$M scale.
+Our $36$--$52$M scale checks complete the picture. Decoupling the hybrid straight-through gradient lets signed hybrid outperform EMA end-to-end on conditional 50k-vocab XSum summarization (ROUGE-1/2/L and $2\times$ lower repetition). On saturated, unconditional tasks such as Large TinyStories, however, EMA's lower rollout flip-rate still wins free-running perplexity. Across every scale tested, teacher-forced MSE never reliably predicts free-running text quality.
 
-\paragraph{Future Directions.} Five targeted follow-ups emerge directly from our diagnostics.
-
+\paragraph{Future Directions.} Five open questions follow directly from these findings:
 \begin{enumerate}
-    \item \textbf{Why doesn't the fix transfer to unconditional WMT14 (while succeeding on conditional XSum)?} Testing the rate-distortion hypothesis directly on the hybrid-signed WMT14 checkpoint -- and comparing conditional vs.\ unconditional WMT14 translation -- is the highest-leverage next diagnostic.
-    \item \textbf{Eliminating the L7$\to$L8 EMA-to-OMP handoff cliff.} Even at $36$M scale with \texttt{clean\_ste=True}, L8--L10 flip-rates remain $2$--$3\times$ above EMA; closing the intrinsic support-selection predictability gap could unlock signed OMP on saturated unconditional tasks as well.
-    \item \textbf{Multi-seed full-scale validation ($\sim$100M+ parameters, 50k+ steps):} extending our single-seed $36$--$52$M MPS checks across multiple seeds and full NCM compute budgets.
-    \item \textbf{A genuine WMT14 training split}, to re-test item~1 without reusing the same document set as our frozen-dictionary evaluation.
-    \item \textbf{Gentle corruption schedules paired with signed selection}, and systems benchmarking of OMP's gather-plus-Cholesky-solve decode -- now directly relevant given the end-to-end XSum win.
+    \item \textbf{Conditional vs.\ unconditional WMT14:} Test whether strong source conditioning reverses the negative WMT14 transfer, using a dedicated training split separate from evaluation data.
+    \item \textbf{Closing the EMA-to-OMP handoff cliff:} Reduce the $2$--$3\times$ flip-rate jump at levels 8--10 so signed OMP can match EMA even on saturated unconditional tasks.
+    \item \textbf{Multi-seed full-scale validation:} Extend our $36$--$52$M single-seed checks to multi-seed runs at $\sim\!100$M+ scale.
+    \item \textbf{Gentle corruption with signed selection:} Revisit mild conditioning corruption now that signed selection removes the worst selection instability.
+    \item \textbf{Inference latency analysis:} Compare OMP's sparse-projection cost against nearest-neighbor lookup now that conditional XSum shows an end-to-end quality gain.
 \end{enumerate}
 
-\begin{thebibliography}{9}
+\begin{thebibliography}{10}
 \bibitem{kumbong2026ncm}
 H.~Kumbong et al.
 \newblock Next-Concept Modeling: Fast, Parallel Coarse-to-Fine Text Generation.
@@ -260,6 +262,16 @@ J.~Zepeda, C.~Guillemot, and E.~Kijak.
 J.~Zepeda, C.~Guillemot, and E.~Kijak.
 \newblock Image Compression Using Sparse Representations and the Iteration-Tuned and Aligned Dictionary.
 \newblock \emph{IEEE J.\ Sel.\ Topics Signal Process.}, 5(5):1061--1073, 2011.
+
+\bibitem{pati1993omp}
+Y.~C.~Pati, R.~Rezaiifar, and P.~S.~Krishnaprasad.
+\newblock Orthogonal Matching Pursuit: Recursive Function Approximation with Applications to Wavelet Decomposition.
+\newblock In \emph{Proc.\ 27th Asilomar Conf.\ on Signals, Systems and Computers}, pages 40--44, 1993.
+
+\bibitem{rubinstein2008batchomp}
+R.~Rubinstein, M.~Zibulevsky, and M.~Elad.
+\newblock Efficient Implementation of the K-SVD Algorithm using Batch Orthogonal Matching Pursuit.
+\newblock Technical Report CS-2008-08, Computer Science Dept., Technion, 2008.
 
 \bibitem{zeghidour2021soundstream}
 N.~Zeghidour et al.
