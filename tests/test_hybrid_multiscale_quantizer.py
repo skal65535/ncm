@@ -179,6 +179,19 @@ def test_restart_threshold_forwarded_to_ema_units_too():
     assert vq.units[0].restart_threshold == pytest.approx(0.3 * levels[0])
 
 
+def test_restart_threshold_accepts_per_level_list_root_sparing():
+    # Track B B3+hybrid follow-up (TRACK_B.md): restart_threshold may be a per-level list so
+    # root levels can be exempted (0.0) while others get real revival (>0), matching
+    # MultiscaleResidualVectorQuantizer's restart_threshold_per_level.
+    embed_dim = 8
+    levels = [4, 8, 16]
+    vq = _make_hybrid(levels, ["ema", "ema", "omp"], [32, 32, 32], embed_dim, sparsity=1,
+                       restart_threshold=[0.0, 0.02, 0.05], restart_decay=0.9)
+    assert vq.units[0].restart_threshold == pytest.approx(0.0)
+    assert vq.units[1].restart_threshold == pytest.approx(0.02 * levels[1])
+    assert vq.units[2].restart_threshold == pytest.approx(0.05 * levels[2])
+
+
 def test_registry_and_vqvae_integration():
     assert vector_quantizers["hybrid_multiscale_quantizer"] == "models.quant.HybridMultiscaleQuantizer"
 

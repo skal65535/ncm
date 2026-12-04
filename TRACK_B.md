@@ -630,12 +630,19 @@ same parameter count class) upgrade over plain EMA.
 | `b3_taperedv` | sizing/revival (orthogonal) | 91.33% | 0.2126 | **12.08**/1.50/**10.20** | 36.3% |
 | `b4_gainshape` | {2,3} cosine+gain | 91.58% | 0.3603 | 10.35/1.57/8.85 | 41.3% |
 | `b5_combined` | {1,2} gradient+cosine | 88.72% | 0.5600 | 7.84/1.27/7.12 | 60.2% |
-| `hybrid_signed_v4` | {1,2,3} via OMP | **93.06%** | **0.4627*** | **13.37**/**1.34**/**10.95** | **22.9%** |
+| `hybrid_signed_v4` | {1,2,3} via OMP | **93.06%** | 0.4627* | 13.37/1.34/10.95 | 22.9% |
+| `b6_taperedv_hybrid` | {1,2,3} via OMP + sizing/revival | 80.99%* | **0.1128** | **14.31**/1.45/**11.78** | **9.0%** |
 
-*\*`hybrid_signed_v4`'s rel_mse is worse than B1/B3/B4's despite winning on content_acc and
-generation quality -- a reminder (recurring throughout Track B) that Stage 1 continuous
-reconstruction fidelity, discrete content accuracy, and Stage 2 free-running generation
-quality are three only-loosely-correlated axes, not one proxy for the others.*
+*\*`hybrid_signed_v4`'s rel_mse (0.4627) is worse than B1/B3/B4's despite winning on
+content_acc and (until B6) generation quality. `b6_taperedv_hybrid` sharpens the same
+decoupling in the other direction: the *worst* content_acc in the table (80.99%, even below
+`b2_gradtrained`'s collapsed-codebook 83.12%) paired with the *best* rel_mse and the single
+best greedy generation result in all of Track B -- a reminder (recurring throughout this
+document) that Stage 1 continuous reconstruction fidelity, discrete content accuracy, and
+Stage 2 free-running generation quality are three only-loosely-correlated axes, not one proxy
+for the others. Note this table is greedy-only: under sampled (T=0.7) decoding
+`b6_taperedv_hybrid` is the weakest of these three variants on ROUGE despite still having the
+lowest repetition rate -- see "Follow-up (a) resolved" below for the full regime-split table.*
 
 **Recommendations for `main.tex` / RESULT3.md's Track B merge:**
 1. Report B3 as a positive, actionable finding: tapered-V + root-sparing revival is a
@@ -647,12 +654,102 @@ quality are three only-loosely-correlated axes, not one proxy for the others.*
    that OMP's specific closed-form training mechanism matters, since the obvious "maybe it's
    just gradient training" or "maybe it's just the gain term" shortcuts have now been directly
    ruled out rather than merely left untested.
-3. Flag two concrete follow-ups beyond this track's scope: (a) does combining B3's sizing/
-   revival fix with `hybrid_signed`'s actual OMP levels compound further, and (b) B5's
-   99%-utilization-but-worst-generation result deserves its own exposure-bias-style probe
-   (self-conditioned rollout, as in RESULT2.md SS22.4) to understand *why* a well-conditioned
-   gradient-trained codebook generates worse than a collapsed one -- not resolved here.
-4. All results are single-seed (seed 0) XSum-only screening, per RESULT3.md's own stated
+3. Two follow-ups beyond this track's original scope, both now addressed below: (a) B3's
+   sizing/revival fix *does* compound with `hybrid_signed`'s actual OMP levels (B6, see
+   below) -- it beats `hybrid_signed_v4` on every greedy ROUGE number while more than
+   halving its repetition rate, though the win does not hold under sampled decoding, where
+   B6 is the weakest of the three; and (b) B5's 99%-utilization-but-worst-generation result,
+   resolved via an exposure-bias probe ("Follow-up (b) resolved" section below) -- fixing
+   B2's codebook collapse made L6-L8 do real, high-entropy work, which is exactly what
+   exposure bias needs to hurt; the collapsed codebook's apparent self-conditioning
+   "robustness" was inertia from having nothing real left to predict, not a genuine strength.
+4. B6 is a candidate headline result in its own right, not just a footnote: it is the best
+   greedy-decoding generation result in all of Track B (including vs. `hybrid_signed_v4`
+   itself), produced by combining two independently-motivated, zero-extra-mechanism fixes
+   (tapered sizing + root-sparing revival). Whether to report it as the paper's recommended
+   configuration depends on which decoding regime the paper treats as primary -- worth a
+   an explicit decision before merging, since greedy and sampled tell different stories here.
+5. All results are single-seed (seed 0) XSum-only screening, per RESULT3.md's own stated
    protocol ("Track B — XSum seed=0 Screening First"); B5's multi-seed/CNN-DailyMail
    cross-check was superseded by the ingredient-combination question once B1/B2/B4 all fell
    short individually, so no result here has been confirmed beyond a single seed/dataset.
+
+## Follow-up (a) resolved: B3 + hybrid_signed compound -- a decoding-regime-dependent win
+
+**B6 (`b6_taperedv_hybrid`)**: `hybrid_signed_v4`'s exact recipe (`kinds=["ema"]*6+["omp"]*3`,
+`sparsity=1`, `signed=True`, `clean_ste=True`) combined with B3's tapered vocab sizes
+(`[512,512,1024,1024,2048,2048,4096,4096,4096]`) and root-sparing revival
+(`restart_threshold=[0.0,0.0]+[0.01]*7`, applied to both the EMA and the OMP levels via a new
+per-level-list generalization of `HybridMultiscaleQuantizer`'s `restart_threshold`, mirroring
+the one already built for `MultiscaleResidualVectorQuantizer` in B3). Zero other changes --
+same Stage 2 architecture, same seed, same step budgets (Stage 1: 5000 steps, Stage 2: 3000).
+
+| Variant | Greedy R1/R2/RL | Greedy rep | Sampled (T=0.7) R1/R2/RL | Sampled rep | TF code acc | rel_mse |
+|---|---|---:|---|---:|---:|---:|
+| `b3_taperedv` (EMA only) | 12.08/1.50/10.20 | 36.3% | 13.88/1.41/10.98 | 19.9% | 52.04% | 0.5499 |
+| `hybrid_signed_v4` (OMP, flat V) | 13.37/1.34/10.95 | 22.9% | 14.17/1.25/11.15 | 9.7% | 48.17% | 0.7327 |
+| `b6_taperedv_hybrid` (combined) | **14.31**/**1.45**/**11.78** | **9.0%** | 13.07/1.06/10.35 | **4.6%** | **50.80%** | **0.2904** |
+
+**The fixes compound, but the win is decoding-regime-dependent -- not a clean sweep.** Under
+greedy decoding, B6 beats `hybrid_signed_v4` on every single ROUGE number (R1 +0.94, R2 +0.11,
+RL +0.83) while more than halving its repetition rate (22.9% -> 9.0%) -- the best greedy result
+in all of Track B, EMA or OMP. Stage 1 fidelity also improves on both axes simultaneously:
+best teacher-forced code accuracy (50.80%) and by far the best rel_mse (0.2904, vs.
+`hybrid_signed_v4`'s oddly-poor 0.7327 -- the same Stage-1/Stage-2 decoupling noted throughout
+this document, here resolved in B6's favor on both sides at once). But under sampled (T=0.7)
+decoding, B6 is the *worst* of the three on ROUGE (13.07/1.06/10.35, below even `b3_taperedv`
+alone on R2/RL) despite still having the lowest repetition rate (4.6%). The most consistent
+reading: B3's tapered-V + root-sparing fix mainly helps by suppressing the specific repetition
+failure mode that dominates *greedy* decoding for both EMA and OMP (both B3 and B6 roughly
+halve or better their non-tapered counterpart's greedy repetition rate), which is where greedy
+ROUGE gains come from; sampling already breaks most repetition loops via randomness on its
+own, so that lever does less there, and whatever the tapered-V capacity reallocation costs
+OMP's own alpha calibration under sampling is left exposed instead. Scope caveat: single
+seed, single run per variant -- the sampled-vs-greedy split is a real, measured pattern in
+this data, not yet confirmed to generalize across seeds.
+
+## Follow-up (b) resolved: exposure-bias probe explains B5's paradox
+
+`scripts/probe_exposure_bias_xsum.py` ports RESULT2.md SS22.4's methodology (teacher-forced
+vs. self-conditioned/greedy cascade, same real held-out examples, no retraining) from Large
+TinyStories to XSum's conditional setting, run on `baseline`, `hybrid_signed_v4`,
+`b1_spherical`, `b2_gradtrained`, and `b5_combined` (N=512 test examples each, frozen seed-0
+checkpoints). Full per-level table: `artifacts/xsum_exp/exposure_bias_probe_xsum.json`.
+
+**The paradox resolves cleanly, and runs the *opposite* direction from SS22.4's TS-Large
+finding.** There, a collapsed codebook looked "exposure-bias-robust" only because it had
+nothing real left to disturb (near-constant predictions survive self-conditioning trivially).
+Exactly that mechanism is visible again at L6-L8 here, but this time it explains why the
+*fixed* codebook (B5) generates worse than the *collapsed* one (B2), not the other way round:
+
+| Variant | L6 retain (tf-\>sc) | L7 retain | L8 retain | L6-L8 util (Stage 1) |
+|---|---:|---:|---:|---|
+| `b2_gradtrained` (collapsed) | 88.5% (65.80%\->58.20%) | 83.0% (69.08%\->57.34%) | 67.1% (67.84%\->45.50%) | 10.4% / 7.2% / 26.7% |
+| `hybrid_signed_v4` (OMP) | 86.3% (51.73%\->44.65%) | 43.7% (27.50%\->12.00%) | 49.8% (56.71%\->28.22%) | n/a (OMP support, not EMA util) |
+| `baseline` (plain EMA, live) | 63.6% (57.36%\->36.51%) | 51.5% (53.36%\->27.46%) | 50.7% (77.03%\->39.04%) | 24.9-83.9% (SS22.4 TS-Large ref.) |
+| `b5_combined` (fixed) | 46.6% (26.54%\->12.35%) | 22.5% (33.25%\->7.50%) | **15.7%** (46.31%\->7.26%) | **99.2% / 99.1% / 98.7%** |
+
+B5's L6-L8 retention is the *worst of all five variants at every one of the three levels*,
+and its absolute self-conditioned accuracy at L7/L8 (7.50%/7.26%) is also the worst of any
+variant at those levels in absolute terms (vs. `b2_gradtrained`'s 57.34%/45.50%,
+`hybrid_signed_v4`'s 12.00%/28.22%, `baseline`'s 27.46%/39.04%). B5's self-conditioned
+cumulative rel_mse at L8 (1.5407) is likewise the worst of the five.
+
+**Reading.** B2's codebook collapse (L6-L8 util 7-27%) is not a defect that self-conditioning
+happens to tolerate -- it *is* the reason self-conditioning looks tolerable there: with the
+codebook nearly dead, "predicting" L6-L8 is close to predicting a constant, so teacher-forced
+and self-conditioned inputs barely change the answer (exactly SS22.4's retracted-but-real
+"collapsed-codebook inertia," reproduced here on a different dataset/architecture). B5's fix
+(cosine selection, driving util to 99%) succeeds at making L6-L8 do real, high-entropy,
+actually-discriminating work -- but that is precisely what hands the self-conditioned cascade
+a real task to get wrong, and it gets it badly wrong: worse retention and worse absolute
+self-conditioned accuracy than every other Track B variant, including the collapsed one it
+replaced. Codebook utilization and exposure-bias robustness are not merely uncorrelated in
+Track B's data -- fixing the former directly increased vulnerability to the latter. This is
+also consistent with why `hybrid_signed_v4`'s OMP levels, despite being fully live (not
+collapsed), still beat B5 on generation: OMP's closed-form support+alpha mechanism retains
+substantially more L6 accuracy under self-conditioning (86.3%, matching B2's collapsed-level
+inertia almost exactly) despite not collapsing, something no EMA-based fix in Track B
+reproduced. Scope caveats: single seed, greedy self-conditioning only (no sampled/nucleus
+rollout), N=512 held-out examples, and (as in SS22.4) this measures only within-block
+(cross-level) exposure bias on one fixed-length cascade, not cross-chunk autoregressive drift.
