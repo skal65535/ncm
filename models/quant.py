@@ -1361,16 +1361,28 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
                 d = 1.0 - (1.0 - d) / dist.get_world_size()
             return d
 
+        # Track B B3+hybrid follow-up (TRACK_B.md): restart_threshold may be a per-level list
+        # (root-sparing revival, e.g. 0.0 on L0-L1 + >0 elsewhere) instead of one global
+        # scalar, matching MultiscaleResidualVectorQuantizer's restart_threshold_per_level.
+        # Duck-typed length check since an OmegaConf-sourced list arrives as a ListConfig.
+        _rt_is_seq = hasattr(restart_threshold, '__len__') and not isinstance(restart_threshold, str)
+
+        def _restart_threshold_for_level(i):
+            if _rt_is_seq:
+                return float(restart_threshold[min(i, len(restart_threshold) - 1)])
+            return float(restart_threshold)
+
         def _make_unit(i, kind, vs, level):
+            rt = _restart_threshold_for_level(i)
             if kind == "ema":
                 return _EmaCodebookLevel(vs, embed_dim, decay=_decay_for_level(i), epsilon=epsilon,
-                                          restart_threshold=restart_threshold * level)
+                                          restart_threshold=rt * level)
             if kind == "ema_gain":
                 return _EmaGainCodebookLevel(vs, embed_dim, decay=_decay_for_level(i), epsilon=epsilon,
-                                              restart_threshold=restart_threshold * level)
+                                              restart_threshold=rt * level)
             return BatchedCholeskyOMP(num_atoms=vs, dim=embed_dim, sparsity=self.sparsity,
                                       eps=omp_eps, coherence_thresh=coherence_thresh,
-                                      restart_threshold=restart_threshold * level, restart_decay=restart_decay,
+                                      restart_threshold=rt * level, restart_decay=restart_decay,
                                       signed=signed, pursuit=pursuit)
 
         self.units = nn.ModuleList([

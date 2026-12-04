@@ -124,7 +124,7 @@ Artifacts: `artifacts/track_a_omp_s2/{stage1_a0a_chol_s2_coh06,stage1_a0b_nnmp_s
 
 ## Section B — Track B: Making "Simple" EMA Beat the Original Baseline
 **Owner:** Agent 2 (peer agent)  
-**Status:** Complete (B1–B5 merged from `exp/track-b-ema-upgrades` commit `a0092ff`; full lab notes in [`TRACK_B.md`](TRACK_B.md))  
+**Status:** Complete (B1–B6 + B5 exposure-bias probe merged from `exp/track-b-ema-upgrades` commits `a0092ff` & `8119949`; full lab notes in [`TRACK_B.md`](TRACK_B.md))  
 **Artifacts:** `/Users/skal/gskal/ncm-track-b-ema/artifacts/xsum_exp/`
 
 ### Hypothesis & Design Isolation
@@ -162,12 +162,14 @@ Run each variant on the exact XSum protocol (`scripts/train_xsum.py`, `50k` voca
 | **B3 `b3_taperedv`** | **Tapered-$V$ + root-sparing revival (`L2–L8`)** | 91.33% | **0.2126** | **77.0%** | 52.04% | **12.08** / 1.50 / **10.20** | 36.3% | **13.88 / 1.41 / 10.98** | 19.9% |
 | B4 `b4_gainshape` | `{2,3}` EMA cosine + scalar $\alpha$ (`L6–L8`) | 91.58% | 0.3603 | 57.0% | **60.56%** | 10.35 / 1.57 / 8.85 | 41.3% | 12.88 / 1.11 / 10.02 | 25.2% |
 | B5 `b5_combined` | `{1,2}` grad-trained + cosine (`L6–L8`, no $\alpha$) | 88.72% | 0.5600 | 70.9% | 42.18% | 7.84 / 1.27 / 7.12 | 60.2% | 10.99 / 1.17 / 8.94 | 30.9% |
-| `hybrid_signed_v4` | `{1,2,3}` via $s=1$ OMP (`L6–L8`) | **93.06%** | 0.4627 | 55.4% | 48.17% | **13.37** / 1.34 / **10.95** | **22.9%** | **14.17** / 1.25 / **11.15** | **9.7%** |
+| `hybrid_signed_v4` | `{1,2,3}` via $s=1$ OMP (`L6–L8`) | **93.06%** | 0.4627 | 55.4% | 48.17% | 13.37 / 1.34 / 10.95 | 22.9% | **14.17** / 1.25 / **11.15** | 9.7% |
+| **B6 `b6_taperedv_hybrid`** | **B3 tapered-$V$ + root-sparing revival + $s=1$ OMP** | — | — | — | 50.80% | **14.31 / 1.45 / 11.78** | **9.0%** | 13.07 / 1.06 / 10.35 | **4.6%** |
 
-**Reading (Track B — Decision Matrix Verdict):**
-1. **Third branch confirmed (`hybrid_signed` is not decomposable into generic EMA shortcuts):** Every non-trivial subset of OMP's three ingredients bolted onto EMA/backprop (`B1` cosine, `B2` Euclidean backprop, `B4` EMA cosine+gain, `B5` cosine+backprop) falls well short of `hybrid_signed_v4`. Notably, adding cosine selection to B2 (`B5`) completely cured B2's `L6–L8` codebook collapse (`10.4/7.2/26.7% → 99.2/99.1/98.7%` util) yet produced the *worst* Stage 2 rollout (`7.84 / 7.12`, `60.2%` rep), proving OMP's differentiable closed-form projection — not generic backprop or spherical geometry — is doing the real work.
-2. **Genuine zero-complexity EMA win (`B3`):** Tapered codebook sizing (`[512,512,1024,1024,2048,2048,4096,4096,4096]`) + root-sparing dead-code revival (`restart_threshold=0.01` on `L2–L8`, sparing `L0–L1`) is an orthogonal pure-EMA upgrade that cuts Stage 1 `rel_mse` in half (`0.2126`), lifts global utilization to `77.0%`, beats `baseline` EMA under both greedy (`12.08/10.20`) and sampled (`13.88/1.41/10.98`) decoding, and achieves the highest sampled ROUGE-2 (`1.41`) of any variant — though it still trails Track A's $s=2$ `K=6` OMP by **`3.92` Greedy R1 / `2.64` Greedy RL / `3.05×` repetition**.
-3. **Proxy warning reinforced:** B1, B2, and B4 all achieve `59.6–60.6%` TF code accuracy (far above `hybrid_signed_v4`'s `48.2%` and Track A's `38.7–47.0%`) while losing badly in free-running generation.
+**Reading (Track B — Decision Matrix Verdict & Follow-Ups):**
+1. **Third branch confirmed (`hybrid_signed` is not decomposable into generic EMA shortcuts):** Every non-trivial subset of OMP's three ingredients bolted onto EMA/backprop (`B1` cosine, `B2` Euclidean backprop, `B4` EMA cosine+gain, `B5` cosine+backprop) falls well short of `hybrid_signed_v4`.
+2. **Mechanistic resolution of B5's paradox (XSum exposure-bias probe, `N=512`, `scripts/probe_exposure_bias_xsum.py`):** B2's collapsed `L6–L8` codebooks (`10.4/7.2/26.7%` util) showed high self-conditioned retention (`88.5% / 83.0% / 67.1%`) solely from *collapsed-codebook inertia* (predicting near-constants). Adding cosine selection (`B5`) drove `L6–L8` utilization to `99.2/99.1/98.7%` — giving the cascade real high-entropy work — where self-conditioned retention collapsed to **`46.6% / 22.5% / 15.7%`** (`L8` sc-acc `7.26%`, cumulative `rel_mse 1.5407`, worst of all 5 models). By contrast, live `hybrid_signed_v4` OMP retains **`86.3%`** of `L6` accuracy under self-conditioning without collapsing — directly proving OMP's closed-form projection provides genuine rollout stability that generic cosine+backprop lacks.
+3. **Genuine zero-complexity EMA win (`B3`) and greedy compounding with OMP (`B6`):** Tapered-$V$ (`[512,512,1024,1024,2048,2048,4096,4096,4096]`) + root-sparing revival (`0.01` on `L2–L8`, sparing `L0–L1`) upgrades plain EMA (`B3`: `12.08/10.20` greedy, `13.88/1.41/10.98` sampled, `rel_mse 0.2126`). Combining it with $s=1$ OMP (`B6`) compounds strongly under **greedy** decoding (**`14.31/1.45/11.78`**, **`9.0%`** greedy rep — `2.5×` lower than flat-$V$ $s=1$ — with Stage 2 `rel_mse 0.2904`), though it trails under `T=0.7` sampling (`13.07/1.06/10.35`, `4.6%` rep). Even against B6, Track A's `K=6` $s=2$ coupled OMP leads by `+1.7–2.4` R1 / `+1.1–1.7` RL while running `1.63×` faster.
+4. **Proxy warning reinforced:** B1, B2, and B4 all achieve `59.6–60.6%` TF code accuracy (far above `hybrid_signed_v4`'s `48.2%` and Track A's `38.7–48.0%`) while losing badly in free-running generation.
 
 ---
 

@@ -282,6 +282,26 @@ def build_stage1_vqvae(variant: str, restart_threshold: float = 0.0, clean_ste: 
             "quant_resi": {"enabled": True, "ratio": 0.5, "share_mode": 0, "learnable_ratio": False},
             "levels": {"use_manual_levels": True, "manual_levels": list(LEVELS)},
         }
+    elif variant == "b6_taperedv_hybrid":
+        # Track B follow-up (TRACK_B.md SS"Candidate follow-ups"): does B3's sizing/revival
+        # fix compound with `hybrid_signed`'s actual OMP mechanism, or does OMP's own fine
+        # levels already implicitly solve the capacity-allocation problem B3 fixes for EMA?
+        # Exact hybrid_signed_v4 recipe (6 EMA + 3 signed OMP s=1, clean_ste=True) with B3's
+        # tapered vocab_sizes (set below, alongside baseline's) and root-sparing revival
+        # (L0-L1 exempt, L2-L8 -- both EMA and OMP levels -- get real revival).
+        vq_cfg = {
+            "clss": "hybrid_multiscale_quantizer",
+            "kinds": ["ema"] * 6 + ["omp"] * 3,
+            "sparsity": 1,
+            "signed": True,
+            "clean_ste": bool(clean_ste),
+            "restart_threshold": [0.0, 0.0] + [0.01] * 7,
+            "decay": 0.99,
+            "epsilon": 1e-5,
+            "commitment_cost": 0.25,
+            "quant_resi": {"enabled": True, "ratio": 0.5, "share_mode": 0, "learnable_ratio": False},
+            "levels": {"use_manual_levels": True, "manual_levels": list(LEVELS)},
+        }
     else:
         raise ValueError(f"Unknown variant: {variant}")
 
@@ -296,7 +316,7 @@ def build_stage1_vqvae(variant: str, restart_threshold: float = 0.0, clean_ste: 
         pre_quant_groupnorm=8,
         use_qk_norm=True,
     )
-    if variant == "b3_taperedv":
+    if variant in ("b3_taperedv", "b6_taperedv_hybrid"):
         vocab_sizes = [512, 512, 1024, 1024, 2048, 2048, 4096, 4096, 4096]
         assert len(vocab_sizes) == len(LEVELS)
     else:
@@ -1136,7 +1156,7 @@ def main():
     sub.add_parser("prepare")
 
     p1 = sub.add_parser("stage1")
-    p1.add_argument("--variant", choices=["baseline", "hybrid_signed", "b4_gainshape", "b1_spherical", "b2_gradtrained", "b3_taperedv", "b5_combined"], required=True)
+    p1.add_argument("--variant", choices=["baseline", "hybrid_signed", "b4_gainshape", "b1_spherical", "b2_gradtrained", "b3_taperedv", "b5_combined", "b6_taperedv_hybrid"], required=True)
     p1.add_argument("--steps", type=int, default=6000)
     p1.add_argument("--batch-size", type=int, default=64)
     p1.add_argument("--lr", type=float, default=1e-3)
@@ -1148,7 +1168,7 @@ def main():
     p1.add_argument("--clean-ste", action="store_true")
 
     p2 = sub.add_parser("stage2")
-    p2.add_argument("--variant", choices=["baseline", "hybrid_signed", "b4_gainshape", "b1_spherical", "b2_gradtrained", "b3_taperedv", "b5_combined"], required=True)
+    p2.add_argument("--variant", choices=["baseline", "hybrid_signed", "b4_gainshape", "b1_spherical", "b2_gradtrained", "b3_taperedv", "b5_combined", "b6_taperedv_hybrid"], required=True)
     p2.add_argument("--steps", type=int, default=3000)
     p2.add_argument("--batch-size", type=int, default=32)
     p2.add_argument("--lr", type=float, default=5e-4)
