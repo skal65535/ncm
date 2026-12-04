@@ -124,8 +124,8 @@ Artifacts: `artifacts/track_a_omp_s2/{stage1_a0a_chol_s2_coh06,stage1_a0b_nnmp_s
 
 ## Section B — Track B: Making "Simple" EMA Beat the Original Baseline
 **Owner:** Agent 2 (peer agent)  
-**Status:** Assigned — awaiting Agent 2 handoff (`TRACK_B.md` / branch merge)  
-**Artifacts:** `artifacts/track_b_ema/`
+**Status:** Complete (B1–B5 merged from `exp/track-b-ema-upgrades` commit `a0092ff`; full lab notes in [`TRACK_B.md`](TRACK_B.md))  
+**Artifacts:** `/Users/skal/gskal/ncm-track-b-ema/artifacts/xsum_exp/`
 
 ### Hypothesis & Design Isolation
 `models/quant.py` (`MultiscaleResidualVectorQuantizer`) already detaches `z_rest = z.detach().clone()` (clean STE). Therefore, on the finest 3 levels (`L6–L8`), only **three ingredients** separate `hybrid_signed` ($s=1$) from `baseline` EMA:
@@ -152,8 +152,22 @@ Run each variant on the exact XSum protocol (`scripts/train_xsum.py`, `50k` voca
 - **If B4 matches/beats `hybrid_signed` ($s=1$):** We prove the $s=1$ win comes from **Gain-Shape VQ** (separating radial magnitude from unit direction), not gradient-trained dictionaries or OMP.
 - **If `hybrid_signed` still beats B1–B4:** We confirm gradient-trained sparse dictionaries provide a distinct benefit beyond spherical geometry, STE improvements, and EMA gain-shape VQ.
 
-### Track B Results Log
-*(To be merged from Agent 2's `TRACK_B.md` once complete.)*
+### Track B Results Log (Merged from [`TRACK_B.md`](TRACK_B.md), `seed=0`, `N=256` test)
+
+| Variant | Ingredients / Mechanism | S1 Acc | S1 rel-MSE | S1 Util | TF Acc | Greedy (`T=0.0`) R1 / R2 / RL | Greedy Rep | Sampled (`T=0.7`) R1 / R2 / RL | Sampled Rep |
+| :--- | :--- | --: | --: | --: | --: | --: | --: | --: | --: |
+| `baseline` (9 EMA) | Plain EMA | 90.94% | — | — | — | 11.79 / **1.80** / 9.80 | 38.7% | 13.74 / 1.14 / 10.72 | 20.6% |
+| B1 `b1_spherical` | `{2}` cosine (all 9 levels, EMA scale) | 90.40% | 0.3423 | 50.5% | 60.46% | 11.44 / 1.79 / 9.61 | 35.9% | 12.65 / 0.98 / 10.00 | 18.8% |
+| B2 `b2_gradtrained` | `{1}` grad-trained Euclidean 1-NN (`L6–L8`) | 83.12% | 0.5653 | 38.0% | 59.58% | 9.54 / 1.53 / 8.44 | 53.6% | 11.58 / 1.23 / 9.58 | 25.7% |
+| **B3 `b3_taperedv`** | **Tapered-$V$ + root-sparing revival (`L2–L8`)** | 91.33% | **0.2126** | **77.0%** | 52.04% | **12.08** / 1.50 / **10.20** | 36.3% | **13.88 / 1.41 / 10.98** | 19.9% |
+| B4 `b4_gainshape` | `{2,3}` EMA cosine + scalar $\alpha$ (`L6–L8`) | 91.58% | 0.3603 | 57.0% | **60.56%** | 10.35 / 1.57 / 8.85 | 41.3% | 12.88 / 1.11 / 10.02 | 25.2% |
+| B5 `b5_combined` | `{1,2}` grad-trained + cosine (`L6–L8`, no $\alpha$) | 88.72% | 0.5600 | 70.9% | 42.18% | 7.84 / 1.27 / 7.12 | 60.2% | 10.99 / 1.17 / 8.94 | 30.9% |
+| `hybrid_signed_v4` | `{1,2,3}` via $s=1$ OMP (`L6–L8`) | **93.06%** | 0.4627 | 55.4% | 48.17% | **13.37** / 1.34 / **10.95** | **22.9%** | **14.17** / 1.25 / **11.15** | **9.7%** |
+
+**Reading (Track B — Decision Matrix Verdict):**
+1. **Third branch confirmed (`hybrid_signed` is not decomposable into generic EMA shortcuts):** Every non-trivial subset of OMP's three ingredients bolted onto EMA/backprop (`B1` cosine, `B2` Euclidean backprop, `B4` EMA cosine+gain, `B5` cosine+backprop) falls well short of `hybrid_signed_v4`. Notably, adding cosine selection to B2 (`B5`) completely cured B2's `L6–L8` codebook collapse (`10.4/7.2/26.7% → 99.2/99.1/98.7%` util) yet produced the *worst* Stage 2 rollout (`7.84 / 7.12`, `60.2%` rep), proving OMP's differentiable closed-form projection — not generic backprop or spherical geometry — is doing the real work.
+2. **Genuine zero-complexity EMA win (`B3`):** Tapered codebook sizing (`[512,512,1024,1024,2048,2048,4096,4096,4096]`) + root-sparing dead-code revival (`restart_threshold=0.01` on `L2–L8`, sparing `L0–L1`) is an orthogonal pure-EMA upgrade that cuts Stage 1 `rel_mse` in half (`0.2126`), lifts global utilization to `77.0%`, beats `baseline` EMA under both greedy (`12.08/10.20`) and sampled (`13.88/1.41/10.98`) decoding, and achieves the highest sampled ROUGE-2 (`1.41`) of any variant — though it still trails Track A's $s=2$ `K=6` OMP by **`3.92` Greedy R1 / `2.64` Greedy RL / `3.05×` repetition**.
+3. **Proxy warning reinforced:** B1, B2, and B4 all achieve `59.6–60.6%` TF code accuracy (far above `hybrid_signed_v4`'s `48.2%` and Track A's `38.7–47.0%`) while losing badly in free-running generation.
 
 ---
 

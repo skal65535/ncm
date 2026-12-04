@@ -362,6 +362,8 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
         kmeans_init=False,
         kmeans_iters=10,
         pre_quant_norm_type='group',
+        spherical=False,
+        grad_trained_levels=None,
         aux=None,
     ):
         super().__init__()
@@ -369,6 +371,25 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
         self.commitment_cost = commitment_cost
         self.epsilon = epsilon
         self.ema_scale_by_world_size = bool(ema_scale_by_world_size)
+        # Track B B1 (RESULT3.md SSB): unit-sphere cosine atom selection + a single
+        # usage-weighted level-wide magnitude, instead of Euclidean 1-NN + per-atom EMA
+        # magnitude -- isolates ingredient #2 (cosine geometry) alone, with no per-token
+        # gain and no gradient training, so it stays cleanly separated from B2 and B4.
+        # `spherical` may be a plain bool (B1: every level, unchanged behavior) or a list of
+        # level indices (B5: combine with `grad_trained_levels` on the same subset of levels).
+        if isinstance(spherical, bool):
+            self.spherical = spherical
+            self.spherical_levels = None
+        else:
+            self.spherical = False
+            self.spherical_levels = {int(i) for i in spherical}
+        # Track B B2 (RESULT3.md SSB): per-level opt-in to a gradient-trained (not
+        # EMA-updated) codebook, keeping Euclidean 1-NN selection and no per-token gain --
+        # isolates ingredient #1 (gradient training) alone. The commitment/codebook loss
+        # terms forward() already computes for every level (originally inert for EMA
+        # levels, since their weights have requires_grad=False) become the real training
+        # signal for whichever levels are listed here.
+        self.grad_trained_levels = {int(i) for i in (grad_trained_levels or [])}
         if isinstance(decay, (list, tuple)):
             self.base_decay = float(decay[0])
             self.base_decay_per_level = [float(x) for x in decay]
@@ -389,7 +410,17 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
         self.learned_l1_cascade_base = int(learned_l1_cascade_base)
         self.learned_l1_cascade_norm = bool(learned_l1_cascade_norm)
         self.learned_l1_cascade_norm_final = bool(learned_l1_cascade_norm_final)
-        self.restart_threshold = float(restart_threshold)
+        # Track B B3 (RESULT3.md SSB): restart_threshold may be a per-level list (root-sparing
+        # revival, e.g. 0.0 on L0-L1 + >0 on L2-L8) instead of one global scalar. Checked by
+        # duck-typed length (matching _build_quant_resi's raw_ratio handling above) since an
+        # OmegaConf-sourced list arrives as a ListConfig, not a plain list/tuple.
+        _is_seq = hasattr(restart_threshold, '__len__') and not isinstance(restart_threshold, str)
+        if _is_seq:
+            self.restart_threshold = float(restart_threshold[0])
+            self.restart_threshold_per_level = [float(x) for x in restart_threshold]
+        else:
+            self.restart_threshold = float(restart_threshold)
+            self.restart_threshold_per_level = None
         self.kmeans_init = bool(kmeans_init)
         self.kmeans_iters = int(kmeans_iters)
         # ITAD-style conditioning-dependent orthogonal residual alignment (plan.md Track A).
@@ -411,14 +442,21 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
         assert len(vqvae_vocab_size) == len(self.levels), \
             f"vqvae_vocab_size length {len(vqvae_vocab_size)} must match number of levels {len(self.levels)}"
         self.vqvae_vocab_sizes = list(vqvae_vocab_size)
+        assert all(0 <= i < len(self.levels) for i in self.grad_trained_levels), \
+            f"grad_trained_levels {sorted(self.grad_trained_levels)} out of range for {len(self.levels)} levels"
+        if self.spherical_levels is not None:
+            assert all(0 <= i < len(self.levels) for i in self.spherical_levels), \
+                f"spherical level list {sorted(self.spherical_levels)} out of range for {len(self.levels)} levels"
 
         self.embeddings = nn.ModuleList([
             nn.Embedding(vs, embed_dim) for vs in self.vqvae_vocab_sizes
         ])
-        # Codebooks are updated by EMA, not gradients.
-        for emb in self.embeddings:
+        # Codebooks are updated by EMA, not gradients -- except levels listed in
+        # grad_trained_levels (Track B B2), which keep requires_grad=True and are left for
+        # the optimizer to update from the vq_loss codebook term instead.
+        for i, emb in enumerate(self.embeddings):
             emb.weight.data.normal_()
-            emb.weight.requires_grad_(False)
+            emb.weight.requires_grad_(i in self.grad_trained_levels)
         for i, vs in enumerate(self.vqvae_vocab_sizes):
             # Counts start at 1.0 to match ema_w = codebook (as kmeans_init_level does); zeros make the first
             # EMA update divide unused codes by ~epsilon and blow them up.
@@ -526,12 +564,35 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
             return x_BLC
         return self.aligners[level_idx].inverse(x_BLC, cond_BLC)
 
-    def _distances(self, flat_input, emb_w):
+    def _is_spherical_level(self, i):
+        if self.spherical_levels is not None:
+            return i in self.spherical_levels
+        return self.spherical
+
+    def _distances(self, flat_input, emb_w, level_idx):
+        if self._is_spherical_level(level_idx):
+            # Signed correlation against the unit-norm direction (matches BatchedCholeskyOMP's
+            # signed=True selection rule) negated so argmin (every call site) still wins.
+            corr = torch.matmul(flat_input, F.normalize(emb_w, p=2, dim=-1).t())
+            return -corr
         return (
             torch.sum(flat_input**2, dim=1, keepdim=True)
             + torch.sum(emb_w**2, dim=1)
             - 2 * torch.matmul(flat_input, emb_w.t())
         )
+
+    def _update_embedding_from_ema(self, i, emb_i, ema_w, smoothed):
+        """Writes this step's EMA-updated centroid into the live embedding weight that
+        selection/reconstruction read. Pure extraction point for B1's spherical variant
+        (overridden below) -- unchanged default behavior for every other caller."""
+        if self._is_spherical_level(i):
+            raw = ema_w.data / smoothed.unsqueeze(1)  # per-atom EMA centroid, same as default
+            weights = smoothed / smoothed.sum().clamp_min(1e-8)
+            level_scale = (raw.norm(dim=-1) * weights).sum()  # single usage-weighted scalar
+            direction = F.normalize(raw, p=2, dim=-1)
+            emb_i.weight.data.copy_(direction * level_scale)
+        else:
+            emb_i.weight.data.copy_(ema_w.data / smoothed.unsqueeze(1))
 
     def _down_for_quant(self, z_BLC, level_idx, target_len):
         z_BCL = z_BLC.transpose(-1, -2)
@@ -567,6 +628,11 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
             return self._get_ema_decay()
         return self._scale_decay(self.base_decay_per_level[min(i, len(self.base_decay_per_level) - 1)])
 
+    def _get_restart_threshold_level(self, i):
+        if self.restart_threshold_per_level is None:
+            return self.restart_threshold
+        return self.restart_threshold_per_level[min(i, len(self.restart_threshold_per_level) - 1)]
+
     def _current_fine_drop_prob(self):
         if self.fine_drop_prob_start is None or self.fine_drop_anneal_steps <= 0:
             return self.fine_drop_prob
@@ -575,12 +641,13 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
         return self.fine_drop_prob_start + t * (self.fine_drop_prob - self.fine_drop_prob_start)
 
     @torch.no_grad()
-    def _restart_dead_codes(self, flat_input, ema_cs, ema_w, emb_i):
-        dead = ema_cs < self.restart_threshold
+    def _restart_dead_codes(self, flat_input, ema_cs, ema_w, emb_i, threshold=None):
+        threshold = self.restart_threshold if threshold is None else threshold
+        dead = ema_cs < threshold
         n_dead = int(dead.sum().item())
         if n_dead == 0:
             return
-        grace = max(1.0, 2.0 * self.restart_threshold)
+        grace = max(1.0, 2.0 * threshold)
         if flat_input.shape[0] > 0:
             if n_dead <= flat_input.shape[0]:
                 src = torch.randperm(flat_input.shape[0], device=flat_input.device)[:n_dead]
@@ -628,7 +695,7 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
             flat_input_BLC = self._itad_forward(flat_input_BLC, cond_BLC, i)
             flat_input = flat_input_BLC.reshape(-1, C)
 
-            distances = self._distances(flat_input, emb_i.weight)
+            distances = self._distances(flat_input, emb_i.weight, i)
 
             indices = torch.argmin(distances, dim=1).view(B, level)
 
@@ -648,9 +715,11 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
                 n = ema_cs.data.sum()
                 smoothed = (ema_cs.data + self.epsilon) / (n + vs_i * self.epsilon) * n
                 ema_w.data.mul_(decay).add_(dw, alpha=1 - decay)
-                emb_i.weight.data.copy_(ema_w.data / smoothed.unsqueeze(1))
-                if self.restart_threshold > 0:
-                    self._restart_dead_codes(flat_input.detach(), ema_cs.data, ema_w.data, emb_i)
+                if i not in self.grad_trained_levels:
+                    self._update_embedding_from_ema(i, emb_i, ema_w, smoothed)
+                rt_i = self._get_restart_threshold_level(i)
+                if rt_i > 0:
+                    self._restart_dead_codes(flat_input.detach(), ema_cs.data, ema_w.data, emb_i, threshold=rt_i)
 
             q_BLC = emb_i(indices)
             # Straight-through estimator at level 0 only; at higher levels it diverges within ~100 steps.
@@ -741,7 +810,7 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
             flat_input_BLC = self._itad_forward(flat_input_BLC, cond_BLC, i)
             flat_input = flat_input_BLC.reshape(-1, C)
 
-            distances = self._distances(flat_input, emb_i.weight)
+            distances = self._distances(flat_input, emb_i.weight, i)
 
             if getattr(self, '_stoch_encode', False):
                 indices = self._sample_codes(distances).view(B, level)
@@ -1129,6 +1198,89 @@ class _EmaCodebookLevel(nn.Module):
         return self.embedding(indices), indices
 
 
+class _EmaGainCodebookLevel(nn.Module):
+    """EMA-updated unit-direction codebook + per-token scalar gain alpha = max(0, <u, d_j>)
+    (Track B B4, RESULT3.md SSB). Uses the exact same signed-correlation atom selection and
+    closed-form gain reconstruction as BatchedCholeskyOMP at sparsity=1, but the direction
+    dictionary is an EMA running centroid (never gradient-trained, like _EmaCodebookLevel)
+    rather than a learned unit-sphere atom -- isolates whether hybrid_signed's win comes from
+    decoupling magnitude from direction (this mechanism) or from gradient-training the
+    dictionary itself (BatchedCholeskyOMP).
+
+    `forward` takes a single positional arg and reads `self.training` (the standard nn.Module
+    attribute set by .train()/.eval()) rather than an explicit flag, and exposes a `dictionary`
+    property aliasing the embedding weight -- both match BatchedCholeskyOMP's interface exactly
+    so HybridMultiscaleQuantizer's generic non-"ema" code paths (_quantize_level's else branch,
+    z_to_mixed/mixed_to_z_hat/mixed_to_ncm_input) dispatch to this unit unmodified."""
+
+    def __init__(self, num_atoms, dim, decay=0.99, epsilon=1e-5, restart_threshold=0.0):
+        super().__init__()
+        self.decay = float(decay)
+        self.epsilon = float(epsilon)
+        self.restart_threshold = float(restart_threshold)
+        self.embedding = nn.Embedding(num_atoms, dim)
+        self.embedding.weight.data.normal_()
+        self.embedding.weight.requires_grad_(False)
+        self.register_buffer("ema_cluster_size", torch.ones(num_atoms))
+        self.register_buffer("ema_w", self.embedding.weight.data.clone())
+
+    @property
+    def dictionary(self):
+        return self.embedding.weight
+
+    @torch.no_grad()
+    def _restart_dead_codes(self, flat_input):
+        dead = self.ema_cluster_size < self.restart_threshold
+        n_dead = int(dead.sum().item())
+        if n_dead == 0:
+            return
+        grace = max(1.0, 2.0 * self.restart_threshold)
+        if flat_input.shape[0] > 0:
+            if n_dead <= flat_input.shape[0]:
+                src = torch.randperm(flat_input.shape[0], device=flat_input.device)[:n_dead]
+            else:
+                src = torch.randint(0, flat_input.shape[0], (n_dead,), device=flat_input.device)
+            new_vecs = flat_input[src].to(self.embedding.weight.dtype)
+            self.embedding.weight.data[dead] = new_vecs
+            self.ema_w[dead] = new_vecs * grace
+        if dist.is_available() and dist.is_initialized():
+            dist.broadcast(self.embedding.weight.data, src=0)
+            dist.broadcast(self.ema_w, src=0)
+        elif flat_input.shape[0] == 0:
+            return
+        self.ema_cluster_size[dead] = grace
+
+    def forward(self, flat_input_BLC):
+        B, level, C = flat_input_BLC.shape
+        flat_input = flat_input_BLC.reshape(-1, C)
+        d = F.normalize(self.embedding.weight, p=2, dim=-1)
+        indices = torch.matmul(flat_input, d.t()).argmax(dim=1).view(B, level)
+
+        if self.training:
+            vs = self.embedding.weight.shape[0]
+            encodings = torch.zeros(B * level, vs, device=flat_input.device)
+            encodings.scatter_(1, indices.view(-1, 1), 1)
+            encodings_sum = encodings.sum(0)
+            dw = torch.matmul(encodings.t(), flat_input.detach())
+            if dist.is_available() and dist.is_initialized():
+                dist.all_reduce(encodings_sum, op=dist.ReduceOp.SUM)
+                dist.all_reduce(dw, op=dist.ReduceOp.SUM)
+            self.ema_cluster_size.data.mul_(self.decay).add_(encodings_sum, alpha=1 - self.decay)
+            n = self.ema_cluster_size.data.sum()
+            smoothed = (self.ema_cluster_size.data + self.epsilon) / (n + vs * self.epsilon) * n
+            self.ema_w.data.mul_(self.decay).add_(dw, alpha=1 - self.decay)
+            self.embedding.weight.data.copy_(self.ema_w.data / smoothed.unsqueeze(1))
+            if self.restart_threshold > 0:
+                self._restart_dead_codes(flat_input.detach())
+            d = F.normalize(self.embedding.weight, p=2, dim=-1)
+
+        d_sel = d[indices]
+        alpha = (flat_input_BLC * d_sel).sum(-1, keepdim=True).clamp_min(0.0)
+        q_BLC = alpha * d_sel
+        support = indices.unsqueeze(-1)
+        return q_BLC, support, alpha
+
+
 class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
     """
     RESULT2.md's per-level breakdown found the gradient-trained OMP dictionary beats EMA at
@@ -1136,13 +1288,15 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
     loses by a wide margin at every level with substantial, non-degenerate token counts, even
     after the cold-atom-revival fix (BatchedCholeskyOMP.revive_dead_atoms) -- the opposite of
     the "vague coarse / precise fine" intuition, if "precise" means OMP. This mixes EMA
-    (RVQ-style, more context-predictable, per `kinds[i] == "ema"`) and gradient-trained OMP
+    (RVQ-style, more context-predictable, per `kinds[i] == "ema"`), gradient-trained OMP
     (better per-level reconstruction once a level has enough positions to populate its
-    dictionary, per `kinds[i] == "omp"`) sub-quantizers across the level schedule, so each
-    level can use whichever mechanism this branch's own measurements say wins there.
+    dictionary, per `kinds[i] == "omp"`), and EMA-direction + per-token gain (RESULT3.md
+    Track B's B4 ablation, isolating OMP's gain-shape mechanism from its gradient-trained
+    dictionary, per `kinds[i] == "ema_gain"`) sub-quantizers across the level schedule, so
+    each level can use whichever mechanism this branch's own measurements say wins there.
 
-    Same scope limitation as MultiscaleCholeskyOMPQuantizer, for "omp"-kind levels: no
-    z_to_idx / idx_to_z_q / idx_to_ncm_input / idx_to_zhats / get_next_autoregressive_input,
+    Same scope limitation as MultiscaleCholeskyOMPQuantizer, for "omp"/"ema_gain"-kind levels:
+    no z_to_idx / idx_to_z_q / idx_to_ncm_input / idx_to_zhats / get_next_autoregressive_input,
     and no top-level `.embeddings` ModuleList, so VQVAE.encode/decode/get_ncm_inputs,
     NextConceptModel's generation loop, and vqvae_tokenizer.decode_multiscales all raise
     AttributeError against this class. z_to_mixed/mixed_to_z_hat/mixed_to_ncm_input (below)
@@ -1193,9 +1347,12 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
             f"vqvae_vocab_size length {len(vqvae_vocab_size)} must match number of levels {len(self.levels)}"
         assert len(kinds) == len(self.levels), \
             f"kinds length {len(kinds)} must match number of levels {len(self.levels)}"
-        assert all(k in ("ema", "omp") for k in kinds), f"kinds must be 'ema' or 'omp', got {kinds}"
+        assert all(k in ("ema", "omp", "ema_gain") for k in kinds), \
+            f"kinds must be 'ema', 'omp', or 'ema_gain', got {kinds}"
         self.kinds = list(kinds)
-        self._has_omp = any(k == "omp" for k in self.kinds)
+        # Both "omp" and "ema_gain" levels need gradient to flow through their quantized
+        # output (unlike "ema", which is always a hard lookup) -- see the two usages below.
+        self._has_grad_level = any(k != "ema" for k in self.kinds)
         self.vqvae_vocab_sizes = list(vqvae_vocab_size)
 
         def _decay_for_level(i):
@@ -1204,14 +1361,20 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
                 d = 1.0 - (1.0 - d) / dist.get_world_size()
             return d
 
+        def _make_unit(i, kind, vs, level):
+            if kind == "ema":
+                return _EmaCodebookLevel(vs, embed_dim, decay=_decay_for_level(i), epsilon=epsilon,
+                                          restart_threshold=restart_threshold * level)
+            if kind == "ema_gain":
+                return _EmaGainCodebookLevel(vs, embed_dim, decay=_decay_for_level(i), epsilon=epsilon,
+                                              restart_threshold=restart_threshold * level)
+            return BatchedCholeskyOMP(num_atoms=vs, dim=embed_dim, sparsity=self.sparsity,
+                                      eps=omp_eps, coherence_thresh=coherence_thresh,
+                                      restart_threshold=restart_threshold * level, restart_decay=restart_decay,
+                                      signed=signed, pursuit=pursuit)
+
         self.units = nn.ModuleList([
-            _EmaCodebookLevel(vs, embed_dim, decay=_decay_for_level(i), epsilon=epsilon,
-                              restart_threshold=restart_threshold * level)
-            if kind == "ema" else
-            BatchedCholeskyOMP(num_atoms=vs, dim=embed_dim, sparsity=self.sparsity,
-                               eps=omp_eps, coherence_thresh=coherence_thresh,
-                               restart_threshold=restart_threshold * level, restart_decay=restart_decay,
-                               signed=signed, pursuit=pursuit)
+            _make_unit(i, kind, vs, level)
             for i, (kind, vs, level) in enumerate(zip(self.kinds, self.vqvae_vocab_sizes, self.levels))
         ])
         for i, vs in enumerate(self.vqvae_vocab_sizes):
@@ -1229,13 +1392,15 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
         unit = self.units[i]
         if self.kinds[i] == "ema":
             q_BLC, idx = unit(flat_input_BLC, self.training)
-            if self._has_omp and not self.clean_ste:
+            if self._has_grad_level and not self.clean_ste:
                 # Per-level STE keeps encoder gradients flowing through EMA levels without
-                # detaching downstream OMP dictionaries or quant_resi at the end of forward().
+                # detaching downstream OMP/ema_gain units or quant_resi at the end of forward().
                 q_BLC = flat_input_BLC + (q_BLC - flat_input_BLC).detach()
             return q_BLC, idx, None
         q_BLC, support, alpha = unit(flat_input_BLC)
-        if self.training and unit.restart_threshold > 0:
+        # "ema_gain" units handle their own EMA-driven revival inside forward(); only "omp"
+        # units need this external usage-tracked revival hook.
+        if self.kinds[i] == "omp" and self.training and unit.restart_threshold > 0:
             with torch.no_grad():
                 unit.revive_dead_atoms(flat_input_BLC.reshape(-1, self.embed_dim), support)
         return q_BLC, support, alpha
@@ -1288,10 +1453,10 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
                 K = int(torch.randint(kmin, kmax + 1, ()))
                 z_hat = z_hat_keep[K]
         if self.clean_ste:
-            # Exact identity STE to encoder z while keeping full gradients into OMP dictionaries
-            # and quant_resi (Phi) without leaking 1.0-weight codebook MSE back into z.
+            # Exact identity STE to encoder z while keeping full gradients into OMP/ema_gain
+            # units and quant_resi (Phi) without leaking 1.0-weight codebook MSE back into z.
             z_hat = z + (z_hat - z_no_grad)
-        elif not self._has_omp:
+        elif not self._has_grad_level:
             z_hat = z + (z_hat - z).detach()
 
         per_level_codebook_utilization, global_codebook_utilization = self._codebook_utilization()

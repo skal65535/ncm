@@ -398,6 +398,81 @@ def test_clean_ste_matches_forward_and_isolates_encoder_gradient():
     assert clean.units[-1].dictionary.grad.abs().max().item() > 0.0
 
 
+def test_ema_gain_forward_shapes_grad_flow_and_nonnegative_alpha():
+    # Track B's B4 ablation (RESULT3.md SSB): EMA-direction codebook + per-token gain,
+    # isolating the gain-shape mechanism from OMP's gradient-trained dictionary. Gradient
+    # must reach z through the gain computation but never touch the frozen embedding.
+    torch.manual_seed(20)
+    B, embed_dim = 3, 16
+    levels = [2, 4, 8]
+    vq = _make_hybrid(levels, ["ema", "ema", "ema_gain"], [12, 12, 12], embed_dim, sparsity=1)
+
+    z = torch.randn(B, levels[-1], embed_dim, requires_grad=True)
+    z_hat, vq_loss, per_level_util, global_util, _ = vq(z)
+
+    assert z_hat.shape == z.shape
+    assert torch.isfinite(vq_loss)
+
+    vq_loss.backward()
+    assert z.grad is not None and torch.isfinite(z.grad).all() and z.grad.norm() > 0.0
+    assert not vq.units[2].embedding.weight.requires_grad
+    assert vq.units[2].embedding.weight.grad is None
+
+    vq.eval()
+    with torch.no_grad():
+        mixed = vq.z_to_mixed(z.detach())
+        _, alpha = mixed[2]
+    assert (alpha >= 0.0).all()
+
+
+def test_ema_gain_level_updates_via_ema_not_gradient():
+    torch.manual_seed(21)
+    B, embed_dim = 4, 8
+    levels = [4]
+    vq = _make_hybrid(levels, ["ema_gain"], [10], embed_dim, sparsity=1)
+    vq.train()
+    before = vq.units[0].embedding.weight.detach().clone()
+
+    with torch.no_grad():
+        for _ in range(10):
+            vq(torch.randn(B, levels[-1], embed_dim))
+
+    assert not torch.equal(vq.units[0].embedding.weight.detach(), before)
+
+
+def test_ema_gain_codebook_hit_and_mixed_to_z_hat_match_forward():
+    torch.manual_seed(22)
+    B, embed_dim = 2, 8
+    levels = [3, 6]
+    vq = _make_hybrid(levels, ["ema", "ema_gain"], [10, 10], embed_dim, sparsity=1)
+    vq.eval()
+
+    z = torch.randn(B, levels[-1], embed_dim)
+    with torch.no_grad():
+        z_hat_fwd, _, _, _, _ = vq(z)
+    mixed = vq.z_to_mixed(z)
+
+    support1, _ = mixed[1]
+    hits1 = getattr(vq, "codebook_hit_1")
+    used1 = set(support1.reshape(-1).tolist())
+    assert used1 == set(hits1.nonzero(as_tuple=True)[0].tolist())
+
+    z_hat_decoded = vq.mixed_to_z_hat(mixed)
+    assert torch.allclose(z_hat_fwd, z_hat_decoded, atol=1e-5)
+
+    ncm_input = vq.mixed_to_ncm_input(mixed)
+    assert ncm_input.shape == (B, levels[1], embed_dim)
+
+
+def test_ema_gain_restart_threshold_forwarded():
+    torch.manual_seed(23)
+    embed_dim = 8
+    levels = [16]
+    vq = _make_hybrid(levels, ["ema_gain"], [64], embed_dim, sparsity=1,
+                       restart_threshold=0.3, restart_decay=0.9)
+    assert vq.units[0].restart_threshold == pytest.approx(0.3 * levels[0])
+
+
 def test_hybrid_fine_drop_truncates_train_only_and_preserves_clean_ste():
     """fine_drop truncates z_hat to a prefix only in train() mode, leaves eval() identical,
     keeps exact identity STE into z under clean_ste=True, and still trains fine OMP via vq_loss."""
