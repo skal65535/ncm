@@ -1,3 +1,4 @@
+import pytest
 import torch
 import torch.nn.functional as F
 from omegaconf import OmegaConf
@@ -269,3 +270,68 @@ def test_signed_true_forward_shapes_and_grad_flow():
     for omp in vq.quantizers:
         assert omp.dictionary.grad is not None
         assert torch.isfinite(omp.dictionary.grad).all()
+
+
+def test_nn_mp_pursuit_nonneg_energy_contraction_and_grad():
+    from tokenization.cholesky_omp import BatchedCholeskyOMP
+    from models.quant import HybridMultiscaleQuantizer
+
+    torch.manual_seed(7)
+    omp = BatchedCholeskyOMP(
+        num_atoms=24, dim=16, sparsity=2, coherence_thresh=0.6, pursuit="nn_mp"
+    )
+    assert omp.signed is True
+    assert omp.pursuit == "nn_mp"
+
+    u = torch.randn(32, 16, requires_grad=True)
+    u_hat, support, alpha = omp(u)
+    assert u_hat.shape == u.shape
+    assert support.shape == (32, 2)
+    assert alpha.shape == (32, 2)
+    # Strictly non-negative weights and distinct atoms
+    assert (alpha >= 0.0).all()
+    assert (support[:, 0] != support[:, 1]).all()
+    # Residual energy never exceeds input energy
+    res_norm = (u - u_hat).pow(2).sum(dim=-1)
+    u_norm = u.pow(2).sum(dim=-1)
+    assert (res_norm <= u_norm + 1e-5).all()
+    # Exact reconstruction from support & alpha
+    D = F.normalize(omp.dictionary, p=2, dim=-1)
+    recon = (alpha.unsqueeze(-1) * D[support]).sum(dim=1)
+    assert torch.allclose(u_hat, recon, atol=1e-5)
+
+    # Full gradient flow to both dictionary and u
+    loss = (u - u_hat).pow(2).mean()
+    loss.backward()
+    assert omp.dictionary.grad is not None and torch.isfinite(omp.dictionary.grad).all()
+    assert omp.dictionary.grad.norm() > 0.0
+    assert u.grad is not None and torch.isfinite(u.grad).all()
+
+    # Pass-through via HybridMultiscaleQuantizer with clean_ste=True
+    hq = HybridMultiscaleQuantizer(
+        vqvae_vocab_size=[16, 16],
+        embed_dim=16,
+        levels=_manual_levels([4, 8]),
+        kinds=["ema", "omp"],
+        sparsity=2,
+        coherence_thresh=0.6,
+        signed=True,
+        clean_ste=True,
+        pursuit="nn_mp",
+    )
+    assert hq.units[1].pursuit == "nn_mp"
+    z = torch.randn(2, 8, 16, requires_grad=True)
+    z_hat, vq_loss, _, _, _ = hq(z)
+    assert torch.isfinite(vq_loss)
+    (z_hat.pow(2).mean() + vq_loss).backward()
+    assert hq.units[1].dictionary.grad is not None
+    assert hq.units[1].dictionary.grad.norm() > 0.0
+    with torch.no_grad():
+        mixed = hq.z_to_mixed(z.detach())
+        assert mixed[1][0].shape == (2, 8, 2)
+        assert (mixed[1][1] >= 0.0).all()
+        z_hat2 = hq.mixed_to_z_hat(mixed)
+        assert torch.allclose(z_hat.detach(), z_hat2, atol=1e-4)
+
+    with pytest.raises(ValueError):
+        BatchedCholeskyOMP(num_atoms=8, dim=8, sparsity=2, pursuit="invalid")

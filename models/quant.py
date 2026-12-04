@@ -902,6 +902,7 @@ class MultiscaleCholeskyOMPQuantizer(VectorQuantizerBaseClass):
         restart_threshold=0.0,
         restart_decay=0.99,
         signed=False,
+        pursuit="cholesky_omp",
     ):
         super().__init__()
         self.embed_dim = embed_dim
@@ -924,7 +925,7 @@ class MultiscaleCholeskyOMPQuantizer(VectorQuantizerBaseClass):
             BatchedCholeskyOMP(num_atoms=vs, dim=embed_dim, sparsity=self.sparsity,
                                eps=omp_eps, coherence_thresh=coherence_thresh,
                                restart_threshold=restart_threshold * level, restart_decay=restart_decay,
-                               signed=signed)
+                               signed=signed, pursuit=pursuit)
             for vs, level in zip(self.vqvae_vocab_sizes, self.levels)
         ])
         for i, vs in enumerate(self.vqvae_vocab_sizes):
@@ -1166,6 +1167,7 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
         ema_scale_by_world_size=False,
         signed=False,
         clean_ste=False,
+        pursuit="cholesky_omp",
         aux=None,
     ):
         super().__init__()
@@ -1209,7 +1211,7 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
             BatchedCholeskyOMP(num_atoms=vs, dim=embed_dim, sparsity=self.sparsity,
                                eps=omp_eps, coherence_thresh=coherence_thresh,
                                restart_threshold=restart_threshold * level, restart_decay=restart_decay,
-                               signed=signed)
+                               signed=signed, pursuit=pursuit)
             for i, (kind, vs, level) in enumerate(zip(self.kinds, self.vqvae_vocab_sizes, self.levels))
         ])
         for i, vs in enumerate(self.vqvae_vocab_sizes):

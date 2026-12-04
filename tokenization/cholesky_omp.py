@@ -28,9 +28,12 @@ class BatchedCholeskyOMP(nn.Module):
         restart_threshold: float = 0.0,
         restart_decay: float = 0.99,
         signed: bool = False,
+        pursuit: str = "cholesky_omp",
     ):
         super().__init__()
         assert 1 <= sparsity <= num_atoms, "sparsity must be in [1, num_atoms]"
+        if pursuit not in ("cholesky_omp", "nn_mp"):
+            raise ValueError(f"pursuit must be 'cholesky_omp' or 'nn_mp', got {pursuit!r}")
         self.num_atoms = num_atoms
         self.dim = dim
         self.sparsity = sparsity
@@ -38,6 +41,7 @@ class BatchedCholeskyOMP(nn.Module):
         self.coherence_thresh = coherence_thresh
         self.restart_threshold = float(restart_threshold)
         self.restart_decay = float(restart_decay)
+        self.pursuit = pursuit
         # Selection uses signed <u, d_j> instead of |<u, d_j>| when True. The default abs()
         # rule lets two near-opposite atoms collide at the same selection score, which can
         # cancel their gradient during training (near-random dictionary geometry, confirmed
@@ -46,7 +50,7 @@ class BatchedCholeskyOMP(nn.Module):
         # without needing any other change (SS12's control_b0a, SS14/SS15 narrowed this down
         # to just this one flag, no margin loss or other change required). Default False
         # preserves every existing checkpoint's and caller's behavior exactly.
-        self.signed = bool(signed)
+        self.signed = bool(signed) or (pursuit == "nn_mp")
 
         weight = torch.randn(num_atoms, dim)
         self.dictionary = nn.Parameter(F.normalize(weight, p=2, dim=-1))
@@ -99,31 +103,35 @@ class BatchedCholeskyOMP(nn.Module):
 
                 if k + 1 < s:
                     new_atom = D_fp32[idx]  # (N, d)
-                    D_S[:, k, :] = new_atom
-
-                    if k == 0:
-                        diag0 = (new_atom * new_atom).sum(dim=-1) + self.eps
-                        L[:, 0, 0] = torch.sqrt(diag0)
+                    if self.pursuit == "nn_mp":
+                        a_k = corr.gather(1, idx.unsqueeze(1)).clamp(min=0.0)
+                        residual = residual - a_k * new_atom
                     else:
-                        g = torch.bmm(D_S[:, :k, :], new_atom.unsqueeze(-1)).squeeze(-1)
-                        w = torch.linalg.solve_triangular(
-                            L[:, :k, :k], g.unsqueeze(-1), upper=False
-                        ).squeeze(-1)
+                        D_S[:, k, :] = new_atom
 
-                        diag_sq = (
-                            (new_atom * new_atom).sum(dim=-1)
-                            + self.eps
-                            - (w * w).sum(dim=-1)
-                        ).clamp(min=1e-12)
+                        if k == 0:
+                            diag0 = (new_atom * new_atom).sum(dim=-1) + self.eps
+                            L[:, 0, 0] = torch.sqrt(diag0)
+                        else:
+                            g = torch.bmm(D_S[:, :k, :], new_atom.unsqueeze(-1)).squeeze(-1)
+                            w = torch.linalg.solve_triangular(
+                                L[:, :k, :k], g.unsqueeze(-1), upper=False
+                            ).squeeze(-1)
 
-                        L[:, k, :k] = w
-                        L[:, k, k] = torch.sqrt(diag_sq)
+                            diag_sq = (
+                                (new_atom * new_atom).sum(dim=-1)
+                                + self.eps
+                                - (w * w).sum(dim=-1)
+                            ).clamp(min=1e-12)
 
-                    p0_S = p0.gather(1, support[:, : k + 1]).unsqueeze(-1)
-                    alpha = torch.cholesky_solve(p0_S, L[:, : k + 1, : k + 1], upper=False)
+                            L[:, k, :k] = w
+                            L[:, k, k] = torch.sqrt(diag_sq)
 
-                    approx = torch.bmm(alpha.transpose(1, 2), D_S[:, : k + 1, :]).squeeze(1)
-                    residual = x_fp32 - approx
+                        p0_S = p0.gather(1, support[:, : k + 1]).unsqueeze(-1)
+                        alpha = torch.cholesky_solve(p0_S, L[:, : k + 1, : k + 1], upper=False)
+
+                        approx = torch.bmm(alpha.transpose(1, 2), D_S[:, : k + 1, :]).squeeze(1)
+                        residual = x_fp32 - approx
 
                     if self.coherence_thresh < 1.0:
                         atom_sim = torch.matmul(new_atom, D_fp32.t()).abs()
@@ -156,13 +164,26 @@ class BatchedCholeskyOMP(nn.Module):
                 else F.normalize(self.dictionary.to(torch.float32), p=2, dim=-1)
             )
             D_S = D_norm[support_flat]  # (N, s, d)
-            G = torch.bmm(D_S, D_S.transpose(1, 2))
-            eye = torch.eye(s, device=x.device, dtype=torch.float32).unsqueeze(0)
-            L = torch.linalg.cholesky(G + self.eps * eye)
+            if self.pursuit == "nn_mp":
+                res = x
+                alphas = []
+                u_hat = torch.zeros_like(x)
+                for k in range(s):
+                    d_k = D_S[:, k, :]  # (N, d)
+                    a_k = (res * d_k).sum(dim=-1).clamp(min=0.0)
+                    alphas.append(a_k)
+                    step = a_k.unsqueeze(-1) * d_k
+                    u_hat = u_hat + step
+                    res = res - step
+                alpha = torch.stack(alphas, dim=-1)  # (N, s)
+            else:
+                G = torch.bmm(D_S, D_S.transpose(1, 2))
+                eye = torch.eye(s, device=x.device, dtype=torch.float32).unsqueeze(0)
+                L = torch.linalg.cholesky(G + self.eps * eye)
 
-            b = torch.bmm(D_S, x.unsqueeze(-1))
-            alpha = torch.cholesky_solve(b, L, upper=False).squeeze(-1)  # (N, s)
-            u_hat = torch.bmm(alpha.unsqueeze(1), D_S).squeeze(1)  # (N, d)
+                b = torch.bmm(D_S, x.unsqueeze(-1))
+                alpha = torch.cholesky_solve(b, L, upper=False).squeeze(-1)  # (N, s)
+                u_hat = torch.bmm(alpha.unsqueeze(1), D_S).squeeze(1)  # (N, d)
 
         return (
             u_hat.to(orig_dtype).reshape(*orig_shape),
