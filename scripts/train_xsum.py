@@ -195,6 +195,93 @@ def build_stage1_vqvae(variant: str, restart_threshold: float = 0.0, clean_ste: 
             "quant_resi": {"enabled": True, "ratio": 0.5, "share_mode": 0, "learnable_ratio": False},
             "levels": {"use_manual_levels": True, "manual_levels": list(LEVELS)},
         }
+    elif variant == "b4_gainshape":
+        # Track B B4 (RESULT3.md SSB): same 6 EMA + 3 fine levels as hybrid_signed, but the
+        # fine levels use an EMA-direction codebook + per-token gain ("ema_gain") instead of
+        # a gradient-trained OMP dictionary -- isolates the gain-shape mechanism alone.
+        vq_cfg = {
+            "clss": "hybrid_multiscale_quantizer",
+            "kinds": ["ema"] * 6 + ["ema_gain"] * 3,
+            "sparsity": 1,
+            "clean_ste": bool(clean_ste),
+            "decay": 0.99,
+            "epsilon": 1e-5,
+            "commitment_cost": 0.25,
+            "restart_threshold": float(restart_threshold),
+            "quant_resi": {"enabled": True, "ratio": 0.5, "share_mode": 0, "learnable_ratio": False},
+            "levels": {"use_manual_levels": True, "manual_levels": list(LEVELS)},
+        }
+    elif variant == "b1_spherical":
+        # Track B B1 (RESULT3.md SSB): pure cosine geometry on *all* levels (the plan's own
+        # "L6-L8 or all levels" wording) -- unit-sphere EMA direction + one usage-weighted
+        # scale per level, no per-token gain, no gradient training. Zero Stage 2 changes:
+        # this is still a drop-in `MultiscaleResidualVectorQuantizer` with one idx per
+        # position, so XSumNextConceptGenerator treats it exactly like `baseline`.
+        vq_cfg = {
+            "clss": "multiscale_residual_vector_quantizer",
+            "spherical": True,
+            "decay": 0.99,
+            "epsilon": 1e-5,
+            "commitment_cost": 0.25,
+            "restart_threshold": float(restart_threshold),
+            "quant_resi": {"enabled": True, "ratio": 0.5, "share_mode": 0, "learnable_ratio": False},
+            "levels": {"use_manual_levels": True, "manual_levels": list(LEVELS)},
+        }
+    elif variant == "b3_taperedv":
+        # Track B B3 (RESULT3.md SSB): tapered per-level codebook size -- coarse levels get
+        # fewer codes (they're badly underused at flat V=2048 in every other Track B variant,
+        # e.g. b1_spherical's L0/L1 util of 0.7%/6.7%), fine levels get more (they're near
+        # saturated at V=2048, e.g. b1_spherical's L6-L8 util of 86-91%) -- plus dead-code
+        # revival (RESULT2.md SS22.5) on L2-L8 only, sparing the root levels L0-L1 exactly as
+        # SS22.5's root-sparing lesson requires (naive uniform revival over-activated the root
+        # and hurt Stage 2's unconditional prediction problem there).
+        vq_cfg = {
+            "clss": "multiscale_residual_vector_quantizer",
+            "restart_threshold": [0.0, 0.0] + [0.01] * 7,
+            "decay": 0.99,
+            "epsilon": 1e-5,
+            "commitment_cost": 0.25,
+            "quant_resi": {"enabled": True, "ratio": 0.5, "share_mode": 0, "learnable_ratio": False},
+            "levels": {"use_manual_levels": True, "manual_levels": list(LEVELS)},
+        }
+    elif variant == "b2_gradtrained":
+        # Track B B2 (RESULT3.md SSB): same 6 EMA + 3 fine levels (L6-L8) as hybrid_signed,
+        # but the fine levels keep Euclidean 1-NN selection and no per-token gain -- only
+        # the codebook update rule changes, from EMA to gradient-trained (via the existing
+        # commitment/codebook vq_loss terms). Isolates ingredient #1 (gradient training)
+        # alone. Zero Stage 2 changes: still a drop-in `MultiscaleResidualVectorQuantizer`
+        # with one idx per position, so XSumNextConceptGenerator treats it like `baseline`.
+        vq_cfg = {
+            "clss": "multiscale_residual_vector_quantizer",
+            "grad_trained_levels": [6, 7, 8],
+            "decay": 0.99,
+            "epsilon": 1e-5,
+            "commitment_cost": 0.25,
+            "restart_threshold": float(restart_threshold),
+            "quant_resi": {"enabled": True, "ratio": 0.5, "share_mode": 0, "learnable_ratio": False},
+            "levels": {"use_manual_levels": True, "manual_levels": list(LEVELS)},
+        }
+    elif variant == "b5_combined":
+        # Track B B5 (RESULT3.md SSB): the one ingredient *pair* not yet tested individually
+        # -- gradient-trained codebook (B2) + cosine/signed-correlation selection (B1)
+        # together on the same L6-L8 split as hybrid_signed, still with no per-token gain
+        # (direct embedding lookup, ingredient #3 absent). B1 alone was ~baseline-neutral,
+        # B2 alone was the worst variant tested (codebook collapse), B4 (cosine+gain, no
+        # gradient) hurt free-running generation despite the best Stage 1 reconstruction --
+        # this completes the combinatorial picture before concluding that `hybrid_signed`'s
+        # win needs its specific closed-form combination of all three. Zero Stage 2 changes:
+        # still a drop-in `MultiscaleResidualVectorQuantizer` with one idx per position.
+        vq_cfg = {
+            "clss": "multiscale_residual_vector_quantizer",
+            "spherical": [6, 7, 8],
+            "grad_trained_levels": [6, 7, 8],
+            "decay": 0.99,
+            "epsilon": 1e-5,
+            "commitment_cost": 0.25,
+            "restart_threshold": float(restart_threshold),
+            "quant_resi": {"enabled": True, "ratio": 0.5, "share_mode": 0, "learnable_ratio": False},
+            "levels": {"use_manual_levels": True, "manual_levels": list(LEVELS)},
+        }
     else:
         raise ValueError(f"Unknown variant: {variant}")
 
@@ -209,7 +296,11 @@ def build_stage1_vqvae(variant: str, restart_threshold: float = 0.0, clean_ste: 
         pre_quant_groupnorm=8,
         use_qk_norm=True,
     )
-    vocab_sizes = [S1_CODEBOOK_V] * len(LEVELS)
+    if variant == "b3_taperedv":
+        vocab_sizes = [512, 512, 1024, 1024, 2048, 2048, 4096, 4096, 4096]
+        assert len(vocab_sizes) == len(LEVELS)
+    else:
+        vocab_sizes = [S1_CODEBOOK_V] * len(LEVELS)
     model = VQVAE(
         **common,
         vqvae_vocab_size=vocab_sizes,
@@ -364,7 +455,7 @@ def evaluate_stage1(model, val_sums, device, n_eval=1024, batch_size=64, compute
             B = sub_f.shape[0]
             lv = LEVELS[target_li]
             pos_idx = torch.randint(0, lv, (B,), generator=g).to(device)
-            rand_code = torch.randint(0, S1_CODEBOOK_V, (B,), generator=g).to(device)
+            rand_code = torch.randint(0, model.vq.vqvae_vocab_sizes[target_li], (B,), generator=g).to(device)
             z_hat_p = torch.zeros_like(z_f)
             for li in range(len(LEVELS)):
                 t_li = targets_f[li]
@@ -519,7 +610,12 @@ class XSumNextConceptGenerator(nn.Module):
         super().__init__()
         self.levels = list(levels)
         self.level_kinds = list(level_kinds)
-        self.codebook_v = int(codebook_v)
+        # Track B B3 (RESULT3.md SSB): codebook_v may be a single int (flat V, every other
+        # variant) or a per-level list (tapered V) -- broadcast ints for backward compat.
+        if isinstance(codebook_v, (list, tuple)):
+            self.codebook_v_per_level = [int(v) for v in codebook_v]
+        else:
+            self.codebook_v_per_level = [int(codebook_v)] * len(self.levels)
         self.prefix_len = int(prefix_len)
         self.n_embd = int(n_embd)
         self.n_layer = int(n_layer)
@@ -580,10 +676,13 @@ class XSumNextConceptGenerator(nn.Module):
         ], dim=0).view(1, 1, P + T, P + T)
         self.register_buffer("attn_mask", full_mask.contiguous(), persistent=False)
 
-        # Output heads: per-level vocab logits (+ scalar alpha head on OMP levels)
-        self.code_heads = nn.ModuleList([nn.Linear(n_embd, self.codebook_v) for _ in self.levels])
+        # Output heads: per-level vocab logits (+ scalar alpha head on any non-"ema" level,
+        # i.e. "omp" or "ema_gain" -- both predict a support index plus a scalar gain).
+        self.code_heads = nn.ModuleList([
+            nn.Linear(n_embd, v) for v in self.codebook_v_per_level
+        ])
         self.alpha_heads = nn.ModuleList([
-            nn.Linear(n_embd, 1) if kind == "omp" else nn.Identity()
+            nn.Identity() if kind == "ema" else nn.Linear(n_embd, 1)
             for kind in self.level_kinds
         ])
 
@@ -626,7 +725,7 @@ class XSumNextConceptGenerator(nn.Module):
         for i, lv in enumerate(self.levels):
             hi = h[:, pos:pos + lv, :]
             logits = self.code_heads[i](hi)
-            if self.level_kinds[i] == "omp":
+            if self.level_kinds[i] != "ema":
                 alpha = self.alpha_heads[i](hi)  # (B, lv, 1)
                 outputs.append((logits, alpha))
             else:
@@ -655,7 +754,7 @@ class XSumNextConceptGenerator(nn.Module):
             h = blk(h, attn_mask=mask, rope_cos_sin=(cos, sin))
         h_out = self.ln_f(h)[:, P:, :]
         logits = self.code_heads[level_idx](h_out)
-        if self.level_kinds[level_idx] == "omp":
+        if self.level_kinds[level_idx] != "ema":
             return logits, self.alpha_heads[level_idx](h_out)
         return logits
 
@@ -716,14 +815,15 @@ def generate_summaries_batch(gen, frozen_s1, gpt2, prefix_ids, device,
     for li in range(len(LEVELS)):
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
             out = gen.forward_single_level(h_prefix, cur_in, li, prefix_pad_mask=pad_mask)
-        if gen.level_kinds[li] == "omp":
+        if gen.level_kinds[li] != "ema":
             logits, alpha_pred = out
             # Sample on CPU if MPS generator is unsupported
             if temperature > 0.0 and device.type == "mps":
                 idx = sample_logits(logits.cpu(), temperature=temperature, top_p=top_p, generator=g_cpu).to(device)
             else:
                 idx = sample_logits(logits, temperature=temperature, top_p=top_p, generator=g_cpu)
-            # signed=True OMP enforces non-negative coefficients; clamp softly >= 0 during inference
+            # Both signed=True OMP and ema_gain enforce non-negative coefficients; clamp
+            # softly >= 0 during inference.
             pred = (idx.unsqueeze(-1), alpha_pred.float().clamp_min(0.0))
         else:
             logits = out
@@ -797,7 +897,7 @@ def evaluate_stage2(gen, frozen_s1, gpt2, tok, eval_docs, eval_sums, eval_refs,
 
         z_hat_pred = torch.zeros_like(z)
         for li in range(len(LEVELS)):
-            if gen.level_kinds[li] == "omp":
+            if gen.level_kinds[li] != "ema":
                 logits, alpha_pred = outputs[li]
                 tgt_sup, _ = targets[li]
                 pred_idx = logits.argmax(-1)
@@ -887,7 +987,7 @@ def cmd_stage2(args):
         vqvae_embed_dim=frozen_s1.embed_dim,
         levels=LEVELS,
         level_kinds=level_kinds,
-        codebook_v=S1_CODEBOOK_V,
+        codebook_v=list(frozen_s1.vq.vqvae_vocab_sizes),
         prefix_len=PREFIX_LEN,
         n_embd=S2_N_EMBD,
         n_layer=S2_N_LAYER,
@@ -936,18 +1036,18 @@ def cmd_stage2(args):
             ce_loss = 0.0
             alpha_loss = 0.0
             for li in range(len(LEVELS)):
-                if level_kinds[li] == "omp":
+                if level_kinds[li] != "ema":
                     logits, alpha_pred = outputs[li]
                     tgt_sup, tgt_alp = targets[li]
                     ce_loss = ce_loss + F.cross_entropy(
-                        logits.reshape(-1, S1_CODEBOOK_V), tgt_sup.reshape(-1)
+                        logits.reshape(-1, logits.shape[-1]), tgt_sup.reshape(-1)
                     )
                     alpha_loss = alpha_loss + F.mse_loss(alpha_pred.float(), tgt_alp.float())
                 else:
                     logits = outputs[li]
                     tgt_idx = targets[li]
                     ce_loss = ce_loss + F.cross_entropy(
-                        logits.reshape(-1, S1_CODEBOOK_V), tgt_idx.reshape(-1)
+                        logits.reshape(-1, logits.shape[-1]), tgt_idx.reshape(-1)
                     )
             loss = ce_loss + alpha_loss
         loss.backward()
@@ -999,7 +1099,7 @@ def cmd_stage2(args):
         "stage1_ckpt": s1_ckpt_path,
         "levels": list(LEVELS),
         "level_kinds": level_kinds,
-        "codebook_v": S1_CODEBOOK_V,
+        "codebook_v": list(frozen_s1.vq.vqvae_vocab_sizes),
         "prefix_len": PREFIX_LEN,
         "n_embd": S2_N_EMBD,
         "n_layer": S2_N_LAYER,
@@ -1036,7 +1136,7 @@ def main():
     sub.add_parser("prepare")
 
     p1 = sub.add_parser("stage1")
-    p1.add_argument("--variant", choices=["baseline", "hybrid_signed"], required=True)
+    p1.add_argument("--variant", choices=["baseline", "hybrid_signed", "b4_gainshape", "b1_spherical", "b2_gradtrained", "b3_taperedv", "b5_combined"], required=True)
     p1.add_argument("--steps", type=int, default=6000)
     p1.add_argument("--batch-size", type=int, default=64)
     p1.add_argument("--lr", type=float, default=1e-3)
@@ -1048,7 +1148,7 @@ def main():
     p1.add_argument("--clean-ste", action="store_true")
 
     p2 = sub.add_parser("stage2")
-    p2.add_argument("--variant", choices=["baseline", "hybrid_signed"], required=True)
+    p2.add_argument("--variant", choices=["baseline", "hybrid_signed", "b4_gainshape", "b1_spherical", "b2_gradtrained", "b3_taperedv", "b5_combined"], required=True)
     p2.add_argument("--steps", type=int, default=3000)
     p2.add_argument("--batch-size", type=int, default=32)
     p2.add_argument("--lr", type=float, default=5e-4)
