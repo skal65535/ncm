@@ -2,9 +2,11 @@ import torch
 import torch.nn.functional as F
 
 from scripts.train_xsum_omp_s2 import (
+    SCHEDULES,
     CoupledMultiAtomHead,
     IndependentMultiAtomHead,
     MultiAtomXSumGenerator,
+    SharedCoupledMultiAtomHead,
 )
 
 
@@ -96,3 +98,83 @@ def test_multi_atom_generator_k6_and_k9_schedules():
     h_prefix = gen.ctx_ln(gen.ctx_proj(prefix_ctx))
     h_lv = gen.forward_single_level_hidden(h_prefix, torch.randn(B, levels[1], vq_dim), 1)
     assert h_lv.shape == (B, levels[1], 32)
+
+
+def test_s4_shared_and_coupled_heads_and_shallow_schedules():
+    torch.manual_seed(7)
+    B, L, n_embd, vq_dim, V, s = 2, 8, 32, 16, 32, 4
+    D_norm = F.normalize(torch.randn(V, vq_dim), p=2, dim=-1)
+    h = torch.randn(B, L, n_embd)
+    # 4 distinct indices per position
+    base = torch.randint(0, V, (B, L))
+    tgt_sup = torch.stack([(base + k) % V for k in range(s)], dim=-1)
+    tgt_alp = torch.rand(B, L, s)
+
+    coupled = CoupledMultiAtomHead(n_embd, vq_dim, V, s)
+    shared = SharedCoupledMultiAtomHead(n_embd, vq_dim, V, s)
+    # Shared head must be strictly leaner than separate-classifier coupled head at realistic dims
+    assert sum(p.numel() for p in SharedCoupledMultiAtomHead(384, 256, 2048, 4).parameters()) < (
+        sum(p.numel() for p in CoupledMultiAtomHead(384, 256, 2048, 4).parameters())
+    )
+
+    for head in (coupled, shared):
+        h_in = h.clone().requires_grad_(True)
+        logits_list, alpha_pred = head.forward_teacher_forced(h_in, tgt_sup, D_norm)
+        assert len(logits_list) == s
+        assert alpha_pred.shape == (B, L, s)
+        # Every slot k > 0 must mask out all previous slots 0..k-1
+        for k in range(1, s):
+            prev_vals = logits_list[k].gather(-1, tgt_sup[..., :k])
+            assert (prev_vals <= -1e8).all()
+        loss = sum(
+            F.cross_entropy(lk.reshape(-1, V), tgt_sup[..., k].reshape(-1))
+            for k, lk in enumerate(logits_list)
+        ) + F.mse_loss(alpha_pred, tgt_alp)
+        loss.backward()
+        assert h_in.grad is not None and torch.isfinite(h_in.grad).all()
+
+        # Sampling guarantees all 4 atoms are distinct
+        for temp in (0.0, 0.7):
+            g = torch.Generator().manual_seed(11)
+            sup_out, alp_out = head.sample_level(
+                h.detach(), D_norm, temperature=temp, top_p=0.9, generator=g,
+                coherence_thresh=0.35, clamp_nonneg=False,
+            )
+            assert sup_out.shape == (B, L, s)
+            assert alp_out.shape == (B, L, s)
+            for a in range(s):
+                for b in range(a + 1, s):
+                    assert (sup_out[..., a] != sup_out[..., b]).all()
+
+    # Check k4 and k5 schedules exist and end at 48
+    for name, expected_k in (("k5", 5), ("k4", 4)):
+        assert len(SCHEDULES[name]["levels"]) == expected_k
+        assert SCHEDULES[name]["levels"][-1] == 48
+        assert len(SCHEDULES[name]["kinds"]) == expected_k
+
+    # Check MultiAtomXSumGenerator accepts head_mode="shared_coupled" with s=4
+    gen = MultiAtomXSumGenerator(
+        vqvae_embed_dim=vq_dim,
+        levels=[2, 4, 6],
+        level_kinds=["ema", "omp", "omp"],
+        codebook_v=V,
+        sparsity=s,
+        head_mode="shared_coupled",
+        prefix_len=6,
+        n_embd=n_embd,
+        n_layer=2,
+        n_head=4,
+        dropout=0.0,
+        ctx_dim=24,
+    )
+    prefix_ctx = torch.randn(B, 6, 24)
+    x_target = torch.randn(B, 12, vq_dim)
+    dicts = [None, D_norm, D_norm]
+    targets = [
+        torch.randint(0, V, (B, 2)),
+        (torch.stack([(torch.arange(4) + k) % V for k in range(s)], -1).unsqueeze(0).expand(B, -1, -1), torch.rand(B, 4, s)),
+        (torch.stack([(torch.arange(6) + k) % V for k in range(s)], -1).unsqueeze(0).expand(B, -1, -1), torch.rand(B, 6, s)),
+    ]
+    outs = gen(prefix_ctx, x_target, targets, dicts)
+    assert len(outs[1][0]) == s and outs[1][1].shape == (B, 4, s)
+    assert len(outs[2][0]) == s and outs[2][1].shape == (B, 6, s)

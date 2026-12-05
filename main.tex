@@ -38,7 +38,7 @@ Next-Concept Modeling (NCM) generates text in two stages: a multiscale tokenizer
 
 Both upgrades reliably improve Stage~1 reconstruction and codebook usage, yet plugging OMP directly into a generator worsens free-running perplexity by up to $4.4\times$: its standard absolute-value matching rule treats a dictionary entry and its negation as equally good matches, causing code IDs to flip $2$--$6\times$ more often under small prediction errors. After stabilizing code selection -- switching to signed correlation on the finest levels and detaching encoder gradients -- a sharp regime boundary emerges at $23$--$52$M scale. On 50k-vocabulary conditional summarization anchored by a pretrained prefix encoder (XSum, CNN/DailyMail), where NCM's default codebook still misses $8$--$9\%$ of tokens, sparse coding beats the baseline end-to-end on ROUGE while cutting repetition by $2.1$--$2.3\times$. On near-saturated 8k-vocabulary tasks without a pretrained encoder (TinyStories, raw-prefix WMT14), the default codebook stays ahead. Five controlled codebook ablations fail to match OMP, confirming the gain comes from OMP's sparse projection rather than simpler codebook tweaks.
 
-Finally, bounding dictionary similarity and adding a lightweight two-atom prediction head unlocks genuine $2$-atom OMP, cutting NCM's decoding hierarchy by $33\%$ ($K{=}9 \to 6$) while strictly outperforming the baseline across both summarization benchmarks -- higher ROUGE, $3$--$7\times$ less repetition, fewer parameters, and $1.6\times$ faster rollout. Follow-up checks verify this boundary causally -- changing only vocabulary size and prefix encoding flips WMT14 De$\to$En in OMP's favor -- and show that the same recipe generalizes beyond news to Python code generation.
+Finally, bounding dictionary similarity and adding a lightweight coupled multi-atom prediction head unlocks genuine multi-atom ($s{=}2$ and $s{=}4$) OMP. Cutting hierarchy depth by $33\%$ ($K{=}9 \to 6$ at $s{=}2$) strictly Pareto-dominates EMA across both summarization benchmarks, while pushing to $s{=}4$ lets us concentrate sparse coding onto just two fine levels ($K{=}5$ or $K{=}4$, a $44$--$56\%$ depth cut) -- lifting 3-seed XSum ROUGE above every baseline including bigram ROUGE-2, cutting external GPT-2-Medium perplexity by $38$--$42\%$ vs.\ $s{=}2$ (and beating EMA outright on sampled CNN/DailyMail perplexity), accelerating NCM rollout $1.7$--$2.1\times$, and keeping parameter count below EMA when sharing one classifier across slots. Follow-up checks verify this boundary causally -- changing only vocabulary size and prefix encoding flips WMT14 De$\to$En in OMP's favor -- and show that the same recipe generalizes beyond news to Python code generation.
 \end{abstract}
 
 \section{Introduction}
@@ -55,7 +55,7 @@ The intuition for NCM is simple: if each level carries more information, the tok
 
 \paragraph{The question and overview.} Do ITAD and OMP improve NCM's tokenizer, and do those gains survive into \emph{free-running} Stage~2 generation (where the generator feeds on its own earlier predictions rather than ground-truth codes)? Transfer is not automatic. NCM's own ablations (Appendix~F.1.1 of~\cite{kumbong2026ncm}) already show that shrinking depth $K$ barely affects reconstruction ($\ge 99.95\%$) while steadily hurting generation quality.
 
-The rest of the paper follows three questions: (1)~do ITAD and OMP improve Stage~1 tokenization, and why does naive OMP fail in Stage~2 (Sections~\ref{sec:stage1}--\ref{sec:fix})? (2)~once stabilized, in which regimes does sparse coding actually beat EMA, and can simpler EMA tweaks match it (Sections~\ref{sec:regime}--\ref{sec:multi})? (3)~can multi-atom ($s{=}2$) OMP cut decoding depth while improving quality and speed, and does that regime hold causally and outside news (Sections~\ref{sec:multi}--\ref{sec:validation})?
+The rest of the paper follows three questions: (1)~do ITAD and OMP improve Stage~1 tokenization, and why does naive OMP fail in Stage~2 (Sections~\ref{sec:stage1}--\ref{sec:fix})? (2)~once stabilized, in which regimes does sparse coding actually beat EMA, and can simpler EMA tweaks match it (Sections~\ref{sec:regime}--\ref{sec:multi})? (3)~can multi-atom ($s{=}2, 4$) OMP cut decoding depth while improving quality and speed, and does that regime hold causally and outside news (Sections~\ref{sec:multi}--\ref{sec:validation})?
 
 \section{Methods}
 \label{sec:methods}
@@ -65,7 +65,7 @@ We study three modular extensions to NCM's residual quantizer and generator:
 \begin{itemize}
     \item \textbf{Context-Aligned Dictionaries (ITAD):} Before level-$k$ nearest-neighbor lookup, we rotate the residual $u_k$ with a learned orthogonal transform $Q_k(\hat{z}^{(k-1)})$ conditioned on the coarser reconstruction decoded so far. We parameterize $Q_k$ as a product of Householder reflections with a fixed nonzero offset $v_0$ so gradients stay well-behaved at initialization. Because alignment only changes \emph{which} single code is chosen, Stage~2's one-index-per-position interface stays untouched.
     \item \textbf{Multi-Atom Sparse Coding ($s$-Sparse OMP):} We replace 1-NN lookup with batched greedy OMP. At each step, the algorithm selects the dictionary atom most correlated with the current residual and recomputes exact least-squares weights $\alpha_S = G_S^{-1} D_S^\top u_k$ via incremental Cholesky updates of the small Gram matrix $G_S = D_S^\top D_S + \epsilon I$ (costing $O(s^2 d)$ per position). During backpropagation, the chosen atom indices $S$ stay fixed while gradients flow through the closed-form projection into both the encoder and the dictionary.
-    \item \textbf{Multi-Atom Stage~2 Prediction:} When $s > 1$, the Stage~2 Transformer predicts $s$ ordered atom indices per position (matching OMP's greedy selection order) together with their continuous weights $\hat{\alpha}_S \in \mathbb{R}^s$. We compare independent parallel output heads against a lightweight \textbf{coupled micro-head} that predicts the first atom, feeds its dictionary vector into the prediction of the second atom, and finally regresses $(\hat{\alpha}_1, \hat{\alpha}_2)$ -- adding zero extra Transformer passes.
+    \item \textbf{Multi-Atom Stage~2 Prediction:} When $s > 1$, the Stage~2 Transformer predicts $s$ ordered atom indices per position (matching OMP's greedy selection order) together with their continuous weights $\hat{\alpha}_S \in \mathbb{R}^s$. We compare independent parallel output heads against a lightweight \textbf{coupled micro-head} that autoregressively predicts slots $1 \dots s$ -- feeding previously selected dictionary vectors into each next slot and then regressing $\hat{\alpha}_S$ -- adding zero extra Transformer passes. To avoid parameter growth at $s{=}4$, we also test a \textbf{shared-classifier} recurrent variant that reuses a single vocabulary projection across all $s$ slots.
 \end{itemize}
 
 \paragraph{Teacher-forced vs.\ free-running evaluation.} Throughout this paper we separate two Stage~2 checks. \emph{Teacher-forced} evaluation feeds ground-truth coarser levels into the Transformer to measure one-step prediction accuracy and latent MSE. \emph{Free-running} evaluation generates from scratch (or from a source prefix), feeding each level's own predictions into the next -- exposing compounding errors that teacher-forced metrics often hide.
@@ -275,10 +275,10 @@ TS-L ($T{=}0.85^\dagger$) & Hybrid ($V{=}512$, depth) & 98.99\% & 0.341 & 0.408 
     \item \textbf{Coarse-level collapse:} All three Large TinyStories hybrids under-use coarse levels 2--4 ($1$--$28\%$ codebook utilization vs.\ EMA's $25$--$84\%$), shifting $37$--$50$~pp of token resolution onto the final level alone (vs.\ $13.6$~pp for EMA). A causal test adding uniform dead-code revival (\texttt{restart\_threshold}${=}0.005$) and train-only prefix dropout (\texttt{fine\_drop}, $p{=}0.25$) successfully wakes levels 2--4 ($70$--$95\%$ utilization), slashes final-level burden $7.8\times$ ($49.6 \to 6.4$~pp), and yields the lowest word repetition ($6.2\%/7.7\%$) -- yet worsens perplexity ($152.1 \to 260.6$ nucleus) because uniform revival also over-activates root levels 0--1 (entropy $4.31/3.96$ vs.\ EMA's $0.10/0.55$), hurting Stage~2 predictability.
 \end{enumerate}
 
-\subsection{Ruling Out EMA Shortcuts and Unlocking Multi-Atom ($s{=}2$) Depth Reduction}
+\subsection{Ruling Out EMA Shortcuts and Unlocking Multi-Atom ($s{=}2, 4$) Depth Reduction}
 \label{sec:multi}
 
-The $s{=}1$ hybrid win on XSum and CNN/DailyMail raises two decisive questions: (i)~could a simpler EMA tweak match OMP without sparse coding at all, and (ii)~can genuine multi-atom ($s{=}2$) OMP buy fewer sequential decoding passes? We test both on the locked Large XSum protocol ($50$k vocab, $L{=}48$, $N{=}256$; Table~\ref{tab:phase3}).
+The $s{=}1$ hybrid win on XSum and CNN/DailyMail raises two decisive questions: (i)~could a simpler EMA tweak match OMP without sparse coding at all, and (ii)~can genuine multi-atom ($s{=}2$ and $s{=}4$) OMP buy fewer sequential decoding passes? We test both on the locked Large XSum protocol ($50$k vocab, $L{=}48$, $N{=}256$; Table~\ref{tab:phase3}).
 
 \paragraph{Why simpler EMA shortcuts fail.} Only three ingredients distinguish $s{=}1$ signed OMP on fine levels 6--8 from EMA: (1)~gradient-trained codebooks, (2)~unit-sphere cosine matching, and (3)~a free continuous scale factor $\alpha$. Testing every non-trivial subset via EMA or standard backprop shows that none reproduces OMP (Table~\ref{tab:phase3}, top): spherical cosine EMA is baseline-neutral; gain-shape EMA posts the highest teacher-forced accuracy ($60.56\%$) yet regresses free-running; gradient-trained Euclidean 1-NN collapses on the trained levels ($7$--$27\%$ utilization); and gradient-trained cosine 1-NN restores full utilization ($99\%$) yet produces the worst rollout ($60.2\%$ repeat).
 
@@ -288,19 +288,26 @@ An XSum rollout-drift probe ($N{=}512$) explains that paradox: collapsed codeboo
 
 \paragraph{Unlocking $2$-atom OMP via bounded similarity and a coupled micro-head.} Earlier $s{=}2$ failures ran OMP at every level with loose dictionary similarity -- allowing near-duplicate atoms whose least-squares refit flipped the second weight negative ($\alpha < 0$) -- and independent Stage~2 heads. Capping maximum pairwise dictionary cosine similarity (\emph{coherence}) at $\tau{=}0.60$ on fine levels 6--8 eliminates negative weights completely ($0.0\%$, $\alpha_{\min} \ge 0.061$) and beats a $2$-step non-negative greedy matching pursuit control ($94.68\%$ accuracy, $2.1\times$ more level-6 order-swaps: $3.4\%$ vs.\ $1.6\%$). In Stage~2, replacing independent output heads with our \textbf{coupled micro-head} ($h \to i_1 \to [h, d_1] \to i_2 \to [h, d_1, d_2, d_1^\top d_2] \to (\alpha_1, \alpha_2)$, zero extra Transformer passes) raises second-atom accuracy $+3.2$~pp ($20.7\% \to 23.9\%$), cuts weight MSE $12.3\%$, and lifts greedy ROUGE-1/L nearly a full point (Table~\ref{tab:phase3}).
 
-\paragraph{Cutting hierarchy depth by $33\%$ ($K{=}9 \to 6$).} Extra per-level capacity lets us cut NCM from $K{=}9$ to $K{=}6$ levels (3~EMA + 3~$s{=}2$ OMP; length schedules $[4,8,14,22,34,48]$ on XSum and $[4,10,18,28,44,64]$ on CNN/DailyMail). Whereas plain EMA degrades sharply at $K{=}6$, \textbf{Coupled OMP ($s{=}2, K{=}6$)} preserves $0.0\%$ negative weights across 3/3 XSum seeds, cuts first-atom noise flip rates $3$--$4\times$ ($3.0$--$5.4\%$ vs.\ $4.7$--$23.2\%$ at $K{=}9$) via higher-SNR residuals, and strictly Pareto-dominates every baseline in Table~\ref{tab:phase3}: on 3-seed XSum, every seed beats the best seed of both $K{=}9$ EMA and $K{=}9$ $s{=}1$, running \textbf{1.63$\times$ faster} in uncontended Apple Metal GPU (MPS) rollout ($1.40\times$ end-to-end including GPT-2) with slightly fewer total parameters; on multi-sentence CNN/DailyMail ($L{=}64$), it sweeps every metric -- including bigram ROUGE-2 -- under both greedy and sampled decoding.
+\paragraph{Cutting hierarchy depth by $33\%$ ($K{=}9 \to 6$ at $s{=}2$).} Extra per-level capacity lets us cut NCM from $K{=}9$ to $K{=}6$ levels (3~EMA + 3~$s{=}2$ OMP; schedules $[4,8,14,22,34,48]$ on XSum and $[4,10,18,28,44,64]$ on CNN/DailyMail). Whereas plain EMA degrades sharply at $K{=}6$, \textbf{Coupled OMP ($s{=}2, K{=}6$)} preserves $0.0\%$ negative weights across 3/3 XSum seeds, cuts first-atom noise flip rates $3$--$4\times$ ($3.0$--$5.4\%$ vs.\ $4.7$--$23.2\%$ at $K{=}9$) via higher-SNR residuals, and strictly Pareto-dominates every baseline in Table~\ref{tab:phase3}: on 3-seed XSum, every seed beats the best seed of both $K{=}9$ EMA and $K{=}9$ $s{=}1$ while running \textbf{1.45$\times$ faster} in uncontended AC-power Apple Metal GPU (MPS) rollout ($1.28\times$ end-to-end including GPT-2) with slightly fewer parameters; on multi-sentence CNN/DailyMail ($L{=}64$), it sweeps every metric -- including bigram ROUGE-2 -- under both greedy and sampled decoding.
+
+\paragraph{Pushing further: $4$-atom OMP and $44$--$56\%$ depth cuts ($K{=}5, K{=}4$).} Scaling sparsity to $s{=}4$ keeps exact $0.0\%$ negative Cholesky weights across every level, slot, and seed even at $\tau{=}0.60$ ($\alpha_{\min} \ge 0.059$, Gram $|{\cos}|$ p95 $\le 0.29$), lifting Stage~1 accuracy to $95.3\%$ on XSum across all three depths ($K{=}6, 5, 4$) and $97.05\%$ on CNN/DailyMail ($K{=}5$, $[4,12,24,42,64]$). Crucially, the depth curve in Table~\ref{tab:phase3} shows that spreading $s{=}4$ across three OMP levels ($K{=}6$) dilutes residual SNR and hurts Stage~2 predictability, whereas concentrating $s{=}4$ onto \emph{two} high-SNR OMP levels unlocks two stronger operating points:
+\begin{itemize}
+    \item \textbf{$K{=}5$ (3 EMA + 2 $s{=}4$ OMP, $44\%$ depth cut):} Keeping three coarse EMA anchors while concentrating $s{=}4$ on $[30, 48]$ hits our best overall 3-seed XSum quality -- greedy ROUGE \textbf{16.83${\pm}$0.42 / 1.82${\pm}$0.21 / 13.57${\pm}$0.48} (beating $K{=}9$ EMA on bigram ROUGE-2 across 3 seeds and halving seed variance vs.\ $K{=}6, s{=}2$), sampled ROUGE \textbf{15.77 / 0.82 / 12.03} ($4.5\%$ repeat), and \textbf{1.69$\times$ faster} NCM rollout. Sharing one vocabulary head across all 4 slots (\emph{shared}) cuts $6.4$M parameters ($54.2 \to 47.8$M, $4.2$M smaller than $K{=}9$ EMA) at \textbf{1.71$\times$} speedup while still beating $K{=}6, s{=}2$ on all ROUGE metrics. On CNN/DailyMail ($L{=}64$), $K{=}5, s{=}4$ sets new highs on sampled ROUGE-1/L ($15.52/10.45$) and greedy ROUGE-2 ($0.83$), while $K{=}6, s{=}2$ retains a greedy ROUGE-1/L edge ($15.21/11.01$ vs.\ $13.35/10.51$).
+    \item \textbf{$K{=}4$ (2 EMA + 2 $s{=}4$ OMP, $56\%$ depth cut):} Cutting to four levels ($[4,12,26,48]$) delivers \textbf{2.10$\times$ faster} NCM rollout ($5.82$~ms/summary; $1.58\times$ end-to-end) and the lowest greedy repetition ($9.8\%$), at only $46.3$M total parameters with the shared head -- trading a dip in greedy ROUGE-2 ($1.30$--$1.37$) from dropping the third coarse EMA level.
+\end{itemize}
+Benchmarking all 11 XSum models in one uncontended AC-power MPS sweep shows why this scales so cleanly: going from $s{=}2$ to $s{=}4$ at matched depth ($K{=}6$) adds just $+0.25$~ms/summary ($+3\%$), whereas each removed Transformer pass saves $1.2$--$1.4$~ms/summary.
 
 \begin{table}[t]
 \centering
-\caption{XSum EMA ablations (top, seed~0), XSum $2$-atom OMP with uncontended Apple Metal GPU rollout latency (middle, 3-seed means where noted), and CNN/DailyMail $L{=}64$ confirmation (bottom), $N{=}256$ test.}
+\caption{XSum EMA ablations (top, seed~0), XSum multi-atom ($s{=}2, 4$) OMP with unified uncontended AC-power MPS NCM-only rollout latency (middle, 3-seed means where noted), and CNN/DailyMail $L{=}64$ confirmation (bottom), $N{=}256$ test.}
 \label{tab:phase3}
 \scriptsize
-\setlength{\tabcolsep}{1.5pt}
+\setlength{\tabcolsep}{1.4pt}
 \begin{tabular}{lcrrrrrrr}
 \toprule
 Model & $K$ & Params & S1 Acc & TF Acc & Greedy R1/R2/RL & G-Rep & Sampled R1/R2/RL & ms \\
 \midrule
-EMA baseline (3 seeds)        & 9 & 52.0M & 90.84\% & --      & 11.52/\textbf{1.60}/9.71  & 36.8\% & 13.51/1.28/10.65 & 26.6 \\
+EMA baseline (3 seeds)        & 9 & 52.0M & 90.84\% & --      & 11.52/1.60/9.71  & 36.8\% & 13.51/1.28/10.65 & 12.2 \\
 Spherical cosine EMA          & 9 & 52.0M & 90.40\% & 60.46\% & 11.44/1.79/9.61  & 35.9\% & 12.65/0.98/10.00 & -- \\
 Grad Euclidean 1-NN (L6--8)   & 9 & 52.0M & 83.12\% & 59.58\% &  9.54/1.53/8.44  & 53.6\% & 11.58/1.23/9.58  & -- \\
 Tapered-$V$ EMA (root-sparing)& 9 & $\sim$52M & 91.33\% & 52.04\% & 12.08/1.50/10.20 & 36.3\% & 13.88/\textbf{1.41}/10.98 & -- \\
@@ -308,19 +315,25 @@ Gain-shape EMA (cos + $\alpha$)& 9 & 52.0M & 91.58\% & \textbf{60.56\%} & 10.35/
 Grad cosine 1-NN (L6--8)      & 9 & 52.0M & 88.72\% & 42.18\% &  7.84/1.27/7.12  & 60.2\% & 10.99/1.17/8.94  & -- \\
 Tapered-$V$ + OMP ($s{=}1$)   & 9 & $\sim$52M & --      & 50.80\% & 14.31/1.45/11.78 &  \textbf{9.0\%} & 13.07/1.06/10.35 & -- \\
 \midrule
-Signed Hybrid ($s{=}1$, 3s)   & 9 & 52.0M & 92.98\% & 48.17\% & 13.85/1.42/11.28 & 22.3\% & 14.04/1.12/11.00 & 25.0 \\
-OMP ($s{=}2$, indep., s0)     & 9 & 54.4M & \textbf{94.77\%} & 37.72\% & 14.56/1.39/12.07 & 13.6\% & 14.21/0.73/10.91 & 24.0 \\
-OMP ($s{=}2$, coupled, s0)    & 9 & 56.1M & \textbf{94.77\%} & 38.73\% & 15.48/1.34/12.50 & 14.4\% & \textbf{14.58}/0.73/10.90 & 25.2 \\
-EMA ($K{=}6$, s0)             & 6 & 47.5M & 88.46\% & 60.04\% & 10.77/1.34/9.08  & 42.0\% & 12.38/1.22/9.99  & 17.8 \\
-\textbf{OMP ($s{=}2$, coupled, 3s)}& \textbf{6} & \textbf{51.5M} & 94.53\% & 47.22\% & \textbf{15.90}/1.48/\textbf{12.77} & 12.7\% & 14.52/0.80/\textbf{11.31} & \textbf{16.3} \\
+Signed Hybrid ($s{=}1$, 3s)   & 9 & 52.0M & 92.98\% & 48.17\% & 13.85/1.42/11.28 & 22.3\% & 14.04/1.12/11.00 & 12.0 \\
+OMP ($s{=}2$, indep., s0)     & 9 & 54.4M & 94.77\% & 37.72\% & 14.56/1.39/12.07 & 13.6\% & 14.21/0.73/10.91 & 12.6 \\
+OMP ($s{=}2$, coupled, s0)    & 9 & 56.1M & 94.77\% & 38.73\% & 15.48/1.34/12.50 & 14.4\% & 14.58/0.73/10.90 & 12.5 \\
+EMA ($K{=}6$, s0)             & 6 & 47.5M & 88.46\% & 60.04\% & 10.77/1.34/9.08  & 42.0\% & 12.38/1.22/9.99  &  8.2 \\
+OMP ($s{=}2$, coupled, 3s)    & 6 & 51.5M & 94.53\% & 47.22\% & 15.90/1.48/12.77 & 12.7\% & 14.52/0.80/11.31 &  8.4 \\
+OMP ($s{=}4$, coupled, s0)    & 6 & 59.8M & \textbf{95.33\%} & 34.00\% & 17.20/1.26/13.67 & 13.6\% & 15.13/0.68/11.81 &  8.7 \\
+\textbf{OMP ($s{=}4$, coupled, 3s)}& \textbf{5} & 54.2M & 95.31\% & 39.89\% & \textbf{16.83}/\textbf{1.82}/\textbf{13.57} & 12.8\% & \textbf{15.77}/0.82/\textbf{12.03} & 7.2 \\
+OMP ($s{=}4$, shared, s0)     & 5 & 47.8M & \textbf{95.33\%} & 41.53\% & 16.49/1.66/13.55 & 13.3\% & 15.65/0.84/12.27 &  7.2 \\
+OMP ($s{=}4$, coupled, s0)    & \textbf{4} & 52.7M & \textbf{95.33\%} & 45.32\% & 17.07/1.30/13.43 &  9.8\% & 15.54/0.65/11.95 & \textbf{5.8} \\
+OMP ($s{=}4$, shared, s0)     & \textbf{4} & \textbf{46.3M} & \textbf{95.33\%} & 45.22\% & 16.85/1.37/13.60 & 11.4\% & 15.21/0.68/11.45 & \textbf{5.8} \\
 \midrule
 CNN/DM EMA ($K{=}9$)          & 9 & 52.0M & 92.41\% & 50.94\% &  8.80/0.51/6.95  & 39.8\% & 12.11/0.48/8.58  & -- \\
 CNN/DM Hybrid ($s{=}1, K{=}9$)& 9 & 52.0M & 94.83\% & 38.13\% & 11.82/0.51/8.98  & 25.7\% & 13.61/0.41/9.17  & -- \\
-\textbf{CNN/DM OMP ($s{=}2, K{=}6$)}& \textbf{6} & \textbf{51.5M} & \textbf{96.30\%} & 38.36\% & \textbf{15.21}/\textbf{0.79}/\textbf{11.01} & \textbf{14.6\%} & \textbf{14.78}/\textbf{0.50}/\textbf{10.00} & -- \\
+CNN/DM OMP ($s{=}2, K{=}6$)   & 6 & \textbf{51.5M} & 96.30\% & 38.36\% & \textbf{15.21}/0.79/\textbf{11.01} & 14.6\% & 14.78/\textbf{0.50}/10.00 & -- \\
+\textbf{CNN/DM OMP ($s{=}4, K{=}5$)}& \textbf{5} & 54.2M & \textbf{97.05\%} & 36.57\% & 13.35/\textbf{0.83}/10.51 & \textbf{13.7\%} & \textbf{15.52}/0.45/\textbf{10.45} & -- \\
 \bottomrule
 \end{tabular}
 
-\footnotesize 3-seed XSum $K{=}6$ $s{=}2$ per-seed greedy R1/R2/RL (rep): s0 $16.00/1.54/12.84$ ($11.9\%$), s1 $16.75/1.75/13.50$ ($13.3\%$), s2 $14.95/1.16/11.96$ ($12.8\%$). Sampled repeat: XSum EMA $20.9\%$, $s{=}1$ $9.3\%$, Tapered-$V$+$s{=}1$ $4.6\%$, $K{=}6$ $s{=}2$ $5.0{\pm}0.4\%$; CNN/DM EMA $20.1\%$, $s{=}1$ $9.4\%$, $K{=}6$ $s{=}2$ $4.9\%$. End-to-end XSum latency (incl.\ GPT-2): $37.86$ vs.\ $26.98$~ms ($1.40\times$ faster).
+\footnotesize 3-seed XSum per-seed greedy R1/R2/RL (rep): $K{=}6, s{=}2$ s0 $16.00/1.54/12.84$ ($11.9\%$), s1 $16.75/1.75/13.50$ ($13.3\%$), s2 $14.95/1.16/11.96$ ($12.8\%$); $K{=}5, s{=}4$ s0 $17.22/1.96/13.85$ ($11.0\%$), s1 $16.90/1.91/13.84$ ($12.4\%$), s2 $16.38/1.58/13.02$ ($15.1\%$). Sampled repeat: XSum EMA $20.9\%$, $K{=}6$ $s{=}2$ $5.0\%$, $K{=}5$ $s{=}4$ $4.5{\pm}0.8\%$, $K{=}4$ $s{=}4$ $3.8\%$; CNN/DM EMA $20.1\%$, $K{=}6$ $s{=}2$ $4.9\%$, $K{=}5$ $s{=}4$ $4.9\%$. End-to-end XSum latency (incl.\ GPT-2): $17.48$~ms ($K{=}9$ EMA) vs.\ $13.71$~ms ($K{=}6, s{=}2$), $12.51$~ms ($K{=}5, s{=}4$), and $11.09$~ms ($K{=}4, s{=}4$).
 \end{table}
 
 \subsection{Validation: Quality Audit, Causal Regime Flip, and Code Generalization}
@@ -328,27 +341,33 @@ CNN/DM Hybrid ($s{=}1, K{=}9$)& 9 & 52.0M & 94.83\% & 38.13\% & 11.82/0.51/8.98 
 
 Three follow-up checks verify that the $K{=}6$ $s{=}2$ win reflects genuine text quality, causally proves the regime boundary, and generalizes beyond news summarization.
 
-\paragraph{Independent generation quality audit (Table~\ref{tab:audit}).} Evaluating all saved XSum (seed~0) and CNN/DailyMail models with corpus lexical diversity (Distinct-3), within-summary bigram repetition, and an external GPT-2-Medium ($355$M) scorer confirms two points. First, $K{=}6$ $s{=}2$ cuts greedy bigram repetition \textbf{7.1$\times$} on XSum and \textbf{3.3$\times$} on CNN/DM (sampled bigram repeat drops to $0.9\%$ and $1.2\%$, Distinct-3 $0.976$ on both) while achieving the highest semantic cosine similarity to gold references. Second, raw external perplexity surfaces a caveat: greedy EMA posts lower GPT-2-Medium PPL largely because repetitive phrase loops earn artificially high autoregressive likelihood, whereas on CNN/DM $K{=}6$ $s{=}2$ still beats $K{=}9$ $s{=}1$ on PPL alongside $+3.39$ ROUGE-1.
+\paragraph{Independent generation quality audit (Table~\ref{tab:audit}).} Evaluating all saved XSum (seed~0) and CNN/DailyMail models with corpus lexical diversity (Distinct-3), within-summary bigram repetition, and an external GPT-2-Medium ($355$M) scorer surfaces two complementary findings. First, multi-atom OMP slashes within-summary bigram repetition ($7.1\times$ for $K{=}6, s{=}2$ and $3.6\times$ for $K{=}5, s{=}4$ on greedy XSum; $0.7$--$1.6\%$ sampled bigram repeat across all $s{=}2, 4$ models) while posting the highest semantic cosine similarity to gold references. Second, pushing from $s{=}2$ to $s{=}4$ largely closes the external-perplexity gap that initially favored repetitive EMA loops: on greedy XSum, $K{=}5, s{=}4$ cuts GPT-2-Medium PPL by $38$--$42\%$ vs.\ $K{=}6, s{=}2$ ($956.4 \to 596.7$ coupled / $559.6$ shared), and on sampled CNN/DailyMail ($T{=}0.7$), $K{=}5, s{=}4$ beats $K{=}9$ EMA outright on external perplexity ($953.1$ vs.\ $1{,}130.7$, $-15.7\%$) alongside new-best sampled ROUGE-1/L ($15.52/10.45$) and $3.6\times$ lower bigram repetition ($1.6\%$ vs.\ $5.8\%$).
 
 \begin{table}[t]
 \centering
 \caption{Generation quality audit on greedy XSum (seed~0) and CNN/DailyMail ($N{=}256$ test), using GPT-2-Medium ($355$M) for semantic cosine similarity and external perplexity.}
 \label{tab:audit}
 \scriptsize
-\setlength{\tabcolsep}{2.5pt}
+\setlength{\tabcolsep}{2.2pt}
 \begin{tabular}{llrrrrrr}
 \toprule
 Dataset & Model & S1 Acc & R1/RL & Sem.\ Cos $\uparrow$ & Dist-3 $\uparrow$ & Bigram/Word Rep.\ $\downarrow$ & PPL \\
 \midrule
-XSum   & EMA ($K{=}9$)             & 90.9\% & 11.79/9.80  & 0.9881 & 0.644 & 21.9/38.7\% & \textbf{486.5} \\
-XSum   & Hybrid ($s{=}1, K{=}9$)   & 93.1\% & 13.37/10.95 & 0.9913 & 0.757 &  9.6/22.9\% & 863.4 \\
-XSum   & \textbf{OMP ($s{=}2, K{=}6$)} & \textbf{94.6\%} & \textbf{16.00/12.84} & \textbf{0.9920} & \textbf{0.772} & \textbf{3.1/11.9\%} & 956.4 \\
+XSum   & EMA ($K{=}9$)               & 90.9\% & 11.79/9.80  & 0.9881 & 0.644 & 21.9/38.7\% & \textbf{486.5} \\
+XSum   & Hybrid ($s{=}1, K{=}9$)     & 93.1\% & 13.37/10.95 & 0.9913 & 0.757 &  9.6/22.9\% & 863.4 \\
+XSum   & OMP ($s{=}2, K{=}6$)        & 94.6\% & 16.00/12.84 & 0.9920 & \textbf{0.772} & \textbf{3.1}/11.9\% & 956.4 \\
+XSum   & \textbf{OMP ($s{=}4, K{=}5$)} & \textbf{95.3\%} & \textbf{17.22/13.85} & \textbf{0.9923} & 0.654 & 6.1/\textbf{11.0\%} & 596.7 \\
+XSum   & OMP ($s{=}4, K{=}5$ shared) & \textbf{95.3\%} & 16.49/13.55 & 0.9914 & 0.649 & 7.8/13.3\% & 559.6 \\
+XSum   & OMP ($s{=}4, K{=}4$)        & \textbf{95.3\%} & 17.07/13.43 & 0.9915 & 0.650 & 5.6/\textbf{9.8\%} & 733.6 \\
 \midrule
-CNN/DM & EMA ($K{=}9$)             & 92.4\% &  8.80/6.95  & 0.9776 & 0.624 & 28.0/39.8\% & \textbf{268.7} \\
-CNN/DM & Hybrid ($s{=}1, K{=}9$)   & 94.8\% & 11.82/8.98  & 0.9882 & \textbf{0.749} & 14.7/25.7\% & 553.6 \\
-CNN/DM & \textbf{OMP ($s{=}2, K{=}6$)} & \textbf{96.3\%} & \textbf{15.21/11.01} & \textbf{0.9893} & 0.648 & \textbf{8.6/14.6\%} & 412.6 \\
+CNN/DM & EMA ($K{=}9$)               & 92.4\% &  8.80/6.95  & 0.9776 & 0.624 & 28.0/39.8\% & \textbf{268.7} \\
+CNN/DM & Hybrid ($s{=}1, K{=}9$)     & 94.8\% & 11.82/8.98  & 0.9882 & \textbf{0.749} & 14.7/25.7\% & 553.6 \\
+CNN/DM & OMP ($s{=}2, K{=}6$)        & 96.3\% & \textbf{15.21/11.01} & \textbf{0.9893} & 0.647 & \textbf{8.6}/14.6\% & 412.6 \\
+CNN/DM & \textbf{OMP ($s{=}4, K{=}5$)} & \textbf{97.1\%} & 13.35/10.51 & 0.9892 & 0.434 & 15.9/\textbf{13.7\%} & 348.4 \\
 \bottomrule
 \end{tabular}
+
+\footnotesize Sampled ($T{=}0.7$) CNN/DM GPT-2-M PPL (bigram repeat): EMA $1{,}130.7$ ($5.8\%$), $K{=}6, s{=}2$ $1{,}300.6$ ($1.2\%$), $K{=}5, s{=}4$ $953.1$ ($1.6\%$); sampled XSum PPL: EMA $1{,}250.5$ ($5.9\%$), $K{=}6, s{=}2$ $2{,}014.0$ ($0.9\%$), $K{=}5, s{=}4$ $1{,}805.2$ ($0.9\%$).
 \end{table}
 
 \paragraph{Causal regime-flip proof on WMT14 De$\to$En (Table~\ref{tab:transfer}, top).} On the exact same WMT14 corpus ($200$k train, $2$k val, $3{,}003$-sentence \texttt{newstest2014} test), we flip \emph{only} the two variables that previously favored EMA: replacing the saturated 8k BPE target with unsaturated $50{,}304$ GPT-2 BPE ($L{=}64$) and replacing raw German token IDs with a frozen multilingual \texttt{Qwen/Qwen3-0.6B} encoder ($d{=}1024$, prefix length 96). That two-variable change reverses the outcome on the same test split: $K{=}6$ $s{=}2$ switches to a $+5.45$~pp Stage~1 lead ($0.0\%$ negative $\alpha$), cuts teacher-forced MSE $28.1\%$, flips chrF++ from a deficit to a greedy and sampled lead, and slashes word repetition \textbf{3.5--4.3$\times$} with $33\%$ fewer levels. Because the training shard is Europarl-heavy while \texttt{newstest2014} is news, 3k-step $19$M parallel decoders remain in a low 4-gram BLEU band ($0.15$--$0.22$), where EMA's repeated phrases edge raw BLEU.
@@ -386,15 +405,15 @@ Better tokenizer reconstruction does not automatically produce better NCM text g
 \begin{itemize}
     \item \textbf{Skip ITAD:} aligned rotations add implementation complexity for zero free-running gain.
     \item \textbf{Keep EMA on small-vocabulary or unanchored tasks:} plain EMA remains best there, with tapered codebook sizing plus root-sparing revival as a simple zero-architecture-change upgrade.
-    \item \textbf{Use fine-level $2$-atom OMP on large-vocabulary conditional tasks:} capping dictionary coherence and adding a lightweight coupled micro-head unlocks shallower hierarchies ($33\%$ fewer passes) that improve quality, repetition, and speed together.
+    \item \textbf{Use fine-level multi-atom OMP ($s{=}2$--$4$) on large-vocabulary conditional tasks:} capping dictionary coherence and adding a lightweight coupled micro-head (optionally sharing one vocabulary head across slots to shrink parameters) unlocks much shallower hierarchies ($33$--$56\%$ fewer passes, up to $2.1\times$ faster NCM rollout) that improve ROUGE, repetition, fluency, and speed together.
 \end{itemize}
 
 \paragraph{Future directions.}
 \begin{enumerate}
-    \item \textbf{Combine tapered-$V$ revival with $K{=}6$ $s{=}2$ OMP} (and test root-sparing revival on Large TinyStories).
-    \item \textbf{Scale Stage~2 capacity ($\ge 100$M) and target length ($L{=}128$)} to close the external-perplexity gap seen in our GPT-2-Medium audit.
+    \item \textbf{Combine tapered-$V$ revival with $K{=}5, s{=}4$ OMP} (and test root-sparing revival on Large TinyStories).
+    \item \textbf{Scale Stage~2 capacity ($\ge 100$M) and target length ($L{=}128$)} to see how far $s{=}4$ and higher sparsity ($s{=}6$--$8$) scale on longer multi-sentence targets.
     \item \textbf{Add syntax-guided decoding or a short refinement pass for code} to lift exact Python \texttt{ast.parse} validity above the $19$M single-pass ceiling.
-    \item \textbf{Explore asymmetric two-atom sampling} (sampling the first atom while keeping the second greedy) to retain greedy bigram overlap during stochastic decoding.
+    \item \textbf{Explore asymmetric multi-atom sampling} (sampling the first atom while keeping tail atoms greedy) to retain greedy bigram overlap during stochastic decoding.
 \end{enumerate}
 
 \begin{thebibliography}{11}

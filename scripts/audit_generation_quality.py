@@ -257,9 +257,15 @@ def main():
         ("xsum", "K=9 A1 s=2 coupled (s0)", "track_a", "artifacts/track_a_omp_s2/stage2_a1_chol_s2_coupled.pt"),
         ("xsum", "K=6 A2 EMA control (s0)", "track_a", "artifacts/track_a_omp_s2/stage2_a2_k6_ema.pt"),
         ("xsum", "K=6 A2 s=2 coupled (s0)", "track_a", "artifacts/track_a_omp_s2/stage2_a2_k6_chol_s2_coupled.pt"),
+        ("xsum", "K=6 s=4 coupled (s0)", "track_a", "artifacts/track_a_omp_s2/stage2_s4_k6_coupled_s0.pt"),
+        ("xsum", "K=5 s=4 coupled (s0)", "track_a", "artifacts/track_a_omp_s2/stage2_s4_k5_coupled_s0.pt"),
+        ("xsum", "K=5 s=4 shared (s0)", "track_a", "artifacts/track_a_omp_s2/stage2_s4_k5_shared_s0.pt"),
+        ("xsum", "K=4 s=4 coupled (s0)", "track_a", "artifacts/track_a_omp_s2/stage2_s4_k4_coupled_s0.pt"),
+        ("xsum", "K=4 s=4 shared (s0)", "track_a", "artifacts/track_a_omp_s2/stage2_s4_k4_shared_s0.pt"),
         ("cnndm", "CNN/DM K=9 EMA baseline", "std", "artifacts/cnndm_exp/stage2_baseline.pt"),
         ("cnndm", "CNN/DM K=9 s=1 hybrid", "std", "artifacts/cnndm_exp/stage2_hybrid_signed.pt"),
         ("cnndm", "CNN/DM K=6 A3 s=2 coupled", "track_a", "artifacts/track_a_cnndm_s2/stage2_a3_cnndm_k6_chol_s2_coupled.pt"),
+        ("cnndm", "CNN/DM K=5 s=4 coupled", "track_a", "artifacts/track_a_cnndm_s2/stage2_s4_cnndm_k5_coupled_s0.pt"),
     ]
 
     results = {}

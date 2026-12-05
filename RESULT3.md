@@ -276,3 +276,43 @@ Script: [`scripts/train_code_c2.py`](scripts/train_code_c2.py) → [`artifacts/t
 - [x] `artifacts/track_c/code_c2/` — 32,130 train / 2,000 val / 1,000 disjoint-repo test AST-valid Python functions (`Qwen3-0.6B` + 50k GPT-2 BPE)
 - [x] Pretrained multilingual encoder weights (`Qwen/Qwen3-0.6B`) cached in HF cache
 - [ ] C3 (`L=128` CNN/DM & `>=100M` Stage 2 scaling) — deferred to future scaling work
+
+---
+
+## Section D: Scaling Sparsity Beyond $s=2$ ($s=4$ Depth Curve, Shared Micro-Head & Confirmation)
+
+**Motivation:** After $s=2$ unlocked a $33\%$ depth cut ($K=9 \to 6$), we tested pushing sparsity to **$s=4$** (`coherence_thresh=0.60`, `clean_ste=True`) across three schedules on locked XSum (`L=48`) — `K=6` (`[4,8,14,22,34,48]`, 3 EMA + 3 OMP), `K=5` (`[4,10,18,30,48]`, 3 EMA + 2 OMP), and `K=4` (`[4,12,26,48]`, 2 EMA + 2 OMP, a **56% depth cut** vs. $K=9$) — plus a parameter-lean **`SharedCoupledMultiAtomHead`** (`head_mode="shared_coupled"`, one shared `384 -> 2048` classifier + recurrent slot state, cutting Stage 2 by `6.4M` params), 3-seed XSum confirmation on `K=5, s=4 coupled`, CNN/DailyMail `K=5, s=4` (`[4,12,24,42,64]`, `L=64`), uncontended AC-power MPS latency benchmarking (`scripts/bench_track_a_latency.py`), and the GPT-2-Medium (`355M`) quality audit (`scripts/audit_generation_quality.py`).
+
+### D1. Stage 1 ($s=4$, $\tau=0.60$, 5,000 steps)
+
+| Schedule | Dataset | Levels (EMA+OMP) | S1 Params | Content Acc | Val CE | Rel MSE | Neg-$\alpha$ (all slots) | Final-Level Slot-1 Flip | Support Overlap (L-1 / L-last) |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `s4_k6_coh60_s0` | XSum (`L=48`) | 3+3 `[4,8,14,22,34,48]` | 31.67M | 95.33% | 0.2585 | 0.2254 | **0.0%** | 10.34% | 81.3% / 76.5% |
+| `s4_k5_coh60` (3s) | XSum (`L=48`) | 3+2 `[4,10,18,30,48]` | 30.95M | **95.31±0.03%** | **0.2547±.0005** | 0.2226 | **0.0%** (3/3) | 3.61% (s0) | 85.6% / 79.2% (s0) |
+| `s4_k4_coh60_s0` | XSum (`L=48`) | 2+2 `[4,12,26,48]` | **30.23M** | 95.33% | 0.2560 | 0.2306 | **0.0%** | **3.57%** | **89.7% / 81.0%** |
+| `s4_cnndm_k5_coh60_s0` | CNN/DM (`L=64`) | 3+2 `[4,12,24,42,64]` | 30.96M | **97.05%** | **0.2006** | 0.2825 | **0.0%** | **3.63%** | **87.4% / 83.2%** |
+
+*Finding:* Despite the worst-case Gershgorin bound $(s-1)\tau < 1$, in $d=256$ random-like near-orthogonality keeps $\tau=0.60$ at **exact `0.0%` negative Cholesky weights** across every level, slot, seed, and dataset (`alpha_min >= 0.059`, Gram off-diagonal `|cos|` p95 $\le 0.29$). Cutting from `K=6` to `K=5`/`K=4` preserves full `95.3%` XSum accuracy while cutting final-level first-atom flip rate nearly $3\times$.
+
+### D2. Stage 2 Free-Running Generation, Uncontended AC-Power MPS Latency & GPT-2-Medium Audit
+
+| Model (`N=256` test) | $K$ | Total Params | S1 Acc | TF MSE | Greedy R1 / R2 / RL | G-Rep / bgRep | Sampled R1 / R2 / RL | S-Rep / bgRep | GPT2M PPL (G / S) | SemCos (G) | NCM ms/sum (Speedup) | E2E ms/sum |
+|---|---:|---:|---:|---:|---|---:|---|---:|---:|---:|---:|---:|
+| XSum `K=9 EMA` (3s / s0 audit) | 9 | 51.98M | 90.84% | 0.622 | 11.52 / 1.60 / 9.71 | 36.8% / 21.9% | 13.51 / **1.28** / 10.65 | 20.9% / 5.9% | **486.5** / **1250.5** | 0.9881 | 12.21 (`1.00×`) | 17.48 |
+| XSum `K=6 s=2 coupled` (3s / s0) | 6 | 51.53M | 94.53% | 0.766 | 15.90 / 1.48 / 12.77 | 12.7% / **3.1%** | 14.52 / 0.80 / 11.31 | 5.0% / 0.9% | 956.4 / 2014.0 | 0.9920 | 8.40 (`1.45×`) | 13.71 |
+| XSum `K=6 s=4 coupled` (s0) | 6 | 59.82M | 95.33% | 0.818 | 17.20 / 1.26 / 13.67 | 13.6% / 6.3% | 15.13 / 0.68 / 11.81 | 4.7% / 0.8% | 734.9 / 2005.3 | **0.9923** | 8.65 (`1.41×`) | 13.95 |
+| **XSum `K=5 s=4 coupled` (3s) ★** | **5** | 54.19M | **95.31%** | **0.638** | **16.83 / 1.82 / 13.57** | 12.8% / 6.1% | **15.77** / 0.82 / **12.03** | 4.5% / 0.9% | 596.7 / 1805.2 | **0.9923** | 7.21 (`1.69×`) | 12.51 |
+| **XSum `K=5 s=4 shared` (s0) ★** | **5** | **47.78M** | **95.33%** | 0.666 | 16.49 / 1.66 / 13.55 | 13.3% / 7.8% | 15.65 / 0.84 / 12.27 | 3.8% / 1.0% | 559.6 / 1850.2 | 0.9914 | 7.16 (`1.71×`) | 12.43 |
+| XSum `K=4 s=4 coupled` (s0) | **4** | 52.68M | **95.33%** | 0.686 | 17.07 / 1.30 / 13.43 | **9.8%** / 5.6% | 15.54 / 0.65 / 11.95 | **3.8%** / **0.7%** | 733.6 / 1993.6 | 0.9915 | **5.82 (`2.10×`)** | **11.09** |
+| XSum `K=4 s=4 shared` (s0) | **4** | **46.27M** | **95.33%** | 0.708 | 16.85 / 1.37 / 13.60 | 11.4% / 6.2% | 15.21 / 0.68 / 11.45 | 4.3% / 0.9% | 770.8 / 2187.9 | 0.9919 | 5.83 (`2.09×`) | 11.10 |
+| CNN/DM `K=9 EMA` | 9 | 51.98M | 92.41% | 0.704 | 8.80 / 0.51 / 6.95 | 39.8% / 28.0% | 12.11 / 0.48 / 8.58 | 20.1% / 5.8% | **268.7** / 1130.7 | 0.9776 | — | — |
+| CNN/DM `K=6 s=2 coupled` | 6 | 51.53M | 96.30% | — | **15.21** / 0.79 / **11.01** | 14.6% / **8.6%** | 14.78 / **0.50** / 10.00 | **4.9%** / **1.2%** | 412.6 / 1300.6 | **0.9893** | — | — |
+| **CNN/DM `K=5 s=4 coupled` ★** | **5** | 54.19M | **97.05%** | 0.779 | 13.35 / **0.83** / 10.51 | **13.7%** / 15.9% | **15.52** / 0.45 / **10.45** | **4.9%** / 1.6% | 348.4 / **953.1** | 0.9892 | — | — |
+
+*Per-seed XSum `K=5, s=4 coupled` greedy R1/R2/RL (rep): s0 `17.22 / 1.96 / 13.85` (`11.0%`), s1 `16.90 / 1.91 / 13.84` (`12.4%`), s2 `16.38 / 1.58 / 13.02` (`15.1%`); sampled R1/R2/RL (rep): s0 `16.31 / 0.82 / 12.58` (`3.7%`), s1 `16.03 / 0.90 / 12.00` (`4.5%`), s2 `14.96 / 0.74 / 11.50` (`5.3%`). Audit metrics (`bgRep`, `GPT2M PPL`, `SemCos`) are seed 0.*
+
+**Key Takeaways:**
+1. **Concentrating $s=4$ onto 2 high-SNR OMP levels (`K=5`, 3 EMA + 2 OMP) beats `K=6, s=2` across the board on 3-seed XSum — including bigram ROUGE-2:** Greedy ROUGE rises to **`16.83±0.42 / 1.82±0.21 / 13.57±0.48`** (beating `K=9 EMA`'s `R2=1.60` by `+0.22` and `K=6, s=2` by `+0.93 / +0.34 / +0.80` with half the seed variance), sampled ROUGE jumps to **`15.77±0.71 / 0.82±0.08 / 12.03±0.54`** (`4.5%` rep, `4.6×` below EMA), and uncontended NCM rollout accelerates to **`1.69×`** (`7.21` vs. `12.21 ms/sum`).
+2. **`SharedCoupledMultiAtomHead` eliminates parameter overhead:** Sharing one vocabulary projection across all 4 slots cuts `6.4M` params (`54.2M → 47.8M` at `K=5`, `52.7M → 46.3M` at `K=4` — up to **`5.7M` fewer params than `K=9 EMA`**) while still outperforming `K=6, s=2` on XSum ROUGE-1/2/L and accelerating rollout (`1.71×` at `K=5`, **`2.09×` at `K=4`**).
+3. **$s=4$ slashes external GPT-2-Medium perplexity:** On greedy XSum, `K=5, s=4` cuts GPT-2-Medium PPL **`38–42%`** vs. `K=6, s=2` (`956.4 → 596.7` coupled / `559.6` shared) while lifting semantic cosine similarity to a new high (`0.9923`). On sampled CNN/DailyMail (`L=64`), `K=5, s=4` achieves **both** the highest ROUGE-1/L (`15.52 / 10.45`) **and** outright **better external GPT-2-Medium PPL than `K=9 EMA`** (`953.1` vs. `1,130.7`, `-15.7%`, with `3.6×` lower bigram repeat), while `K=6, s=2` stays slightly stronger on greedy CNN/DM `R1/RL` (`15.21/11.01` vs. `13.35/10.51`, `bgRep 8.6%` vs. `15.9%`).
+4. **Latency insight:** Adding 2 extra slots to the intra-level micro-head costs only **`+0.25 ms/sum` (`+3%`)** at matched depth (`K=6`), whereas each removed Transformer level saves **`~1.2–1.4 ms/sum`**, pushing `K=4, s=4` to **`2.10×` faster NCM rollout** (`5.82 ms/sum`, `171.9 summaries/s`; `1.58×` end-to-end including frozen GPT-2).

@@ -68,6 +68,10 @@ OUT_DIR = os.path.join(ROOT, "artifacts", "track_a_cnndm_s2")
 SUMMARY_LEN = 64
 
 CNNDM_SCHEDULES = {
+    "k5": {
+        "levels": [4, 12, 24, 42, 64],
+        "kinds": ["ema"] * 3 + ["omp"] * 2,
+    },
     "k6": {
         "levels": [4, 10, 18, 28, 44, 64],
         "kinds": ["ema"] * 3 + ["omp"] * 3,
@@ -638,7 +642,7 @@ def main():
     p2 = sub.add_parser("stage2")
     p2.add_argument("--tag", required=True)
     p2.add_argument("--s1-ckpt", required=True)
-    p2.add_argument("--head-mode", choices=["coupled", "independent"], default="coupled")
+    p2.add_argument("--head-mode", choices=["coupled", "shared_coupled", "independent"], default="coupled")
     p2.add_argument("--steps", type=int, default=3000)
     p2.add_argument("--batch-size", type=int, default=32)
     p2.add_argument("--lr", type=float, default=5e-4)

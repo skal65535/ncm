@@ -57,6 +57,22 @@ SCHEDULES = {
         "levels": [4, 8, 14, 22, 34, 48],
         "kinds": ["ema"] * 6,
     },
+    "k5": {
+        "levels": [4, 10, 18, 30, 48],
+        "kinds": ["ema"] * 3 + ["omp"] * 2,
+    },
+    "k5_ema": {
+        "levels": [4, 10, 18, 30, 48],
+        "kinds": ["ema"] * 5,
+    },
+    "k4": {
+        "levels": [4, 12, 26, 48],
+        "kinds": ["ema"] * 2 + ["omp"] * 2,
+    },
+    "k4_ema": {
+        "levels": [4, 12, 26, 48],
+        "kinds": ["ema"] * 4,
+    },
 }
 
 # Stage 1 ("Large" Mac MPS config — identical to scripts/train_xsum.py)
@@ -281,10 +297,12 @@ def evaluate_stage1(model, val_sums, device, n_eval=1024, batch_size=64, compute
                 st["alpha_vals"].append(alp.detach().cpu())
                 if sup.shape[-1] >= 2:
                     D = F.normalize(model.vq.units[li].dictionary.detach().float(), p=2, dim=-1)
-                    d0 = D[sup[..., 0]]
-                    d1 = D[sup[..., 1]]
-                    cos01 = (d0 * d1).sum(dim=-1).abs().cpu()
-                    st["gram_cos_vals"].append(cos01)
+                    D_S = D[sup]  # (B, lv, s, d)
+                    s_dim = sup.shape[-1]
+                    G = torch.matmul(D_S, D_S.transpose(-1, -2)).abs()  # (B, lv, s, s)
+                    tri_i, tri_j = torch.triu_indices(s_dim, s_dim, offset=1, device=G.device)
+                    off_cos = G[..., tri_i, tri_j].cpu()
+                    st["gram_cos_vals"].append(off_cos)
             logits_li = model.decoder(z_hat)
             preds_li = logits_li.argmax(-1)
             mask = (x != PAD_ID)
@@ -309,6 +327,10 @@ def evaluate_stage1(model, val_sums, device, n_eval=1024, batch_size=64, compute
         all_alp = torch.cat([a.reshape(-1, a.shape[-1]) for a in st["alpha_vals"]], dim=0).float()
         entry = {
             "neg_alpha_frac": round(st["neg_alpha_hits"] / max(st["alpha_total"], 1), 6),
+            "neg_alpha_frac_per_slot": [
+                round(float((all_alp[:, k] < -1e-6).float().mean().item()), 6)
+                for k in range(all_alp.shape[-1])
+            ],
             "alpha_mean_per_slot": [round(float(v), 4) for v in all_alp.mean(dim=0).tolist()],
             "alpha_abs_mean_per_slot": [round(float(v), 4) for v in all_alp.abs().mean(dim=0).tolist()],
             "alpha_p99_abs": round(float(torch.quantile(all_alp.abs().reshape(-1), 0.99).item()), 4),
@@ -404,12 +426,17 @@ def evaluate_stage1(model, val_sums, device, n_eval=1024, batch_size=64, compute
                 if s >= 2:
                     # Order-swap: new slot 0 equals old slot 1
                     swap_01 = (sup_noisy[..., 0] == sup_clean[..., 1]).float().mean().item()
-                    # Unordered set mismatch: at least one atom not in original support
-                    in_s0 = (sup_noisy[..., 0:1] == sup_clean).any(dim=-1)
-                    in_s1 = (sup_noisy[..., 1:2] == sup_clean).any(dim=-1)
-                    set_exact = (in_s0 & in_s1).float().mean().item()
+                    # Generalized unordered support match across all s slots
+                    per_slot_in = [
+                        (sup_noisy[..., k:k + 1] == sup_clean).any(dim=-1)
+                        for k in range(s)
+                    ]
+                    in_stack = torch.stack(per_slot_in, dim=-1)  # (B, lv, s)
+                    set_exact = in_stack.all(dim=-1).float().mean().item()
+                    mean_overlap = in_stack.float().mean().item()
                     entry["order_swap_01_rate"] = round(float(swap_01), 4)
                     entry["unordered_set_flip_rate"] = round(float(1.0 - set_exact), 4)
+                    entry["mean_support_overlap"] = round(float(mean_overlap), 4)
                 noise_flip[f"L{li}"] = entry
 
             q_full = model.vq._upsample(q_clean, z_f.shape[1]) if (hasattr(model.vq, "units") and li != len(levels) - 1) else (
@@ -688,6 +715,130 @@ class CoupledMultiAtomHead(nn.Module):
         return support, alpha_pred
 
 
+class SharedCoupledMultiAtomHead(nn.Module):
+    """Parameter-lean recurrent intra-level coupled head for arbitrary s >= 1.
+
+    Uses ONE shared vocabulary classifier across all s slots (all slots draw from the
+    same dictionary) plus a recurrent residual state updated with the previously chosen
+    atom and running mean atom:
+      h_0 = h + slot_emb[0] -> shared_code_head(h_0)
+      h_k = h_{k-1} + MLP([h_{k-1}, d_{k-1}, mean(d_{0..k-1}), slot_emb[k]])
+    Alpha head uses [h, d_0..d_{s-1}, pairwise_cos] just like CoupledMultiAtomHead.
+    """
+
+    def __init__(self, n_embd: int, vq_dim: int, vocab_size: int, sparsity: int):
+        super().__init__()
+        self.n_embd = int(n_embd)
+        self.vq_dim = int(vq_dim)
+        self.vocab_size = int(vocab_size)
+        self.sparsity = int(sparsity)
+
+        self.code_head = nn.Linear(n_embd, vocab_size)
+        self.slot_emb = nn.Embedding(self.sparsity, n_embd)
+        nn.init.normal_(self.slot_emb.weight, mean=0.0, std=0.02)
+
+        step_in = n_embd + 2 * vq_dim + n_embd
+        self.step_cond = nn.Sequential(
+            LayerNorm(step_in, bias=True),
+            nn.Linear(step_in, n_embd),
+            nn.SiLU(),
+            nn.Linear(n_embd, n_embd),
+        )
+        n_pairs = self.sparsity * (self.sparsity - 1) // 2
+        alpha_in = n_embd + self.sparsity * vq_dim + n_pairs
+        self.alpha_head = nn.Sequential(
+            LayerNorm(alpha_in, bias=True),
+            nn.Linear(alpha_in, n_embd // 2),
+            nn.SiLU(),
+            nn.Linear(n_embd // 2, self.sparsity),
+        )
+
+    def forward_teacher_forced(self, h, tgt_support, D_norm):
+        logits_list = []
+        chosen_atoms = []
+        B, L, _ = h.shape
+        device = h.device
+        state = h
+        running_sum = None
+        for k in range(self.sparsity):
+            se = self.slot_emb.weight[k].view(1, 1, -1).expand(B, L, -1).to(h.dtype)
+            if k == 0:
+                hk = state + se
+            else:
+                mean_d = running_sum / float(k)
+                cond = torch.cat([state, chosen_atoms[-1], mean_d, se], dim=-1)
+                state = state + self.step_cond(cond)
+                hk = state
+            logits_k = self.code_head(hk)
+            if k > 0:
+                prev_ids = tgt_support[..., :k]
+                logits_k = logits_k.scatter(-1, prev_ids, -1e9)
+            logits_list.append(logits_k)
+            d_k = D_norm[tgt_support[..., k]].to(h.dtype)
+            chosen_atoms.append(d_k)
+            running_sum = d_k if running_sum is None else (running_sum + d_k)
+
+        parts = [h] + chosen_atoms + CoupledMultiAtomHead._pairwise_cos(chosen_atoms)
+        alpha_pred = self.alpha_head(torch.cat(parts, dim=-1))
+        return logits_list, alpha_pred
+
+    @torch.no_grad()
+    def sample_level(
+        self, h, D_norm, temperature=0.0, top_p=0.9, generator=None,
+        coherence_thresh=1.0, clamp_nonneg=True,
+    ):
+        B, L, _ = h.shape
+        device = h.device
+        V = self.vocab_size
+        chosen_ids = []
+        chosen_atoms = []
+        chosen_mask = torch.zeros(B, L, V, dtype=torch.bool, device=device)
+        selected_mask = torch.zeros(B, L, V, dtype=torch.bool, device=device)
+        D_fp32 = D_norm.float()
+        state = h
+        running_sum = None
+
+        for k in range(self.sparsity):
+            se = self.slot_emb.weight[k].view(1, 1, -1).expand(B, L, -1).to(h.dtype)
+            if k == 0:
+                hk = state + se
+            else:
+                mean_d = running_sum / float(k)
+                cond = torch.cat([state, chosen_atoms[-1], mean_d, se], dim=-1)
+                state = state + self.step_cond(cond)
+                hk = state
+            logits_k = self.code_head(hk).float()
+            if k > 0:
+                exhausted = selected_mask.all(dim=-1, keepdim=True)
+                eff_mask = torch.where(exhausted, chosen_mask, selected_mask)
+                logits_k = logits_k.masked_fill(eff_mask, float("-inf"))
+
+            if temperature > 0.0 and device.type == "mps":
+                idx_k = sample_logits(logits_k.cpu(), temperature=temperature, top_p=top_p, generator=generator).to(device)
+            else:
+                idx_k = sample_logits(logits_k, temperature=temperature, top_p=top_p, generator=generator)
+
+            chosen_ids.append(idx_k)
+            d_k_fp32 = D_fp32[idx_k]
+            d_k = d_k_fp32.to(h.dtype)
+            chosen_atoms.append(d_k)
+            running_sum = d_k if running_sum is None else (running_sum + d_k)
+
+            if k + 1 < self.sparsity:
+                chosen_mask.scatter_(-1, idx_k.unsqueeze(-1), True)
+                selected_mask.scatter_(-1, idx_k.unsqueeze(-1), True)
+                if coherence_thresh < 1.0:
+                    sim = torch.matmul(d_k_fp32, D_fp32.t()).abs()
+                    selected_mask |= (sim >= coherence_thresh)
+
+        support = torch.stack(chosen_ids, dim=-1)
+        parts = [h] + chosen_atoms + CoupledMultiAtomHead._pairwise_cos(chosen_atoms)
+        alpha_pred = self.alpha_head(torch.cat(parts, dim=-1)).float()
+        if clamp_nonneg:
+            alpha_pred = alpha_pred.clamp_min(0.0)
+        return support, alpha_pred
+
+
 class IndependentMultiAtomHead(nn.Module):
     """Ablation control: independent linear heads for all s slots and alpha from h alone."""
 
@@ -755,8 +906,10 @@ class MultiAtomXSumGenerator(nn.Module):
         ctx_dim=768,
     ):
         super().__init__()
-        if head_mode not in ("coupled", "independent"):
-            raise ValueError(f"head_mode must be 'coupled' or 'independent', got {head_mode!r}")
+        if head_mode not in ("coupled", "shared_coupled", "independent"):
+            raise ValueError(
+                f"head_mode must be 'coupled', 'shared_coupled', or 'independent', got {head_mode!r}"
+            )
         self.levels = list(levels)
         self.level_kinds = list(level_kinds)
         self.codebook_v = int(codebook_v)
@@ -824,6 +977,8 @@ class MultiAtomXSumGenerator(nn.Module):
             else:
                 if head_mode == "coupled":
                     heads.append(CoupledMultiAtomHead(n_embd, vqvae_embed_dim, self.codebook_v, self.sparsity))
+                elif head_mode == "shared_coupled":
+                    heads.append(SharedCoupledMultiAtomHead(n_embd, vqvae_embed_dim, self.codebook_v, self.sparsity))
                 else:
                     heads.append(IndependentMultiAtomHead(n_embd, self.codebook_v, self.sparsity))
         self.level_heads = nn.ModuleList(heads)
@@ -1354,7 +1509,7 @@ def main():
     p2 = sub.add_parser("stage2")
     p2.add_argument("--tag", required=True)
     p2.add_argument("--s1-ckpt", required=True)
-    p2.add_argument("--head-mode", choices=["coupled", "independent"], default="coupled")
+    p2.add_argument("--head-mode", choices=["coupled", "shared_coupled", "independent"], default="coupled")
     p2.add_argument("--slot-ce-norm", choices=["mean", "sum"], default="mean")
     p2.add_argument("--steps", type=int, default=3000)
     p2.add_argument("--batch-size", type=int, default=32)

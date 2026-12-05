@@ -201,6 +201,11 @@ def main():
         ("K=9 A1 s=2 coupled", "track_a", os.path.join(ROOT, "artifacts", "track_a_omp_s2", "stage2_a1_chol_s2_coupled.pt")),
         ("K=6 A2 EMA control", "track_a", os.path.join(ROOT, "artifacts", "track_a_omp_s2", "stage2_a2_k6_ema.pt")),
         ("K=6 A2 s=2 coupled", "track_a", os.path.join(ROOT, "artifacts", "track_a_omp_s2", "stage2_a2_k6_chol_s2_coupled.pt")),
+        ("K=6 s=4 coupled", "track_a", os.path.join(ROOT, "artifacts", "track_a_omp_s2", "stage2_s4_k6_coupled_s0.pt")),
+        ("K=5 s=4 coupled", "track_a", os.path.join(ROOT, "artifacts", "track_a_omp_s2", "stage2_s4_k5_coupled_s0.pt")),
+        ("K=5 s=4 shared", "track_a", os.path.join(ROOT, "artifacts", "track_a_omp_s2", "stage2_s4_k5_shared_s0.pt")),
+        ("K=4 s=4 coupled", "track_a", os.path.join(ROOT, "artifacts", "track_a_omp_s2", "stage2_s4_k4_coupled_s0.pt")),
+        ("K=4 s=4 shared", "track_a", os.path.join(ROOT, "artifacts", "track_a_omp_s2", "stage2_s4_k4_shared_s0.pt")),
     ]
 
     results = {}
