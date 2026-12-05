@@ -178,3 +178,50 @@ def test_s4_shared_and_coupled_heads_and_shallow_schedules():
     outs = gen(prefix_ctx, x_target, targets, dicts)
     assert len(outs[1][0]) == s and outs[1][1].shape == (B, 4, s)
     assert len(outs[2][0]) == s and outs[2][1].shape == (B, 6, s)
+
+
+def test_asymmetric_tail_temperature_greedy_refinement():
+    torch.manual_seed(19)
+    B, L, n_embd, vq_dim, V, s = 2, 12, 32, 16, 32, 4
+    D_norm = F.normalize(torch.randn(V, vq_dim), p=2, dim=-1)
+    h = torch.randn(B, L, n_embd)
+
+    for head in (
+        CoupledMultiAtomHead(n_embd, vq_dim, V, s),
+        SharedCoupledMultiAtomHead(n_embd, vq_dim, V, s),
+        IndependentMultiAtomHead(n_embd, V, s),
+    ):
+        # Greedy baseline (slot 0 + tail all T=0.0)
+        sup_greedy, _ = head.sample_level(
+            h, D_norm, temperature=0.0, coherence_thresh=0.6, clamp_nonneg=False,
+        )
+        # Asymmetric: slot 0 sampled at T=0.7, tail slots forced greedy (T=0.0)
+        # Two different RNG seeds should produce different slot-0 draws while
+        # matching greedy whenever slot 0 happens to agree (and for IndependentHead,
+        # tail slots must match greedy identically regardless of slot 0).
+        g1 = torch.Generator().manual_seed(101)
+        g2 = torch.Generator().manual_seed(202)
+        sup_a, _ = head.sample_level(
+            h, D_norm, temperature=0.7, top_p=0.95, generator=g1,
+            coherence_thresh=0.6, clamp_nonneg=False, tail_temperature=0.0,
+        )
+        sup_b, _ = head.sample_level(
+            h, D_norm, temperature=0.7, top_p=0.95, generator=g2,
+            coherence_thresh=0.6, clamp_nonneg=False, tail_temperature=0.0,
+        )
+        # Slot 0 is stochastic across seeds
+        assert not torch.equal(sup_a[..., 0], sup_b[..., 0])
+        # Same seed with tail_temperature=0.0 is deterministic and distinct across all 4 slots
+        g1_rep = torch.Generator().manual_seed(101)
+        sup_a2, _ = head.sample_level(
+            h, D_norm, temperature=0.7, top_p=0.95, generator=g1_rep,
+            coherence_thresh=0.6, clamp_nonneg=False, tail_temperature=0.0,
+        )
+        assert torch.equal(sup_a, sup_a2)
+        for a in range(s):
+            for b in range(a + 1, s):
+                assert (sup_a[..., a] != sup_a[..., b]).all()
+        # Where slot 0 matched greedy, all tail slots must match greedy identically
+        same0 = sup_a[..., 0] == sup_greedy[..., 0]
+        if same0.any():
+            assert torch.equal(sup_a[same0], sup_greedy[same0])

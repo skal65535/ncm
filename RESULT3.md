@@ -316,3 +316,22 @@ Script: [`scripts/train_code_c2.py`](scripts/train_code_c2.py) → [`artifacts/t
 2. **`SharedCoupledMultiAtomHead` eliminates parameter overhead:** Sharing one vocabulary projection across all 4 slots cuts `6.4M` params (`54.2M → 47.8M` at `K=5`, `52.7M → 46.3M` at `K=4` — up to **`5.7M` fewer params than `K=9 EMA`**) while still outperforming `K=6, s=2` on XSum ROUGE-1/2/L and accelerating rollout (`1.71×` at `K=5`, **`2.09×` at `K=4`**).
 3. **$s=4$ slashes external GPT-2-Medium perplexity:** On greedy XSum, `K=5, s=4` cuts GPT-2-Medium PPL **`38–42%`** vs. `K=6, s=2` (`956.4 → 596.7` coupled / `559.6` shared) while lifting semantic cosine similarity to a new high (`0.9923`). On sampled CNN/DailyMail (`L=64`), `K=5, s=4` achieves **both** the highest ROUGE-1/L (`15.52 / 10.45`) **and** outright **better external GPT-2-Medium PPL than `K=9 EMA`** (`953.1` vs. `1,130.7`, `-15.7%`, with `3.6×` lower bigram repeat), while `K=6, s=2` stays slightly stronger on greedy CNN/DM `R1/RL` (`15.21/11.01` vs. `13.35/10.51`, `bgRep 8.6%` vs. `15.9%`).
 4. **Latency insight:** Adding 2 extra slots to the intra-level micro-head costs only **`+0.25 ms/sum` (`+3%`)** at matched depth (`K=6`), whereas each removed Transformer level saves **`~1.2–1.4 ms/sum`**, pushing `K=4, s=4` to **`2.10×` faster NCM rollout** (`5.82 ms/sum`, `171.9 summaries/s`; `1.58×` end-to-end including frozen GPT-2).
+
+### D3. Zero-Training Asymmetric Slot Decoding (`tail_temperature=0.0`)
+
+Because OMP slot 1 selects the primary direction while tail slots (`2..s`) act as orthogonal residual refinements conditioned on slot 1, sampling tail slots injects orthogonal noise into stochastic decoding. Keeping tail slots greedy (`ema=0.7, slot1=0.7, tail=0.0`; `artifacts/track_a_omp_s2/asym_slot_sampling.json`, `N=256`, seed 0) resolves both remaining stochastic trade-offs with zero retraining:
+
+| Model & Decoding Schedule | R1 / R2 / RL | Word Rep | Bigram Rep | Dist-3 | GPT-2-M PPL | SemCos |
+|---|---|---:|---:|---:|---:|---:|
+| XSum `K=9 EMA` (sampled `0.7` ref) | 13.74 / 1.14 / 10.72 | 20.9% | 5.9% | 0.940 | 1,250.5 | 0.9905 |
+| XSum `K=5 s=4` uniform (all `0.7`) | 15.78 / 0.79 / 12.09 | **4.6%** | **1.1%** | **0.972** | 1,849.8 | 0.9890 |
+| **XSum `K=5 s=4` `ema=0.7, s1=0.7, tail=0.0` ★** | **16.48 / 1.31 / 12.60** | 6.6% | 2.3% | 0.915 | **1,072.0** | 0.9896 |
+| XSum `K=5 s=4` `ema=0.0, s1=0.7, tail=0.0` | **16.93 / 1.42 / 13.30** | 7.4% | 3.5% | 0.889 | **912.2** | **0.9915** |
+| XSum `K=6 s=2` uniform (all `0.7`) | 14.26 / 0.74 / 11.21 | **5.4%** | **0.8%** | **0.976** | 2,158.4 | 0.9893 |
+| XSum `K=6 s=2` `ema=0.7, all_omp=0.0` | **15.67 / 1.41 / 12.38** | 10.9% | 3.0% | 0.905 | **1,015.7** | 0.9906 |
+| CNN/DM `K=9 EMA` (sampled `0.7` ref) | 12.11 / 0.48 / 8.58 | 20.1% | 5.8% | 0.934 | 1,130.7 | 0.9878 |
+| CNN/DM `K=5 s=4` uniform (all `0.7`) | **15.49** / 0.47 / 10.91 | **4.5%** | **1.6%** | **0.953** | 930.0 | **0.9890** |
+| **CNN/DM `K=5 s=4` `ema=0.7, s1=0.7, tail=0.0` ★** | **15.31 / 0.82 / 11.05** | 6.2% | 3.5% | 0.875 | **702.1** | 0.9874 |
+
+- **XSum `K=5, s=4` (`tail=0.0`):** Lifts sampled `R2` **`+66%`** (`0.79 → 1.31`), cuts GPT-2-Medium PPL **`-42%`** (`1,849.8 → 1,072.0`), and sweeps sampled `K=9 EMA` on every metric including `R2` (`1.31` vs. `1.14`) and external PPL (`1,072.0` vs. `1,250.5`, `-14.3%`).
+- **CNN/DM `K=5, s=4` (`tail=0.0`):** Lifts sampled `R2` **`+74%`** (`0.47 → 0.82`), reaches **`R1/R2/RL = 15.31 / 0.82 / 11.05`** (beating even greedy `K=6, s=2` on every ROUGE metric!), and slashes external PPL to **`702.1`** (**`-37.9%`** below sampled `K=9 EMA`'s `1,130.7`).

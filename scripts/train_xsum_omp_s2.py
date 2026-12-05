@@ -667,9 +667,13 @@ class CoupledMultiAtomHead(nn.Module):
     @torch.no_grad()
     def sample_level(
         self, h, D_norm, temperature=0.0, top_p=0.9, generator=None,
-        coherence_thresh=1.0, clamp_nonneg=True,
+        coherence_thresh=1.0, clamp_nonneg=True, tail_temperature=None,
     ):
-        """Autoregressively samples slots 0..s-1 within the level, then predicts alpha."""
+        """Autoregressively samples slots 0..s-1 within the level, then predicts alpha.
+
+        When `tail_temperature` is set (e.g. 0.0), slot 0 uses `temperature` while
+        refinement slots 1..s-1 use `tail_temperature`.
+        """
         B, L, _ = h.shape
         device = h.device
         V = self.vocab_size
@@ -691,10 +695,11 @@ class CoupledMultiAtomHead(nn.Module):
                 eff_mask = torch.where(exhausted, chosen_mask, selected_mask)
                 logits_k = logits_k.masked_fill(eff_mask, float("-inf"))
 
-            if temperature > 0.0 and device.type == "mps":
-                idx_k = sample_logits(logits_k.cpu(), temperature=temperature, top_p=top_p, generator=generator).to(device)
+            temp_k = temperature if (k == 0 or tail_temperature is None) else float(tail_temperature)
+            if temp_k > 0.0 and device.type == "mps":
+                idx_k = sample_logits(logits_k.cpu(), temperature=temp_k, top_p=top_p, generator=generator).to(device)
             else:
-                idx_k = sample_logits(logits_k, temperature=temperature, top_p=top_p, generator=generator)
+                idx_k = sample_logits(logits_k, temperature=temp_k, top_p=top_p, generator=generator)
 
             chosen_ids.append(idx_k)
             d_k_fp32 = D_fp32[idx_k]  # (B, L, vq_dim)
@@ -785,7 +790,7 @@ class SharedCoupledMultiAtomHead(nn.Module):
     @torch.no_grad()
     def sample_level(
         self, h, D_norm, temperature=0.0, top_p=0.9, generator=None,
-        coherence_thresh=1.0, clamp_nonneg=True,
+        coherence_thresh=1.0, clamp_nonneg=True, tail_temperature=None,
     ):
         B, L, _ = h.shape
         device = h.device
@@ -813,10 +818,11 @@ class SharedCoupledMultiAtomHead(nn.Module):
                 eff_mask = torch.where(exhausted, chosen_mask, selected_mask)
                 logits_k = logits_k.masked_fill(eff_mask, float("-inf"))
 
-            if temperature > 0.0 and device.type == "mps":
-                idx_k = sample_logits(logits_k.cpu(), temperature=temperature, top_p=top_p, generator=generator).to(device)
+            temp_k = temperature if (k == 0 or tail_temperature is None) else float(tail_temperature)
+            if temp_k > 0.0 and device.type == "mps":
+                idx_k = sample_logits(logits_k.cpu(), temperature=temp_k, top_p=top_p, generator=generator).to(device)
             else:
-                idx_k = sample_logits(logits_k, temperature=temperature, top_p=top_p, generator=generator)
+                idx_k = sample_logits(logits_k, temperature=temp_k, top_p=top_p, generator=generator)
 
             chosen_ids.append(idx_k)
             d_k_fp32 = D_fp32[idx_k]
@@ -860,7 +866,7 @@ class IndependentMultiAtomHead(nn.Module):
     @torch.no_grad()
     def sample_level(
         self, h, D_norm, temperature=0.0, top_p=0.9, generator=None,
-        coherence_thresh=1.0, clamp_nonneg=True,
+        coherence_thresh=1.0, clamp_nonneg=True, tail_temperature=None,
     ):
         del D_norm, coherence_thresh
         B, L, _ = h.shape
@@ -872,10 +878,11 @@ class IndependentMultiAtomHead(nn.Module):
             logits_k = self.code_heads[k](h).float()
             if k > 0:
                 logits_k = logits_k.masked_fill(chosen_mask, float("-inf"))
-            if temperature > 0.0 and device.type == "mps":
-                idx_k = sample_logits(logits_k.cpu(), temperature=temperature, top_p=top_p, generator=generator).to(device)
+            temp_k = temperature if (k == 0 or tail_temperature is None) else float(tail_temperature)
+            if temp_k > 0.0 and device.type == "mps":
+                idx_k = sample_logits(logits_k.cpu(), temperature=temp_k, top_p=top_p, generator=generator).to(device)
             else:
-                idx_k = sample_logits(logits_k, temperature=temperature, top_p=top_p, generator=generator)
+                idx_k = sample_logits(logits_k, temperature=temp_k, top_p=top_p, generator=generator)
             chosen_ids.append(idx_k)
             if k + 1 < self.sparsity:
                 chosen_mask.scatter_(-1, idx_k.unsqueeze(-1), True)
@@ -1098,6 +1105,7 @@ def get_normalized_dicts(vq):
 def generate_summaries_batch(
     gen, frozen_s1, gpt2, prefix_ids, device, dicts_norm,
     temperature=0.0, top_p=0.9, seed=0, coherence_thresh=1.0, clamp_nonneg=True,
+    tail_temperature=None,
 ):
     gen.eval()
     B = prefix_ids.shape[0]
@@ -1120,6 +1128,7 @@ def generate_summaries_batch(
                 h_out, dicts_norm[li],
                 temperature=temperature, top_p=top_p, generator=g_cpu,
                 coherence_thresh=coherence_thresh, clamp_nonneg=clamp_nonneg,
+                tail_temperature=tail_temperature,
             )
             pred = (sup, alp)
         else:
@@ -1168,7 +1177,7 @@ def text_health_metrics(texts):
 def evaluate_stage2(
     gen, frozen_s1, gpt2, tok, eval_docs, eval_sums, eval_refs, device, dicts_norm,
     n_eval=256, batch_size=32, temperature=0.0, coherence_thresh=1.0, clamp_nonneg=True,
-    benchmark_latency=False,
+    benchmark_latency=False, tail_temperature=None,
 ):
     gen.eval()
     scorer = rouge_scorer.RougeScorer(["rouge1", "rouge2", "rougeL"], use_stemmer=True)
@@ -1242,6 +1251,7 @@ def evaluate_stage2(
             gen, frozen_s1, gpt2, d, device, dicts_norm,
             temperature=temperature, seed=42 + start,
             coherence_thresh=coherence_thresh, clamp_nonneg=clamp_nonneg,
+            tail_temperature=tail_temperature,
         )
         for row in gen_ids:
             preds_text.append(decode_summary_ids(tok, row))
