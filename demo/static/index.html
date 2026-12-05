@@ -172,10 +172,17 @@
       </div>
     </div>
     <div id="xsum-grid" class="grid-2" style="margin-bottom:18px"></div>
+    <div class="card" style="margin-bottom:18px">
+      <div class="card-head">
+        <div class="card-title">Phase 3 XSum Complete Comparison: Track A (s=2 OMP &amp; K=6 Depth Cut) &amp; Track B (B1&ndash;B6 EMA Ablations)</div>
+        <span class="status-line">204k train &middot; 256 held-out BBC test articles &middot; 50,304 GPT-2 BPE &middot; Uncontended MPS NCM-rollout latency (RESULT3.md)</span>
+      </div>
+      <div style="overflow-x:auto"><table id="xsum-phase3-table"></table></div>
+    </div>
     <div class="card">
       <div class="card-head">
-        <div class="card-title">Large XSum Held-Out Benchmark (204k train &middot; 256 test BBC articles &middot; 50,304 GPT-2 BPE vocab)</div>
-        <span class="status-line">33.8M Stage 1 VQ-VAE (5k steps) + 18.1M Stage 2 Next-Concept Generator (3k steps) + frozen GPT-2 124M</span>
+        <div class="card-title">Loaded Live Checkpoints &mdash; Detailed Stage 1 &amp; Stage 2 Metrics</div>
+        <span class="status-line">Live checkpoints loaded in Tab 5 above (K=9 EMA, K=9 s=1, K=9 s=2 coupled, K=6 s=2 coupled)</span>
       </div>
       <div style="overflow-x:auto"><table id="xsum-bench-table"></table></div>
     </div>

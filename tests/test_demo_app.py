@@ -233,10 +233,26 @@ def test_large_ts_runtime_codebook_vs_and_dynamic_stage1_pending(tmp_path: Path)
         "hybrid_signed",
         "hybrid_signed_omp1024",
         "hybrid_signed_omp512",
+        "hybrid_signed_omp512_depth",
     ]
     b = meta["benchmarks"]["hybrid_signed_omp1024"]
     assert b["stage2_ready"] is False
     assert b["stage1"]["mean_flip_rate_eps005"] == pytest.approx(0.0364)
     assert b["t1"] == {}
     assert b["nucleus"] == {}
+
+
+def test_xsum_runtime_includes_track_a_specs_and_phase3_table(tmp_path: Path):
+    rt = XSumRuntime(tmp_path / "xsum_missing", track_a_dir=tmp_path / "track_a_missing")
+    meta = rt.metadata()
+    assert meta["available"] is False
+    ids = [v["id"] for v in meta["variants"]]
+    assert ids == [
+        "baseline",
+        "hybrid_signed_v4",
+        "a1_chol_s2_coupled",
+        "a2_k6_chol_s2_coupled",
+    ]
+    assert len(meta["phase3_table"]) >= 12
+    assert any(r["highlight"] and r["k"] == 6 for r in meta["phase3_table"])
 

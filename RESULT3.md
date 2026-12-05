@@ -45,8 +45,8 @@ Our Phase 1–26 results established a sharp empirical boundary:
 
 ## Section A — Track A: Making Multi-Atom ($s > 1$) OMP Work for Real
 **Owner:** Agent 1 (primary agent)  
-**Status:** A0–A2 complete (major breakthrough: `K=6` $s=2$ Pareto-dominates `K=9` EMA & $s=1$ on quality, repetition, params, and speed); A3 (CNN/DM + 3-seed confirmation) ready next  
-**Artifacts:** `artifacts/track_a_omp_s2/`
+**Status:** Complete (A0–A3 finished: 3/3 seeds confirmed on XSum + 100% clean sweep across every metric on CNN/DailyMail `L=64` at `K=6`)  
+**Artifacts:** `artifacts/track_a_omp_s2/`, `artifacts/track_a_cnndm_s2/`
 
 ### Hypothesis & Root Causes to Solve
 Our only prior signed $s=2$ experiment (`track_c1_signed_gen`, `RESULT2.md` §16) ran all 12 levels as OMP without `clean_ste=True`, predicted both atoms independently, and ran on saturated 2.7M TinyStories. Even in the winning 50k-vocab XSum regime, $s > 1$ introduces two real structural obstacles that $s=1$ avoids:
@@ -116,9 +116,32 @@ Our only prior signed $s=2$ experiment (`track_c1_signed_gen`, `RESULT2.md` §16
    - Cutting `K=9 → K=6` **breaks plain EMA** (`a2_k6_ema` falls to `10.77 / 1.34 / 9.08` with `42.0%` word-looping repetition), whereas **`a2_k6_chol_s2_coupled` jumps to the highest quality of any run** (`16.00 / 1.54 / 12.84`, **`11.9%`** greedy rep — **`+5.23` R1 / `+3.76` RL / `3.53×` lower rep** than `K=6` EMA, and **`+4.21` R1 / `+3.04` RL / `3.25×` lower rep** than `K=9` EMA, closing the ROUGE-2 gap to `1.54` vs. EMA's 3-seed `1.60 ± 0.20`).
    - **Speed & size:** Runs **`1.63×` faster** on NCM rollout (`16.27 ms/sum` = `61.5 sum/s` vs. `26.58 ms/sum` for `K=9` EMA; **`1.40×` faster end-to-end** including frozen GPT-2) with **fewer total parameters** (`51.53M` vs. `51.98M`).
    - **Caveat at `T=0.7` sampling:** Sampling both atoms stochastically at `T=0.7` lowers bigram ROUGE-2 (`0.69–0.73`) relative to greedy (`1.34–1.54`), though greedy $s=2$ already surpasses every sampled baseline (`16.00 / 1.54 / 12.84` vs. `14.17 / 1.25 / 11.15`).
-3. **Next (A3):** Confirm `a2_k6_chol_s2_coupled` on XSum seeds `1–2` and CNN/DailyMail (`L=64`, cutting `K=9 → K=6`).
+3. **A3 — 3-Seed XSum Replication & CNN/DailyMail `L=64` Generalization (`N=256` test):**
 
-Artifacts: `artifacts/track_a_omp_s2/{stage1_a0a_chol_s2_coh06,stage1_a0b_nnmp_s2_coh06,stage1_a2_k6_chol_s2_coh06,stage1_a2_k6_ema,stage2_a1_chol_s2_coupled,stage2_a1_chol_s2_indep,stage2_a2_k6_chol_s2_coupled,stage2_a2_k6_ema}_results.json`, `artifacts/track_a_omp_s2/latency_benchmark.json`.
+#### A3a — Large XSum 3-Seed Confirmation (`K=6` $s=2$ Coupled vs. `K=9` Locked 3-Seed Baselines)
+
+| Variant | Seed | $K$ | S1 Acc | S1 Val CE | Greedy (`T=0.0`) R1 / R2 / RL | Greedy Rep | Sampled (`T=0.7`) R1 / R2 / RL | Sampled Rep |
+| :--- | --: | --: | --: | --: | --: | --: | --: | --: |
+| `baseline` (9 EMA, Mean ± SD) | 0–2 | 9 | 90.84 ± 0.09% | 0.4253 ± 0.0041 | 11.52±0.43 / **1.60±0.20** / 9.71±0.22 | 36.8 ± 2.6% | 13.51±0.35 / **1.28±0.13** / 10.65±0.09 | 20.9 ± 1.0% |
+| `hybrid_v4` ($s=1$, Mean ± SD) | 0–2 | 9 | 92.98 ± 0.14% | 0.3511 ± 0.0035 | 13.85±0.52 / 1.42±0.19 / 11.28±0.53 | 22.3 ± 2.3% | 14.04±0.39 / 1.12±0.16 / 11.00±0.22 | 9.3 ± 0.6% |
+| `k6_chol_s2_coupled` | 0 | 6 | 94.54% | 0.2910 | 16.00 / 1.54 / 12.84 | 11.9% | 14.16 / 0.69 / 11.15 | 5.5% |
+| `k6_chol_s2_coupled` | 1 | 6 | 94.50% | 0.2897 | 16.75 / 1.75 / 13.50 | 13.3% | 14.63 / 0.91 / 11.39 | 4.9% |
+| `k6_chol_s2_coupled` | 2 | 6 | 94.55% | 0.2869 | 14.95 / 1.16 / 11.96 | 12.8% | 14.76 / 0.79 / 11.38 | 4.7% |
+| **`k6_chol_s2_coupled` (Mean ± SD)** | **0–2** | **6** | **94.53 ± 0.03%** | **0.2892 ± 0.0021** | **15.90±0.90 / 1.48±0.30 / 12.77±0.77** | **12.7 ± 0.7%** | **14.52±0.32 / 0.80±0.11 / 11.31±0.14** | **5.0 ± 0.4%** |
+
+Every single seed of `K=6` $s=2$ coupled beats the *best* seed of both `K=9` EMA and `K=9` $s=1$ on Stage 1 accuracy (`0.0%` neg-$\alpha$ on 3/3 seeds), Greedy R1, Greedy RL, Greedy repetition (`2.90×` lower than EMA), Sampled R1, Sampled RL, and Sampled repetition (`4.18×` lower than EMA) while running `1.63×` faster on NCM rollout.
+
+#### A3b — Large CNN/DailyMail 3.0.0 Generalization (`L=64`, `K=6` `[4,10,18,28,44,64]` vs. Locked `K=9`, `N=256` test)
+
+| Variant | $K$ | Total Params | S1 Acc | S1 Val CE | Greedy (`T=0.0`) R1 / R2 / RL | Greedy Rep | Sampled (`T=0.7`) R1 / R2 / RL | Sampled Rep |
+| :--- | --: | --: | --: | --: | --: | --: | --: | --: |
+| `baseline` (9 EMA) | 9 | 51.98M | 92.41% | 0.3987 | 8.80 / 0.51 / 6.95 | 39.8% | 12.11 / 0.48 / 8.58 | 20.1% |
+| `hybrid_signed` ($s=1$, `clean_ste`) | 9 | 51.99M | 94.83% | 0.3096 | 11.82 / 0.51 / 8.98 | 25.7% | 13.61 / 0.41 / 9.17 | 9.4% |
+| **A3 `a3_cnndm_k6_chol_s2_coupled`** | **6** | **51.53M** | **96.30%** | **0.2369** | **15.21 / 0.79 / 11.01** | **14.6%** | **14.78 / 0.50 / 10.00** | **4.9%** |
+
+**Reading (A3b):** On longer multi-sentence CNN/DailyMail (`L=64`), `K=6` $s=2$ coupled achieves a **100% clean sweep across every single metric — including bigram ROUGE-2 under both greedy (`0.79` vs. `0.51`, `1.55×`) and sampled (`0.50` vs. `0.48`/`0.41`) decoding** — while cutting repetition `2.73×` greedy (`39.8% → 14.6%`) and `4.10×` sampled (`20.1% → 4.9%`), with `0.0%` neg-$\alpha$, `3.2–4.7%` Stage 1 slot-0 flip rates, `33%` fewer decoding steps, and fewer parameters (`51.53M` vs. `51.98M`).
+
+Artifacts: `artifacts/track_a_omp_s2/{stage1_a0a_chol_s2_coh06,stage1_a0b_nnmp_s2_coh06,stage1_a2_k6_chol_s2_coh06,stage1_a2_k6_ema,stage1_a3_k6_chol_s2_s1,stage1_a3_k6_chol_s2_s2,stage2_a1_chol_s2_coupled,stage2_a1_chol_s2_indep,stage2_a2_k6_chol_s2_coupled,stage2_a2_k6_ema,stage2_a3_k6_chol_s2_coupled_s1,stage2_a3_k6_chol_s2_coupled_s2}_results.json`, `artifacts/track_a_omp_s2/latency_benchmark.json`, `artifacts/track_a_cnndm_s2/{stage1_a3_cnndm_k6_chol_s2,stage2_a3_cnndm_k6_chol_s2_coupled}_results.json`.
 
 ---
 

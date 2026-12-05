@@ -437,11 +437,17 @@ function renderCharts() {
 
 function renderXsumLevel(lvl) {
   if (!lastXsum) return;
-  const sizes = levelSizesFromVariants(lastXsum.variants, (XSUM_META && XSUM_META.levels) || []);
-  document.getElementById("xsum-lvl-label").textContent = `L${lvl} (size ${sizes[lvl]}${lvl === sizes.length - 1 ? " — Final" : ""})`;
+  const maxLevels = Math.max(...lastXsum.variants.map(v => (v.levels || []).length), 9);
+  const clamped = Math.min(lvl, maxLevels - 1);
+  const progress = maxLevels > 1 ? clamped / (maxLevels - 1) : 1.0;
+  document.getElementById("xsum-lvl-label").textContent = `Step ${clamped + 1}/${maxLevels}${clamped === maxLevels - 1 ? " — Final" : ""}`;
   document.getElementById("xsum-grid").innerHTML = lastXsum.variants.map(v => {
-    const featured = v.id === "hybrid_signed_v4" ? " featured" : "";
-    const kind = v.level_kinds[lvl];
+    const featured = v.id === "a2_k6_chol_s2_coupled" ? " featured" : "";
+    const vK = v.stage_texts.length;
+    const vIdx = Math.min(vK - 1, Math.round(progress * (vK - 1)));
+    const vSize = v.levels && v.levels[vIdx] != null ? v.levels[vIdx] : "?";
+    const kind = v.level_kinds[vIdx];
+    const badgeCls = kind.startsWith("omp") ? "omp-signed" : kind;
     const r = v.rouge;
     const h = v.health;
     const rougeHtml = r
@@ -449,6 +455,7 @@ function renderXsumLevel(lvl) {
          <span>ROUGE-2: <span class="metric-val">${r.rouge2.toFixed(1)}</span></span>
          <span>ROUGE-L: <span class="metric-val">${r.rougeL.toFixed(1)}</span></span>`
       : "";
+    const latHtml = v.elapsed_ms != null ? `<span>Time: <span class="metric-val">${v.elapsed_ms} ms</span></span>` : "";
     const repPct = (h.word_repeat_rate * 100).toFixed(1);
     const repBadge = h.word_repeat_rate > 0.25 ? "collapse" : "healthy";
     return `
@@ -456,7 +463,7 @@ function renderXsumLevel(lvl) {
         <div class="card-head">
           <div class="card-title"><span class="dot" style="background:${v.color}"></span>${esc(v.label)}</div>
           <div style="display:flex;gap:6px;align-items:center">
-            <span class="badge ${kind}">L${lvl}: ${kind}</span>
+            <span class="badge ${badgeCls}">L${vIdx}/${vK} (${vSize}): ${kind}</span>
             <span class="badge ${repBadge}">rep ${repPct}%</span>
           </div>
         </div>
@@ -464,8 +471,9 @@ function renderXsumLevel(lvl) {
           ${rougeHtml}
           <span>Entropy H: <span class="metric-val">${h.word_entropy_H.toFixed(2)}</span></span>
           <span>Words: <span class="metric-val">${h.avg_words}</span></span>
+          ${latHtml}
         </div>
-        <div class="text-box">${esc(v.stage_texts[lvl] || "(empty)")}</div>
+        <div class="text-box">${esc(v.stage_texts[vIdx] || "(empty)")}</div>
       </div>
     `;
   }).join("");
@@ -492,6 +500,14 @@ async function runXsum() {
 
 function renderXsumBenchTable() {
   if (!XSUM_META || !XSUM_META.available) return;
+  const p3 = XSUM_META.phase3_table || [];
+  const p3El = document.getElementById("xsum-phase3-table");
+  if (p3El && p3.length) {
+    p3El.innerHTML =
+      `<thead><tr><th>Track</th><th>Variant</th><th>K</th><th>Params</th><th>S1 Acc</th><th>TF Acc</th><th>Greedy R1 / R2 / RL</th><th>G-Rep</th><th>Sampled (T=0.7) R1 / R2 / RL</th><th>S-Rep</th><th>NCM Latency</th></tr></thead><tbody>` +
+      p3.map(r => `<tr class="${r.highlight ? "highlight-row" : ""}"><td>${esc(r.group)}</td><td>${esc(r.label)}</td><td>${r.k}</td><td>${esc(r.params)}</td><td>${esc(r.s1_acc)}</td><td>${esc(r.tf_acc)}</td><td><strong>${esc(r.g_rouge)}</strong></td><td>${esc(r.g_rep)}</td><td>${esc(r.s_rouge)}</td><td>${esc(r.s_rep)}</td><td><strong>${esc(r.ncm_ms)}</strong></td></tr>`).join("") +
+      `</tbody>`;
+  }
   const b = XSUM_META.benchmarks;
   const rows = [];
   for (const spec of XSUM_META.variants) {
@@ -500,7 +516,7 @@ function renderXsumBenchTable() {
     const g = entry.greedy || {};
     const s = entry.sampled || {};
     for (const [labelSuffix, metrics, hl] of [
-      [" — Greedy (T=0.0)", g, spec.id === "hybrid_signed_v4"],
+      [" — Greedy (T=0.0)", g, spec.id === "a2_k6_chol_s2_coupled"],
       [" — Sampled (T=0.7, top_p=0.9)", s, false],
     ]) {
       rows.push({

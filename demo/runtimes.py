@@ -42,13 +42,25 @@ try:
         LEVELS as XSUM_LEVELS,
         PAD_ID as XSUM_PAD_ID,
         PREFIX_LEN as XSUM_PREFIX_LEN,
+        S1_CODEBOOK_V as XSUM_CODEBOOK_V,
+        S2_N_EMBD as XSUM_S2_N_EMBD,
+        S2_N_HEAD as XSUM_S2_N_HEAD,
+        S2_N_LAYER as XSUM_S2_N_LAYER,
+        SUMMARY_LEN as XSUM_SUMMARY_LEN,
         XSumNextConceptGenerator,
         decode_summary_ids,
+        encode_prefix_with_gpt2 as encode_xsum_prefix,
         generate_summaries_batch,
         get_tokenizer as get_xsum_tokenizer,
         load_stage1_checkpoint as load_xsum_s1,
         pick_device as pick_xsum_device,
+        sample_logits as sample_xsum_logits,
         text_health_metrics as xsum_text_health,
+        vq_step_z_hat as xsum_vq_step_z_hat,
+    )
+    from scripts.train_xsum_omp_s2 import (
+        MultiAtomXSumGenerator,
+        get_normalized_dicts as get_track_a_dicts,
     )
     _XSUM_DEPS_OK = True
 except Exception:
@@ -278,37 +290,71 @@ WMT14_DOMAIN_SPECS = [
 XSUM_VARIANT_SPECS = [
     {
         "id": "baseline",
+        "source": "xsum",
         "s1_file": "stage1_baseline.pt",
         "s2_file": "stage2_baseline.pt",
         "s1_metrics_file": "stage1_baseline_metrics.json",
         "s2_results_file": "stage2_baseline_results.json",
-        "label": "XSum Baseline (EMA 0-8)",
-        "short": "Baseline EMA",
+        "label": "XSum Baseline (K=9, 9 EMA)",
+        "short": "Baseline EMA (K=9)",
         "color": "#38bdf8",
-        "description": "All 9 levels EMA RVQ (33.8M S1 + 18.1M S2 + frozen GPT-2 124M)",
-    },
-    {
-        "id": "hybrid_signed",
-        "s1_file": "stage1_hybrid_signed.pt",
-        "s2_file": "stage2_hybrid_signed.pt",
-        "s1_metrics_file": "stage1_hybrid_signed_metrics.json",
-        "s2_results_file": "stage2_hybrid_signed_results.json",
-        "label": "XSum Hybrid Signed v1 (old STE)",
-        "short": "Hybrid Signed v1",
-        "color": "#fbbf24",
-        "description": "6 EMA + 3 signed-OMP s=1 (old per-level STE: 79.2% S1, 15.27 greedy R1, 6.3% rep)",
+        "description": "All 9 levels EMA RVQ (52.0M): 90.8% S1, 11.52/1.60/9.71 greedy (36.8% rep), 26.6 ms NCM",
     },
     {
         "id": "hybrid_signed_v4",
+        "source": "xsum",
         "s1_file": "stage1_hybrid_signed_v4.pt",
         "s2_file": "stage2_hybrid_signed_v4.pt",
         "s1_metrics_file": "stage1_hybrid_signed_v4_metrics.json",
         "s2_results_file": "stage2_hybrid_signed_v4_results.json",
-        "label": "XSum Hybrid Signed v4 (clean_ste=True, Ours)",
-        "short": "Hybrid Signed v4 (clean_ste)",
-        "color": "#34d399",
-        "description": "6 EMA + 3 signed-OMP s=1 with clean_ste=True: 93.1% S1 (+2.1pp), best T=0.7 ROUGE (14.17/1.25/11.15)",
+        "label": "Hybrid Signed s=1 (K=9, 6 EMA + 3 OMP)",
+        "short": "Hybrid s=1 (K=9)",
+        "color": "#fbbf24",
+        "description": "6 EMA + 3 signed-OMP s=1 (clean_ste, 52.0M): 93.0% S1, 13.85/1.42/11.28 greedy (22.3% rep), 25.0 ms NCM",
     },
+    {
+        "id": "a1_chol_s2_coupled",
+        "source": "track_a",
+        "s1_file": "stage1_a0a_chol_s2_coh06.pt",
+        "s2_file": "stage2_a1_chol_s2_coupled.pt",
+        "s1_metrics_file": "stage1_a0a_chol_s2_coh06_results.json",
+        "s2_results_file": "stage2_a1_chol_s2_coupled_results.json",
+        "label": "Track A1: Cholesky-OMP s=2 Coupled (K=9)",
+        "short": "A1 s=2 Coupled (K=9)",
+        "color": "#a78bfa",
+        "description": "6 EMA + 3 s=2 Cholesky-OMP (coh=0.60, coupled head, 56.1M): 94.8% S1, 15.48/1.34/12.50 greedy (14.4% rep)",
+    },
+    {
+        "id": "a2_k6_chol_s2_coupled",
+        "source": "track_a",
+        "s1_file": "stage1_a2_k6_chol_s2_coh06.pt",
+        "s2_file": "stage2_a2_k6_chol_s2_coupled.pt",
+        "s1_metrics_file": "stage1_a2_k6_chol_s2_coh06_results.json",
+        "s2_results_file": "stage2_a2_k6_chol_s2_coupled_results.json",
+        "label": "Track A2: Cholesky-OMP s=2 Coupled (K=6, 1.63x Faster)",
+        "short": "A2 s=2 Coupled (K=6 ★)",
+        "color": "#34d399",
+        "description": "3 EMA + 3 s=2 Cholesky-OMP (K=6, 51.5M): 94.5% S1, 15.90±0.90/1.48/12.77 greedy (12.7% rep), 16.3 ms NCM (1.63x)",
+    },
+]
+
+# Phase 3 verified XSum comparison table (RESULT3.md Sections A & B, N=256 held-out test)
+PHASE3_XSUM_SUMMARY_TABLE = [
+    {"group": "Ref", "label": "Baseline EMA (K=9, 3-seed)", "k": 9, "params": "52.0M", "s1_acc": "90.84±0.09%", "tf_acc": "—", "g_rouge": "11.52 / 1.60 / 9.71", "g_rep": "36.8%", "s_rouge": "13.51 / 1.28 / 10.65", "s_rep": "20.9%", "ncm_ms": "26.6 (1.00×)", "highlight": False},
+    {"group": "B", "label": "B1 Spherical EMA (cos, all 9)", "k": 9, "params": "52.0M", "s1_acc": "90.40%", "tf_acc": "60.46%", "g_rouge": "11.44 / 1.79 / 9.61", "g_rep": "35.9%", "s_rouge": "12.65 / 0.98 / 10.00", "s_rep": "18.8%", "ncm_ms": "—", "highlight": False},
+    {"group": "B", "label": "B2 Grad-1NN (L6–8 Euclidean)", "k": 9, "params": "52.0M", "s1_acc": "83.12%", "tf_acc": "59.58%", "g_rouge": "9.54 / 1.53 / 8.44", "g_rep": "53.6%", "s_rouge": "11.58 / 1.23 / 9.58", "s_rep": "25.7%", "ncm_ms": "—", "highlight": False},
+    {"group": "B", "label": "B3 Tapered-V + Root-Sparing EMA", "k": 9, "params": "~52M", "s1_acc": "91.33%", "tf_acc": "52.04%", "g_rouge": "12.08 / 1.50 / 10.20", "g_rep": "36.3%", "s_rouge": "13.88 / 1.41 / 10.98", "s_rep": "19.9%", "ncm_ms": "—", "highlight": False},
+    {"group": "B", "label": "B4 Gain-Shape EMA (cos + α)", "k": 9, "params": "52.0M", "s1_acc": "91.58%", "tf_acc": "60.56%", "g_rouge": "10.35 / 1.57 / 8.85", "g_rep": "41.3%", "s_rouge": "12.88 / 1.11 / 10.02", "s_rep": "25.2%", "ncm_ms": "—", "highlight": False},
+    {"group": "B", "label": "B5 Grad+Cos 1NN (99% util, EB collapse)", "k": 9, "params": "52.0M", "s1_acc": "88.72%", "tf_acc": "42.18%", "g_rouge": "7.84 / 1.27 / 7.12", "g_rep": "60.2%", "s_rouge": "10.99 / 1.17 / 8.94", "s_rep": "30.9%", "ncm_ms": "—", "highlight": False},
+    {"group": "B", "label": "B6 Tapered-V + s=1 OMP (L6–8)", "k": 9, "params": "~52M", "s1_acc": "—", "tf_acc": "50.80%", "g_rouge": "14.31 / 1.45 / 11.78", "g_rep": "9.0%", "s_rouge": "13.07 / 1.06 / 10.35", "s_rep": "4.6%", "ncm_ms": "—", "highlight": False},
+    {"group": "Ref", "label": "Hybrid Signed s=1 (K=9, 3-seed)", "k": 9, "params": "52.0M", "s1_acc": "92.98±0.14%", "tf_acc": "48.17%", "g_rouge": "13.85 / 1.42 / 11.28", "g_rep": "22.3%", "s_rouge": "14.04 / 1.12 / 11.00", "s_rep": "9.3%", "ncm_ms": "25.0 (1.07×)", "highlight": False},
+    {"group": "A", "label": "A1 Cholesky-OMP s=2 (K=9, indep.)", "k": 9, "params": "54.4M", "s1_acc": "94.77%", "tf_acc": "37.72%", "g_rouge": "14.56 / 1.39 / 12.07", "g_rep": "13.6%", "s_rouge": "14.21 / 0.73 / 10.91", "s_rep": "5.2%", "ncm_ms": "24.0 (1.11×)", "highlight": False},
+    {"group": "A", "label": "A1 Cholesky-OMP s=2 (K=9, coupled)", "k": 9, "params": "56.1M", "s1_acc": "94.77%", "tf_acc": "38.73%", "g_rouge": "15.48 / 1.34 / 12.50", "g_rep": "14.4%", "s_rouge": "14.58 / 0.73 / 10.90", "s_rep": "5.9%", "ncm_ms": "25.2 (1.06×)", "highlight": False},
+    {"group": "A", "label": "A2 Pure EMA Depth-Cut Control (K=6)", "k": 6, "params": "47.5M", "s1_acc": "88.46%", "tf_acc": "60.04%", "g_rouge": "10.77 / 1.34 / 9.08", "g_rep": "42.0%", "s_rouge": "12.38 / 1.22 / 9.99", "s_rep": "23.9%", "ncm_ms": "17.8 (1.49×)", "highlight": False},
+    {"group": "A", "label": "A2/A3 Cholesky-OMP s=2 (K=6, coupled, 3-seed ★)", "k": 6, "params": "51.5M", "s1_acc": "94.53±0.03%", "tf_acc": "47.22%", "g_rouge": "15.90 / 1.48 / 12.77", "g_rep": "12.7%", "s_rouge": "14.52 / 0.80 / 11.31", "s_rep": "5.0%", "ncm_ms": "16.3 (1.63×)", "highlight": True},
+    {"group": "CNN", "label": "CNN/DM Baseline EMA (K=9, L=64)", "k": 9, "params": "52.0M", "s1_acc": "92.41%", "tf_acc": "50.94%", "g_rouge": "8.80 / 0.51 / 6.95", "g_rep": "39.8%", "s_rouge": "12.11 / 0.48 / 8.58", "s_rep": "20.1%", "ncm_ms": "—", "highlight": False},
+    {"group": "CNN", "label": "CNN/DM Hybrid s=1 (K=9, L=64)", "k": 9, "params": "52.0M", "s1_acc": "94.83%", "tf_acc": "38.13%", "g_rouge": "11.82 / 0.51 / 8.98", "g_rep": "25.7%", "s_rouge": "13.61 / 0.41 / 9.17", "s_rep": "9.4%", "ncm_ms": "—", "highlight": False},
+    {"group": "CNN", "label": "CNN/DM A3 Cholesky-OMP s=2 (K=6, L=64 ★)", "k": 6, "params": "51.5M", "s1_acc": "96.30%", "tf_acc": "38.36%", "g_rouge": "15.21 / 0.79 / 11.01", "g_rep": "14.6%", "s_rouge": "14.78 / 0.50 / 10.00", "s_rep": "4.9%", "ncm_ms": "—", "highlight": True},
 ]
 
 TS_LARGE_VARIANT_SPECS = [
@@ -339,6 +385,13 @@ TS_LARGE_VARIANT_SPECS = [
         "short": "Hybrid Signed (OMP V=512)",
         "color": "#34d399",
         "description": "8 EMA (V=2048) + 4 signed-OMP (V=512): 4.06% flip, 152.1 PPL @ T=0.85 (~64% gap closed), lowest word-rep",
+    },
+    {
+        "id": "hybrid_signed_omp512_depth",
+        "label": "Hybrid OMP-V512 + Depth Revival (§22.5 Causal Test)",
+        "short": "OMP V=512 + Depth",
+        "color": "#f472b6",
+        "description": "Revives L2–L4 (70–95% util) & cuts L11 burden 7.8×, but over-activates L0–L1 (260.6 PPL @ T=0.85)",
     },
 ]
 
@@ -945,10 +998,15 @@ class DemoRuntime(SmallCodecLabRuntime):
 
 
 class XSumRuntime:
-    """Thread-safe runtime for Large XSum conditional summarization (Tab 5)."""
+    """Thread-safe runtime for Large XSum conditional summarization (Tab 5).
 
-    def __init__(self, xsum_dir: Path):
+    Loads both standard XSum checkpoints (`artifacts/xsum_exp/`) and Track A
+    multi-atom s=2 coupled checkpoints (`artifacts/track_a_omp_s2/`).
+    """
+
+    def __init__(self, xsum_dir: Path, track_a_dir: Path | None = None):
         self.xsum_dir = xsum_dir
+        self.track_a_dir = track_a_dir if track_a_dir is not None else (xsum_dir.parent / "track_a_omp_s2")
         self.available = False
         self.device_name = "cpu"
         self.variants: dict[str, dict[str, Any]] = {}
@@ -959,9 +1017,13 @@ class XSumRuntime:
         if not _XSUM_DEPS_OK:
             return
 
+        def _dir_for(spec: dict[str, Any]) -> Path:
+            return self.track_a_dir if spec.get("source") == "track_a" else self.xsum_dir
+
         available_specs = [
             spec for spec in XSUM_VARIANT_SPECS
-            if (xsum_dir / spec["s1_file"]).exists() and (xsum_dir / spec["s2_file"]).exists()
+            if (_dir_for(spec) / spec["s1_file"]).exists()
+            and (_dir_for(spec) / spec["s2_file"]).exists()
         ]
         if not available_specs:
             return
@@ -977,33 +1039,57 @@ class XSumRuntime:
 
         for spec in self.active_specs:
             vid = spec["id"]
-            s1, _ = load_xsum_s1(str(xsum_dir / spec["s1_file"]), self.device)
-            s2_ckpt = torch.load(xsum_dir / spec["s2_file"], map_location="cpu", weights_only=False)
-            gen = XSumNextConceptGenerator(
-                vqvae_embed_dim=s2_ckpt["vqvae_embed_dim"],
-                levels=s2_ckpt["levels"],
-                level_kinds=s2_ckpt["level_kinds"],
-                codebook_v=s2_ckpt["codebook_v"],
-                prefix_len=s2_ckpt["prefix_len"],
-                n_embd=s2_ckpt["n_embd"],
-                n_layer=s2_ckpt["n_layer"],
-                n_head=s2_ckpt["n_head"],
-                dropout=0.0,
-            )
+            base_dir = _dir_for(spec)
+            s1, _ = load_xsum_s1(str(base_dir / spec["s1_file"]), self.device)
+            s2_ckpt = torch.load(base_dir / spec["s2_file"], map_location="cpu", weights_only=False)
+            is_track_a = spec.get("source") == "track_a"
+            if is_track_a:
+                gen = MultiAtomXSumGenerator(
+                    vqvae_embed_dim=s1.embed_dim,
+                    levels=s2_ckpt["levels"],
+                    level_kinds=s2_ckpt["level_kinds"],
+                    codebook_v=s2_ckpt.get("codebook_v", XSUM_CODEBOOK_V),
+                    sparsity=int(s2_ckpt.get("sparsity", 2)),
+                    head_mode=str(s2_ckpt.get("head_mode", "coupled")),
+                    prefix_len=XSUM_PREFIX_LEN,
+                    n_embd=XSUM_S2_N_EMBD,
+                    n_layer=XSUM_S2_N_LAYER,
+                    n_head=XSUM_S2_N_HEAD,
+                    dropout=0.0,
+                )
+            else:
+                gen = XSumNextConceptGenerator(
+                    vqvae_embed_dim=s2_ckpt["vqvae_embed_dim"],
+                    levels=s2_ckpt["levels"],
+                    level_kinds=s2_ckpt["level_kinds"],
+                    codebook_v=s2_ckpt["codebook_v"],
+                    prefix_len=s2_ckpt["prefix_len"],
+                    n_embd=s2_ckpt["n_embd"],
+                    n_layer=s2_ckpt["n_layer"],
+                    n_head=s2_ckpt["n_head"],
+                    dropout=0.0,
+                )
             gen.load_state_dict(s2_ckpt["state_dict"])
             gen.to(self.device).eval()
             for p in gen.parameters():
                 p.requires_grad_(False)
             self.variants[vid] = {
                 "spec": spec,
+                "is_track_a": is_track_a,
                 "s1": s1,
                 "s2": gen,
+                "levels": list(s2_ckpt["levels"]),
                 "level_kinds": list(s2_ckpt["level_kinds"]),
+                "sparsity": int(s2_ckpt.get("sparsity", 1)),
+                "coherence_thresh": float(s2_ckpt.get("coherence_thresh", 1.0)),
+                "clamp_nonneg": bool(s2_ckpt.get("clamp_nonneg", False)),
+                "dicts_norm": get_track_a_dicts(s1.vq) if is_track_a else None,
             }
 
-            s1_m_path = xsum_dir / spec["s1_metrics_file"]
-            s2_r_path = xsum_dir / spec["s2_results_file"]
-            s1_m = json.loads(s1_m_path.read_text())["final"] if s1_m_path.exists() else {}
+            s1_m_path = base_dir / spec["s1_metrics_file"]
+            s2_r_path = base_dir / spec["s2_results_file"]
+            s1_raw = json.loads(s1_m_path.read_text()) if s1_m_path.exists() else {}
+            s1_m = s1_raw.get("final", s1_raw.get("final_val", {}))
             s2_r = json.loads(s2_r_path.read_text()) if s2_r_path.exists() else {}
             self.benchmarks[vid] = {
                 "stage1": s1_m,
@@ -1034,6 +1120,7 @@ class XSumRuntime:
             "levels": list(XSUM_LEVELS) if _XSUM_DEPS_OK else [],
             "variants": self.active_specs if self.active_specs else XSUM_VARIANT_SPECS,
             "benchmarks": self.benchmarks,
+            "phase3_table": PHASE3_XSUM_SUMMARY_TABLE,
             "presets": self.presets,
         }
 
@@ -1043,6 +1130,55 @@ class XSumRuntime:
         if n_tok < XSUM_PREFIX_LEN:
             ids = ids + [XSUM_PAD_ID] * (XSUM_PREFIX_LEN - n_tok)
         return torch.tensor([ids], dtype=torch.long), n_tok
+
+    @torch.no_grad()
+    def _generate_track_a_stages(
+        self,
+        entry: dict[str, Any],
+        prefix_ctx: torch.Tensor,
+        pad_mask: torch.Tensor,
+        temperature: float,
+        top_p: float,
+        seed: int,
+    ) -> list[torch.Tensor]:
+        gen = entry["s2"]
+        s1 = entry["s1"]
+        B = prefix_ctx.shape[0]
+        h_prefix = gen.ctx_ln(gen.ctx_proj(prefix_ctx))
+        g_cpu = torch.Generator(device=self.device if self.device.type != "mps" else "cpu")
+        g_cpu.manual_seed(int(seed))
+
+        z_hat = torch.zeros(B, XSUM_SUMMARY_LEN, s1.embed_dim, device=self.device)
+        cur_in = gen.l0_query.expand(B, -1, -1)
+        stage_ids: list[torch.Tensor] = []
+        use_amp = self.device.type in ("mps", "cuda")
+
+        for li in range(len(gen.levels)):
+            with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=use_amp):
+                h_out = gen.forward_single_level_hidden(h_prefix, cur_in, li, prefix_pad_mask=pad_mask)
+            if gen.level_kinds[li] == "omp":
+                sup, alp = gen.level_heads[li].sample_level(
+                    h_out,
+                    entry["dicts_norm"][li],
+                    temperature=temperature,
+                    top_p=top_p,
+                    generator=g_cpu,
+                    coherence_thresh=entry["coherence_thresh"],
+                    clamp_nonneg=entry["clamp_nonneg"],
+                )
+                pred = (sup, alp)
+            else:
+                logits = gen.level_heads[li](h_out)
+                if temperature > 0.0 and self.device.type == "mps":
+                    pred = sample_xsum_logits(logits.cpu(), temperature=temperature, top_p=top_p, generator=g_cpu).to(self.device)
+                else:
+                    pred = sample_xsum_logits(logits, temperature=temperature, top_p=top_p, generator=g_cpu)
+
+            z_hat, next_in = xsum_vq_step_z_hat(s1.vq, z_hat, li, pred)
+            stage_ids.append(s1.decoder(z_hat).argmax(dim=-1).cpu())
+            if next_in is not None:
+                cur_in = next_in
+        return stage_ids
 
     @torch.no_grad()
     def summarize(
@@ -1064,19 +1200,29 @@ class XSumRuntime:
 
         variants_out = []
         with _MPS_LOCK:
+            prefix_ctx, pad_mask = encode_xsum_prefix(self.gpt2, prefix_ids.long().to(self.device), self.device)
             for spec in self.active_specs:
                 entry = self.variants[spec["id"]]
-                stage_tensors = generate_summaries_batch(
-                    entry["s2"],
-                    entry["s1"],
-                    self.gpt2,
-                    prefix_ids,
-                    self.device,
-                    temperature=temperature,
-                    top_p=top_p,
-                    return_stages=True,
-                    seed=int(seed),
-                )
+                tv0 = time.perf_counter()
+                if entry["is_track_a"]:
+                    stage_tensors = self._generate_track_a_stages(
+                        entry, prefix_ctx, pad_mask, temperature, top_p, int(seed)
+                    )
+                else:
+                    stage_tensors = generate_summaries_batch(
+                        entry["s2"],
+                        entry["s1"],
+                        self.gpt2,
+                        prefix_ids,
+                        self.device,
+                        temperature=temperature,
+                        top_p=top_p,
+                        return_stages=True,
+                        seed=int(seed),
+                    )
+                if self.device.type == "mps":
+                    torch.mps.synchronize()
+                var_ms = round((time.perf_counter() - tv0) * 1000.0, 1)
                 stage_texts = [decode_summary_ids(self.tok, t[0]) for t in stage_tensors]
                 final_text = stage_texts[-1]
                 health = xsum_text_health([final_text])
@@ -1088,14 +1234,17 @@ class XSumRuntime:
                         "rouge2": round(sc["rouge2"].fmeasure * 100.0, 2),
                         "rougeL": round(sc["rougeL"].fmeasure * 100.0, 2),
                     }
+                s_tag = f"omp-s{entry['sparsity']}" if entry["sparsity"] > 1 else "omp-signed"
                 variants_out.append({
                     "id": spec["id"],
                     "label": spec["label"],
                     "short": spec["short"],
                     "color": spec["color"],
-                    "levels": list(XSUM_LEVELS),
+                    "levels": entry["levels"],
+                    "sparsity": entry["sparsity"],
+                    "elapsed_ms": var_ms,
                     "level_kinds": [
-                        "omp-signed" if k == "omp" else "ema" for k in entry["level_kinds"]
+                        s_tag if k == "omp" else "ema" for k in entry["level_kinds"]
                     ],
                     "stage_texts": stage_texts,
                     "summary": final_text,
