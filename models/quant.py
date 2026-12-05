@@ -565,11 +565,11 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
         return self.aligners[level_idx].inverse(x_BLC, cond_BLC)
 
     def _is_spherical_level(self, i):
-        if self.spherical_levels is not None:
+        if i is not None and self.spherical_levels is not None:
             return i in self.spherical_levels
         return self.spherical
 
-    def _distances(self, flat_input, emb_w, level_idx):
+    def _distances(self, flat_input, emb_w, level_idx=None):
         if self._is_spherical_level(level_idx):
             # Signed correlation against the unit-norm direction (matches BatchedCholeskyOMP's
             # signed=True selection rule) negated so argmin (every call site) still wins.

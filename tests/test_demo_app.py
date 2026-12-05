@@ -256,3 +256,60 @@ def test_xsum_runtime_includes_track_a_specs_and_phase3_table(tmp_path: Path):
     assert len(meta["phase3_table"]) >= 12
     assert any(r["highlight"] and r["k"] == 6 for r in meta["phase3_table"])
 
+
+def test_multiscale_rvq_distances_and_wmt14_omp_probe(tmp_path: Path):
+    """Regression test for _distances(flat_input, emb_w, level_idx) across demo runtimes."""
+    from omegaconf import OmegaConf
+    from models.quant import MultiscaleResidualVectorQuantizer
+
+    vq = MultiscaleResidualVectorQuantizer(
+        vqvae_vocab_size=[16, 16],
+        embed_dim=8,
+        levels=OmegaConf.create({"use_manual_levels": True, "manual_levels": [1, 4]}),
+    ).eval()
+
+    x = torch.randn(4, 8)
+    d_with_idx = vq._distances(x, vq.embeddings[0].weight, 0)
+    d_no_idx = vq._distances(x, vq.embeddings[0].weight)
+    assert torch.allclose(d_with_idx, d_no_idx)
+
+    # Exercise WMT14Runtime._run_tier1_omp_probe directly with a real MultiscaleResidualVectorQuantizer
+    class _StubCodec:
+        def __init__(self, vq_mod):
+            self.vq = vq_mod
+            self.embed_dim = 8
+
+        def encode_z(self, x_ids):
+            return torch.randn(1, 4, 8)
+
+        def decoder(self, z):
+            return torch.zeros(1, 4, 10)
+
+    class _StubPre:
+        pad_token_id = 0
+        eos_token_id = 1
+
+        def encode(self, text: str) -> list[int]:
+            return [2, 3, 4]
+
+        def decode(self, ids, skip_special_tokens=True):
+            return "stub"
+
+    wmt_rt = WMT14Runtime(tmp_path / "m", tmp_path / "m", tmp_path / "m")
+    wmt_rt._official_codec = _StubCodec(vq)
+    wmt_rt._official_pre = _StubPre()
+    wmt_rt._official_cfg = OmegaConf.create({"tokenizer": {"vqvae": {"context_length": 4}}})
+    wmt_rt._official_device = torch.device("cpu")
+
+    probe = wmt_rt._run_tier1_omp_probe("hello world")
+    assert len(probe["levels"]) == 2
+
+    # Exercise DemoRuntime._quantize_single_level on an rvq model as well
+    demo_rt = DemoRuntime(tmp_path / "m")
+    entry = {"s1": _StubCodec(vq), "spec": {"kind": "rvq"}, "levels": [1, 4]}
+    q, codes, lvl_kind = demo_rt._quantize_single_level(entry, torch.randn(1, 4, 8), torch.zeros(1, 4, 8), 0)
+    assert q.shape == (1, 4, 8)
+    assert len(codes) == 1
+    assert lvl_kind == "ema"
+
+

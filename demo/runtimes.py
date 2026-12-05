@@ -670,7 +670,7 @@ class SmallCodecLabRuntime:
             cond = vq._align_cond(z_hat_prev, i, level)
             flat_in = vq._itad_forward(flat_in, cond, i)
             emb_i = vq.embeddings[i]
-            idx = torch.argmin(vq._distances(flat_in.reshape(-1, s1.embed_dim), emb_i.weight), dim=1).view(1, level)
+            idx = torch.argmin(vq._distances(flat_in.reshape(-1, s1.embed_dim), emb_i.weight, i), dim=1).view(1, level)
             q_blc = vq._itad_inverse(emb_i(idx), cond, i)
             quantized = vq._up_to_full(q_blc, i, L) if i != num_levels - 1 else q_blc
             quantized = vq._apply_quant_resi(quantized, i)
@@ -1591,7 +1591,7 @@ class WMT14Runtime:
             u_flat = flat_in_itad.reshape(-1, C)
             u_norm_sq = (u_flat ** 2).mean().clamp(min=1e-12)
 
-            dists = vq._distances(u_flat, emb_w)
+            dists = vq._distances(u_flat, emb_w, i)
             idx_1nn = torch.argmin(dists, dim=1)
             q_1nn = emb_w[idx_1nn]
             rel_1nn = float(((u_flat - q_1nn) ** 2).mean() / u_norm_sq)

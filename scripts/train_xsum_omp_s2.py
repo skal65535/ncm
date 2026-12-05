@@ -384,7 +384,7 @@ def evaluate_stage1(model, val_sums, device, n_eval=1024, batch_size=64, compute
                     _, idx_noisy = model.vq.units[li](flat_in + eps_noise, training=False)
                 else:
                     idx_clean = targets_f[li]
-                    d_n = model.vq._distances((flat_in + eps_noise).reshape(-1, flat_in.shape[-1]), model.vq.embeddings[li].weight)
+                    d_n = model.vq._distances((flat_in + eps_noise).reshape(-1, flat_in.shape[-1]), model.vq.embeddings[li].weight, li)
                     idx_noisy = d_n.argmin(dim=1).view_as(idx_clean)
                     q_clean = model.vq.embeddings[li](idx_clean)
                 noise_flip[f"L{li}"] = {
