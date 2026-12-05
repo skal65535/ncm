@@ -204,6 +204,8 @@ def main():
         ("K=6 s=4 coupled", "track_a", os.path.join(ROOT, "artifacts", "track_a_omp_s2", "stage2_s4_k6_coupled_s0.pt")),
         ("K=5 s=4 coupled", "track_a", os.path.join(ROOT, "artifacts", "track_a_omp_s2", "stage2_s4_k5_coupled_s0.pt")),
         ("K=5 s=4 shared", "track_a", os.path.join(ROOT, "artifacts", "track_a_omp_s2", "stage2_s4_k5_shared_s0.pt")),
+        ("K=5 s=6 shared", "track_a", os.path.join(ROOT, "artifacts", "track_a_omp_s2", "stage2_s6_k5_shared_s0.pt")),
+        ("K=5 s=8 shared", "track_a", os.path.join(ROOT, "artifacts", "track_a_omp_s2", "stage2_s8_k5_shared_s0.pt")),
         ("K=4 s=4 coupled", "track_a", os.path.join(ROOT, "artifacts", "track_a_omp_s2", "stage2_s4_k4_coupled_s0.pt")),
         ("K=4 s=4 shared", "track_a", os.path.join(ROOT, "artifacts", "track_a_omp_s2", "stage2_s4_k4_shared_s0.pt")),
     ]

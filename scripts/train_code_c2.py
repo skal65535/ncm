@@ -324,7 +324,7 @@ def cmd_stage1(args):
 def evaluate_code_stage2(
     gen, frozen_s1, qwen, gpt2_tok, eval_src, eval_tgt, eval_refs, qwen_pad_id, qwen_eos_id,
     device, dicts_norm, n_eval=512, batch_size=32, temperature=0.0, coherence_thresh=1.0,
-    clamp_nonneg=True,
+    clamp_nonneg=True, tail_temperature=None,
 ):
     gen.eval()
     n_levels = len(gen.levels)
@@ -369,7 +369,7 @@ def evaluate_code_stage2(
         gen_ids = generate_translations_batch(
             gen, frozen_s1, qwen, src, qwen_pad_id, qwen_eos_id, device, dicts_norm,
             temperature=temperature, seed=42 + start, coherence_thresh=coherence_thresh,
-            clamp_nonneg=clamp_nonneg,
+            clamp_nonneg=clamp_nonneg, tail_temperature=tail_temperature,
         )
         for row in gen_ids:
             preds.append(decode_summary_ids(gpt2_tok, row))
@@ -561,6 +561,22 @@ def cmd_stage2(args):
         flush=True,
     )
 
+    ev_s_tg = None
+    if sparsity > 1:
+        ev_s_tg = evaluate_code_stage2(
+            gen, frozen_s1, qwen, gpt2_tok, test_src, test_tgt, test_refs,
+            qwen_pad_id, qwen_eos_id, device, dicts_norm, n_eval=min(512, len(test_refs)),
+            batch_size=32, temperature=0.7, coherence_thresh=coh_thresh,
+            clamp_nonneg=clamp_nonneg, tail_temperature=0.0,
+        )
+        print(
+            f"  >>> CODE TEST final (T=0.7, tail=0.0, N={ev_s_tg['n_eval']}): "
+            f"AST={ev_s_tg['ast_valid_rate']*100:.1f}% def={ev_s_tg['has_def_rate']*100:.1f}% "
+            f"R1/2/L={ev_s_tg['rouge1']:.2f}/{ev_s_tg['rouge2']:.2f}/{ev_s_tg['rougeL']:.2f} "
+            f"BLEU={ev_s_tg['bleu']:.2f} chrF++={ev_s_tg['chrf_pp']:.2f} rep={ev_s_tg['word_repeat_rate']*100:.1f}%",
+            flush=True,
+        )
+
     ckpt_path = os.path.join(OUT_DIR, f"stage2_{args.variant}.pt")
     torch.save({
         "variant": args.variant,
@@ -578,6 +594,7 @@ def cmd_stage2(args):
         "state_dict": {k: v.cpu() for k, v in gen.state_dict().items()},
         "final_greedy": history[-1],
         "final_sampled": ev_s,
+        "final_sampled_tail_greedy": ev_s_tg,
         "history": history,
     }, ckpt_path)
     res_path = os.path.join(OUT_DIR, f"stage2_{args.variant}_results.json")
@@ -593,6 +610,7 @@ def cmd_stage2(args):
             "seed": args.seed,
             "final_greedy": history[-1],
             "final_sampled": ev_s,
+            "final_sampled_tail_greedy": ev_s_tg,
             "history": history,
         }, f, indent=2)
     print(f"[c2:stage2] Saved {ckpt_path} & {res_path}", flush=True)

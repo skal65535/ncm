@@ -137,7 +137,10 @@ def gpt2_medium_fluency_and_sim(lm_med, tok, preds, refs, device, batch_size=32)
 
 
 @torch.no_grad()
-def generate_all(kind, s2_path, test_docs, gpt2, tok, device, temperature=0.0, n_eval=256, batch_size=32):
+def generate_all(
+    kind, s2_path, test_docs, gpt2, tok, device,
+    temperature=0.0, tail_temperature=None, n_eval=256, batch_size=32,
+):
     ckpt = torch.load(s2_path, map_location="cpu", weights_only=False)
     s1_path = ckpt["stage1_ckpt"]
     if not os.path.isabs(s1_path):
@@ -215,6 +218,7 @@ def generate_all(kind, s2_path, test_docs, gpt2, tok, device, temperature=0.0, n
                     pred = gen.level_heads[li].sample_level(
                         h_out, dicts_norm[li], temperature=temperature, top_p=0.9,
                         generator=g_cpu, coherence_thresh=coh, clamp_nonneg=clamp_nonneg,
+                        tail_temperature=tail_temperature,
                     )
                 else:
                     logits = gen.level_heads[li](h_out)
@@ -260,15 +264,23 @@ def main():
         ("xsum", "K=6 s=4 coupled (s0)", "track_a", "artifacts/track_a_omp_s2/stage2_s4_k6_coupled_s0.pt"),
         ("xsum", "K=5 s=4 coupled (s0)", "track_a", "artifacts/track_a_omp_s2/stage2_s4_k5_coupled_s0.pt"),
         ("xsum", "K=5 s=4 shared (s0)", "track_a", "artifacts/track_a_omp_s2/stage2_s4_k5_shared_s0.pt"),
+        ("xsum", "K=5 s=6 shared (s0)", "track_a", "artifacts/track_a_omp_s2/stage2_s6_k5_shared_s0.pt"),
+        ("xsum", "K=5 s=8 shared (s0)", "track_a", "artifacts/track_a_omp_s2/stage2_s8_k5_shared_s0.pt"),
         ("xsum", "K=4 s=4 coupled (s0)", "track_a", "artifacts/track_a_omp_s2/stage2_s4_k4_coupled_s0.pt"),
         ("xsum", "K=4 s=4 shared (s0)", "track_a", "artifacts/track_a_omp_s2/stage2_s4_k4_shared_s0.pt"),
         ("cnndm", "CNN/DM K=9 EMA baseline", "std", "artifacts/cnndm_exp/stage2_baseline.pt"),
         ("cnndm", "CNN/DM K=9 s=1 hybrid", "std", "artifacts/cnndm_exp/stage2_hybrid_signed.pt"),
         ("cnndm", "CNN/DM K=6 A3 s=2 coupled", "track_a", "artifacts/track_a_cnndm_s2/stage2_a3_cnndm_k6_chol_s2_coupled.pt"),
         ("cnndm", "CNN/DM K=5 s=4 coupled", "track_a", "artifacts/track_a_cnndm_s2/stage2_s4_cnndm_k5_coupled_s0.pt"),
+        ("cnndm", "CNN/DM K=6 4+2 s=4 coupled", "track_a", "artifacts/track_a_cnndm_s2/stage2_s4_cnndm_k6_4e2o_coupled_s0.pt"),
     ]
 
+    out_path = os.path.join(ROOT, "artifacts", "track_c", "c4_quality_audit.json")
+    resume = "--resume" in sys.argv[1:]
     results = {}
+    if resume and os.path.exists(out_path):
+        with open(out_path) as f:
+            results = json.load(f)
     t0 = time.time()
     for ds, name, kind, rel_path in specs:
         full_path = os.path.join(ROOT, rel_path)
@@ -277,9 +289,19 @@ def main():
             continue
         docs = xsum_data["test_docs"] if ds == "xsum" else cnndm_data["test_docs"]
         refs = xsum_refs if ds == "xsum" else cnndm_refs
-        results[name] = {}
-        for mode, temp in [("greedy", 0.0), ("sampled", 0.7)]:
-            preds = generate_all(kind, full_path, docs, gpt2, tok, device, temperature=temp, n_eval=256)
+        modes = [("greedy", 0.0, None), ("sampled", 0.7, None)]
+        if kind == "track_a":
+            ckpt_meta = torch.load(full_path, map_location="cpu", weights_only=False)
+            if int(ckpt_meta.get("sparsity", 1)) > 1:
+                modes.append(("tail_greedy", 0.7, 0.0))
+        results.setdefault(name, {})
+        for mode, temp, tail_temp in modes:
+            if resume and mode in results[name]:
+                continue
+            preds = generate_all(
+                kind, full_path, docs, gpt2, tok, device,
+                temperature=temp, tail_temperature=tail_temp, n_eval=256,
+            )
             r1, r2, rL = [], [], []
             for p, r in zip(preds, refs):
                 sc = scorer.score(r, p)
@@ -301,13 +323,12 @@ def main():
             }
             results[name][mode] = entry
             print(
-                f"[C4] {name:26s} {mode:7s} | R1/2/L={entry['rouge1']:5.2f}/{entry['rouge2']:4.2f}/{entry['rougeL']:5.2f} "
+                f"[C4] {name:26s} {mode:11s} | R1/2/L={entry['rouge1']:5.2f}/{entry['rouge2']:4.2f}/{entry['rougeL']:5.2f} "
                 f"| D2={entry['distinct2']:.3f} D3={entry['distinct3']:.3f} bgRep={entry['bigram_repeat']*100:4.1f}% "
                 f"| GPT2M-PPL={entry['gpt2m_ppl']:6.1f} | SemCos={entry['sem_cos_sim']:.4f}",
                 flush=True,
             )
 
-    out_path = os.path.join(ROOT, "artifacts", "track_c", "c4_quality_audit.json")
     with open(out_path, "w") as f:
         json.dump(results, f, indent=2)
     print(f"[C4] Done in {time.time()-t0:.1f}s -> {out_path}", flush=True)

@@ -109,6 +109,12 @@ C1_VARIANTS = {
         "sparsity": 2,
         "head_mode": "coupled",
     },
+    "k5_s4": {
+        "levels": [4, 12, 24, 42, 64],
+        "kinds": ["ema"] * 3 + ["omp"] * 2,
+        "sparsity": 4,
+        "head_mode": "coupled",
+    },
 }
 
 
@@ -406,6 +412,7 @@ def encode_prefix_with_qwen(qwen, prefix_ids, qwen_pad_id, qwen_eos_id, device):
 def generate_translations_batch(
     gen, frozen_s1, qwen, prefix_ids, qwen_pad_id, qwen_eos_id, device, dicts_norm,
     temperature=0.0, top_p=0.9, seed=0, coherence_thresh=1.0, clamp_nonneg=True,
+    tail_temperature=None,
 ):
     gen.eval()
     B = prefix_ids.shape[0]
@@ -428,6 +435,7 @@ def generate_translations_batch(
             sup, alp = gen.level_heads[li].sample_level(
                 h_out, dicts_norm[li], temperature=temperature, top_p=top_p,
                 generator=g_cpu, coherence_thresh=coherence_thresh, clamp_nonneg=clamp_nonneg,
+                tail_temperature=tail_temperature,
             )
             pred = (sup, alp)
         else:
@@ -447,7 +455,7 @@ def generate_translations_batch(
 def evaluate_wmt14_stage2(
     gen, frozen_s1, qwen, gpt2_tok, eval_src, eval_tgt, eval_refs, qwen_pad_id, qwen_eos_id,
     device, dicts_norm, n_eval=512, batch_size=32, temperature=0.0, coherence_thresh=1.0,
-    clamp_nonneg=True,
+    clamp_nonneg=True, tail_temperature=None,
 ):
     gen.eval()
     n_levels = len(gen.levels)
@@ -492,7 +500,7 @@ def evaluate_wmt14_stage2(
         gen_ids = generate_translations_batch(
             gen, frozen_s1, qwen, src, qwen_pad_id, qwen_eos_id, device, dicts_norm,
             temperature=temperature, seed=42 + start, coherence_thresh=coherence_thresh,
-            clamp_nonneg=clamp_nonneg,
+            clamp_nonneg=clamp_nonneg, tail_temperature=tail_temperature,
         )
         for row in gen_ids:
             preds.append(decode_summary_ids(gpt2_tok, row))
@@ -668,6 +676,21 @@ def cmd_stage2(args):
         flush=True,
     )
 
+    ev_s_tg = None
+    if sparsity > 1:
+        ev_s_tg = evaluate_wmt14_stage2(
+            gen, frozen_s1, qwen, gpt2_tok, test_src, test_tgt, test_refs,
+            qwen_pad_id, qwen_eos_id, device, dicts_norm, n_eval=512,
+            batch_size=32, temperature=0.7, coherence_thresh=coh_thresh,
+            clamp_nonneg=clamp_nonneg, tail_temperature=0.0,
+        )
+        print(
+            f"  >>> NEWSTEST2014 final (T=0.7, tail=0.0, N=512): "
+            f"BLEU={ev_s_tg['bleu']:.2f} chrF++={ev_s_tg['chrf_pp']:.2f} "
+            f"H={ev_s_tg['word_entropy_H']:.3f} rep={ev_s_tg['word_repeat_rate']*100:.1f}%",
+            flush=True,
+        )
+
     ckpt_path = os.path.join(OUT_DIR, f"stage2_{args.variant}.pt")
     torch.save({
         "variant": args.variant,
@@ -685,6 +708,7 @@ def cmd_stage2(args):
         "state_dict": {k: v.cpu() for k, v in gen.state_dict().items()},
         "final_greedy": history[-1],
         "final_sampled": ev_s,
+        "final_sampled_tail_greedy": ev_s_tg,
         "history": history,
     }, ckpt_path)
     res_path = os.path.join(OUT_DIR, f"stage2_{args.variant}_results.json")
@@ -700,6 +724,7 @@ def cmd_stage2(args):
             "seed": args.seed,
             "final_greedy": history[-1],
             "final_sampled": ev_s,
+            "final_sampled_tail_greedy": ev_s_tg,
             "history": history,
         }, f, indent=2)
     print(f"[c1:stage2] Saved {ckpt_path} & {res_path}", flush=True)

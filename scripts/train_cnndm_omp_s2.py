@@ -72,6 +72,10 @@ CNNDM_SCHEDULES = {
         "levels": [4, 12, 24, 42, 64],
         "kinds": ["ema"] * 3 + ["omp"] * 2,
     },
+    "k6_4e2o": {
+        "levels": [4, 8, 14, 24, 42, 64],
+        "kinds": ["ema"] * 4 + ["omp"] * 2,
+    },
     "k6": {
         "levels": [4, 10, 18, 28, 44, 64],
         "kinds": ["ema"] * 3 + ["omp"] * 3,
