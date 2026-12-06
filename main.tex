@@ -34,28 +34,32 @@ and Orthogonal Matching Pursuit}}
 \maketitle
 
 \begin{abstract}
-Next-Concept Modeling (NCM) generates text in two stages: a multiscale tokenizer compresses text into a coarse-to-fine hierarchy of discrete codes, and a Transformer predicts those codes level by level, decoding all positions within each level in parallel. We ask whether two classical sparse-coding upgrades -- context-aligned dictionaries (ITAD) and sparse Orthogonal Matching Pursuit (OMP) -- improve tokenization, and whether any gains carry over into end-to-end text generation.
+Next-Concept Modeling (NCM) drafts text in a small number of coarse-to-fine parallel passes, pairing a multiscale residual quantizer with a Transformer that predicts discrete codes level by level. We ask whether two classical sparse-coding upgrades -- context-aligned dictionaries (ITAD) and sparse Orthogonal Matching Pursuit (OMP) -- improve this tokenizer, and whether better reconstruction actually carries over to free-running generation.
 
-Both upgrades reliably improve Stage~1 reconstruction and codebook usage, yet plugging OMP directly into a generator worsens free-running perplexity (fluency) by up to $4.4\times$: its standard absolute-value matching rule treats a dictionary entry and its negation as equally good matches, causing code IDs to flip $2$--$6\times$ more often under small prediction errors. After stabilizing code selection -- switching to signed correlation on the finest levels and detaching encoder gradients -- a sharp regime boundary emerges at $23$--$52$M scale. On large-vocabulary (50k) conditional summarization anchored by a pretrained encoder (XSum, CNN/DailyMail), where NCM's default codebook still misses $8$--$9\%$ of tokens, sparse coding beats the baseline on summary quality while cutting word repetition by more than half. On near-saturated 8k-vocabulary tasks without a pretrained encoder (TinyStories, raw-prefix WMT14), the default codebook stays ahead. Five controlled codebook ablations fail to match OMP, confirming the gain comes from OMP's sparse projection rather than simpler codebook tweaks.
+Both upgrades strengthen Stage~1 reconstruction, yet naive OMP sharply degrades free-running fluency: its standard absolute-value matching rule treats an atom and its negation as equally good matches, causing code choices to flip under small prediction errors. Switching to signed correlation on fine levels and detaching encoder gradients stabilizes generation and exposes a clear regime boundary. On large-vocabulary summarization anchored by a pretrained encoder (XSum, CNN/DailyMail), sparse coding improves summary quality while cutting word repetition by more than half; on small, near-saturated vocabularies without a pretrained encoder, NCM's default EMA codebook stays ahead. Five controlled codebook ablations confirm the advantage comes from sparse projection itself.
 
-Finally, capping dictionary similarity and adding a lightweight coupled multi-atom prediction head unlocks genuine multi-atom ($s{=}2$--$8$) OMP. Concentrating $4$-atom OMP onto just two fine levels cuts hierarchy depth by $44$--$56\%$ ($K{=}9 \to 5$ or $4$), beating every baseline on 3-seed XSum -- including bigram ROUGE-2 -- while accelerating NCM rollout $1.7$--$2.1\times$ and using fewer parameters than EMA when sharing one classifier across slots. Keeping tail OMP slots deterministic during stochastic sampling further slashes external perplexity below EMA on both XSum ($-14$ to $-20\%$) and CNN/DailyMail ($-38$ to $-41\%$). Pushing further to $s{=}6$--$8$ stays stable and plateaus high while $s{=}4$ remains the balanced knee, and longer $L{=}64$ outputs benefit from one extra coarse EMA level ($K{=}6$: 4~EMA + 2~OMP). A causal regime-flip test on WMT14 De$\to$En and an out-of-domain check on Python code confirm one unified rule: match sparsity ($s{=}2$ vs.\ $s{=}4$) to how much Stage~1 compression headroom remains.
+Capping dictionary coherence and adding a lightweight coupled multi-atom prediction head then unlocks $4$-atom OMP on just two fine levels. Cutting hierarchy depth by $44$--$56\%$ ($K{=}9 \to 5$ or $4$) beats every baseline on XSum while speeding up rollout $1.7$--$2.1\times$, and keeping tail slots deterministic during sampling lowers external perplexity below EMA. Causal translation and Python-code checks confirm one unifying rule: match fine-level sparsity to remaining Stage~1 compression headroom.
 \end{abstract}
 
 \section{Introduction}
 
-Standard language models generate text one token at a time from left to right. Next-Concept Modeling (NCM)~\cite{kumbong2026ncm} instead drafts text in $K$ coarse-to-fine passes, predicting all positions within each pass in parallel. It does this in two stages. First, a multiscale tokenizer (Stage~1, architecturally a Residual VQ-VAE~\cite{zeghidour2021soundstream,lee2022autoregressive}) compresses a sequence across $K$ hierarchy levels from a rough outline to fine detail. At each level, the tokenizer looks at the leftover error (the \emph{residual}) not yet captured by coarser levels and snaps it to its single nearest neighbor (1-NN) in a learned dictionary (codebook) updated by exponential moving average (EMA). Second, a Transformer generator (Stage~2) predicts these $K$ code levels from coarsest to finest, generating every position in a level simultaneously.
+Standard language models generate text one token at a time from left to right. Next-Concept Modeling (NCM)~\cite{kumbong2026ncm} instead drafts text in $K$ coarse-to-fine passes, predicting all positions within each pass in parallel -- the text-domain counterpart to visual next-scale prediction (VAR)~\cite{tian2024var}. It does this in two stages. First, a multiscale tokenizer (Stage~1, architecturally a Residual VQ-VAE~\cite{zeghidour2021soundstream,lee2022autoregressive}) compresses a sequence across $K$ hierarchy levels from a rough outline to fine detail. At each level, the tokenizer looks at the leftover error (the \emph{residual}) not yet captured by coarser levels and snaps it to its single nearest neighbor (1-NN) in a learned dictionary (codebook) updated by exponential moving average (EMA). Second, a Transformer generator (Stage~2) predicts these $K$ code levels from coarsest to finest, generating every position in a level simultaneously.
 
-Snapping each residual to one nearest dictionary entry is a classic baseline in image and video compression. Two sparse-coding ideas have long outperformed it there:
+\paragraph{Context: alternatives to EMA 1-NN quantization.}
+Improving discrete tokenizers and their downstream generators has attracted several complementary lines of work. One family drops the learned lookup table altogether: codebook-free methods such as Finite Scalar Quantization (FSQ)~\cite{mentzer2024fsq} and Lookup-Free Quantization (LFQ)~\cite{yu2024lfq} round bounded latent coordinates onto fixed grids, preventing dead codes by construction. A second family keeps a learned dictionary but stabilizes single-code training -- reviving unused entries from encoder features (CVQ-VAE~\cite{zheng2023cvq}), updating all codes jointly through a shared linear projection (SimVQ~\cite{zhu2025simvq}), aligning straight-through gradients with quantization geometry (the rotation trick~\cite{fifty2025rotation}), or decoupling encoder and codebook optimization schedules (StableVQ~\cite{tang2026stablevq}). A third family borrows classical gain-shape quantization~\cite{sabin1984gainshape}, splitting each vector into a scalar magnitude and a unit-norm direction to prevent centroid shrinkage in static audio codecs and KV-cache compression (The Equalizer~\cite{sadok2026equalizer}, GSRQ~\cite{kim2026gsrq}). Finally, recent visual next-scale studies (SAR~\cite{zhou2025sar}, reAR~\cite{he2025rear}) highlight that stronger tokenizer reconstruction does not prevent compounding errors during free-running rollouts (\emph{exposure bias}), addressing the gap by injecting noisy or self-generated prefixes during Stage~2 training.
+
+\paragraph{Our exploration and hypothesis.}
+Those directions either replace the learned codebook, stabilize single-code lookup, or patch Stage~2 training after the fact. Here we test a complementary signal-processing hypothesis \emph{inside} the residual quantizer itself. Snapping each residual to one unscaled nearest dictionary entry is a classic baseline in image and video compression, where two sparse-coding ideas have long outperformed it:
 \begin{enumerate}
     \item \textbf{Context-Aligned Dictionaries (ITAD)~\cite{zepeda2010itd,zepeda2011itad}:} Rotate each level's dictionary (or equivalently the residual before lookup) using an orthogonal transform conditioned on the coarser levels already decoded.
-    \item \textbf{Sparse Orthogonal Matching Pursuit (OMP)~\cite{pati1993omp,rubinstein2008batchomp}:} Represent each residual as a weighted blend of $s > 1$ greedily chosen dictionary entries (``atoms''), rather than a single unscaled nearest neighbor.
+    \item \textbf{Sparse Orthogonal Matching Pursuit (OMP)~\cite{pati1993omp,rubinstein2008batchomp}:} Represent each residual as a weighted blend of $s > 1$ greedily chosen dictionary entries (``atoms''), rather than a single unscaled nearest neighbor, with classical coherence bounds~\cite{tropp2004greed} governing recovery stability.
 \end{enumerate}
 
 The intuition for NCM is simple: if each level carries more information, the tokenizer should reconstruct text more accurately -- and might even need fewer sequential passes $K$, making parallel text generation faster.
 
-\paragraph{The question and overview.} Do ITAD and OMP improve NCM's tokenizer, and do those gains survive into \emph{free-running} Stage~2 generation (where the generator feeds on its own earlier predictions rather than ground-truth codes)? Transfer is not automatic. NCM's own ablations (Appendix~F.1.1 of~\cite{kumbong2026ncm}) already show that shrinking depth $K$ barely affects reconstruction ($\ge 99.95\%$) while steadily hurting generation quality.
+\paragraph{The question and overview.} Do ITAD and OMP improve NCM's tokenizer, and do those gains survive into \emph{free-running} Stage~2 generation (where the generator feeds on its own earlier predictions rather than ground-truth codes)? Transfer is not automatic: NCM's own ablations (Appendix~F.1.1 of~\cite{kumbong2026ncm}) show that shrinking depth $K$ barely affects reconstruction ($\ge 99.95\%$) while steadily hurting generation quality, echoing the generator--tokenizer gap seen in visual next-scale models~\cite{zhou2025sar,he2025rear}.
 
-The rest of the paper follows three questions: (1)~do ITAD and OMP improve Stage~1 tokenization, and why does naive OMP fail in Stage~2 (Sections~\ref{sec:stage1}--\ref{sec:fix})? (2)~once stabilized, in which regimes does sparse coding actually beat EMA, and can simpler EMA tweaks match it (Sections~\ref{sec:regime}--\ref{sec:ema-ablations})? (3)~can multi-atom ($s{=}2$--$8$) OMP cut decoding depth while improving quality and speed, and does that regime hold causally and outside news (Sections~\ref{sec:multi}--\ref{sec:validation})?
+The rest of the paper follows three questions: (1)~do ITAD and OMP improve Stage~1 tokenization, and why does naive OMP fail in Stage~2 (Sections~\ref{sec:stage1}--\ref{sec:fix})? (2)~once stabilized, in which regimes does sparse coding actually beat EMA, and can simpler EMA tweaks -- including gain-shape quantization and revival -- match it (Sections~\ref{sec:regime}--\ref{sec:ema-ablations})? (3)~can multi-atom ($s{=}2$--$8$) OMP cut decoding depth while improving quality and speed, and does that regime hold causally and outside news (Sections~\ref{sec:multi}--\ref{sec:validation})?
 
 \section{Methods}
 \label{sec:methods}
@@ -309,7 +313,7 @@ TS-L ($T{=}0.85^\dagger$) & Hybrid ($V{=}512$, depth) & 98.99\% & 0.341 & 0.408 
 
 Before pushing OMP to multiple atoms, the $s{=}1$ hybrid win on XSum and CNN/DailyMail raises an obvious control question: could a simpler tweak to EMA match OMP without sparse coding at all? We test every controlled EMA ablation on the locked Large XSum protocol ($50$k vocab, $L{=}48$, $N{=}256$; Table~\ref{tab:phase3}, top).
 
-\paragraph{Why simpler EMA shortcuts fail.} Only three ingredients distinguish $s{=}1$ signed OMP on fine levels 6--8 from EMA: (1)~gradient-trained codebooks, (2)~unit-sphere cosine matching, and (3)~a free continuous scale factor $\alpha$. Testing every non-trivial subset via EMA or standard backprop shows that none reproduces OMP (Table~\ref{tab:phase3}, top): spherical cosine EMA is baseline-neutral; gain-shape EMA posts the highest teacher-forced accuracy ($60.56\%$) yet regresses free-running; gradient-trained Euclidean 1-NN collapses on the trained levels ($7$--$27\%$ utilization); and gradient-trained cosine 1-NN restores full utilization ($99\%$) yet produces the worst rollout ($60.2\%$ repeat).
+\paragraph{Why simpler EMA shortcuts fail.} Only three ingredients distinguish $s{=}1$ signed OMP on fine levels 6--8 from EMA: (1)~gradient-trained codebooks, (2)~unit-sphere cosine matching, and (3)~a free continuous scale factor $\alpha$. Testing every non-trivial subset via EMA or standard backprop shows that none reproduces OMP (Table~\ref{tab:phase3}, top): spherical cosine EMA is baseline-neutral; gain-shape EMA~\cite{sabin1984gainshape,kim2026gsrq} posts the highest teacher-forced accuracy ($60.56\%$) yet regresses free-running (showing that static compression gains can reverse under sequential rollouts); gradient-trained Euclidean 1-NN collapses on the trained levels ($7$--$27\%$ utilization); and gradient-trained cosine 1-NN restores full utilization ($99\%$) yet produces the worst rollout ($60.2\%$ repeat).
 
 An XSum rollout-drift probe ($N{=}512$) explains that paradox: collapsed codebooks look stable under self-conditioning only because Stage~2 predicts near-constant codes (\emph{dead-code inertia}, $67$--$89\%$ retention), whereas waking those levels up with plain cosine backprop exposes severe drift ($15.7\%$ retention at level 8, cumulative MSE $1.541$). Live $s{=}1$ OMP stays active while retaining $86.3\%$ of level-6 accuracy. Notably, three EMA variants beat OMP on one-step teacher-forced accuracy ($59.6$--$60.6\%$ vs.\ $48.2\%$) while trailing badly free-running.
 
@@ -467,11 +471,76 @@ Better tokenizer reconstruction does not automatically produce better NCM text g
     \item \textbf{Add syntax-guided decoding or a short refinement pass for code} to lift exact Python \texttt{ast.parse} validity above the $19$--$23$M single-pass ceiling.
 \end{enumerate}
 
-\begin{thebibliography}{11}
+\begin{thebibliography}{99}
 \bibitem{kumbong2026ncm}
 H.~Kumbong et al.
 \newblock Next-Concept Modeling: Fast, Parallel Coarse-to-Fine Text Generation.
 \newblock \emph{arXiv preprint arXiv:2610.14162}, 2026.
+
+\bibitem{tian2024var}
+K.~Tian, Y.~Jiang, Z.~Yuan, B.~Peng, and L.~Wang.
+\newblock Visual Autoregressive Modeling: Scalable Image Generation via Next-Scale Prediction.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2024.
+
+\bibitem{mentzer2024fsq}
+F.~Mentzer, D.~Minnen, E.~Agustsson, and M.~Tschannen.
+\newblock Finite Scalar Quantization: VQ-VAE Made Simple.
+\newblock In \emph{Proc.\ ICLR}, 2024.
+
+\bibitem{yu2024lfq}
+L.~Yu et al.
+\newblock Language Model Beats Diffusion -- Tokenizer is Key to Visual Generation.
+\newblock In \emph{Proc.\ ICLR}, 2024.
+
+\bibitem{zheng2023cvq}
+C.~Zheng and A.~Vedaldi.
+\newblock Online Clustered Codebook.
+\newblock In \emph{Proc.\ IEEE/CVF ICCV}, 2023.
+
+\bibitem{zhu2025simvq}
+Y.~Zhu, B.~Li, Y.~Xin, Z.~Xia, and L.~Xu.
+\newblock Addressing Representation Collapse in Vector Quantized Models with One Linear Layer.
+\newblock In \emph{Proc.\ IEEE/CVF ICCV}, 2025.
+
+\bibitem{fifty2025rotation}
+C.~Fifty, R.~G.~Junkins, D.~Duan, A.~Iyengar, J.~W.~Liu, E.~Amid, S.~Thrun, and C.~R\'e.
+\newblock Restructuring Vector Quantization with the Rotation Trick.
+\newblock In \emph{Proc.\ ICLR}, 2025.
+
+\bibitem{tang2026stablevq}
+B.~Tang, J.~Guo, H.~Cao, W.~Liu, C.~Yu, K.~Gai, and X.~Wang.
+\newblock StableVQ: Practical Guidelines for Stable Vector-Quantized Tokenizer Training.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2026.
+
+\bibitem{sabin1984gainshape}
+M.~J.~Sabin and R.~M.~Gray.
+\newblock Product Code Vector Quantizers for Waveform and Voice Coding.
+\newblock \emph{IEEE Trans.\ Acoust., Speech, Signal Process.}, 32(3):474--488, 1984.
+
+\bibitem{sadok2026equalizer}
+S.~Sadok, L.~Girin, and X.~Alameda-Pineda.
+\newblock The Equalizer: Introducing Shape-Gain Decomposition in Neural Audio Codecs.
+\newblock \emph{arXiv preprint arXiv:2602.15491}, 2026.
+
+\bibitem{kim2026gsrq}
+S.~Kim, M.~Park, E.-Y.~Chung, and J.~Chung.
+\newblock GSRQ: Gain-Shape Residual Quantization for Sub-1-bit KV Cache.
+\newblock In \emph{Proc.\ ICML}, 2026.
+
+\bibitem{zhou2025sar}
+G.~Zhou, C.~Ge, H.~Tan, F.~Liu, and Y.~Hong.
+\newblock Rethinking Training Dynamics in Scale-wise Autoregressive Generation.
+\newblock \emph{arXiv preprint arXiv:2512.06421}, 2025.
+
+\bibitem{he2025rear}
+Q.~He, Y.~Li, H.~Ye, J.~Wang, X.~Liao, P.-A.~Heng, S.~Ermon, J.~Zou, and A.~Yao.
+\newblock reAR: Rethinking Visual Autoregressive Models via Generator-Tokenizer Consistency Regularization.
+\newblock \emph{arXiv preprint arXiv:2510.04450}, 2025.
+
+\bibitem{tropp2004greed}
+J.~A.~Tropp.
+\newblock Greed is Good: Algorithmic Results for Sparse Approximation.
+\newblock \emph{IEEE Trans.\ Inf.\ Theory}, 50(10):2231--2242, 2004.
 
 \bibitem{zepeda2010itd}
 J.~Zepeda, C.~Guillemot, and E.~Kijak.
