@@ -1,3 +1,27 @@
+# SNCM: Sparse Next-Concept Modeling
+
+> **Branch `exp/itad-omp-tokenizer`** — Experimental sparse-coding extension of [Next-Concept Modeling (NCM)](#next-concept-modeling) using coherence-bounded dictionaries and batched Cholesky Orthogonal Matching Pursuit (OMP).
+
+- **Paper (PDF):** [paper.pdf](https://huggingface.co/skal65535/ncm-omp-xsum/resolve/main/paper.pdf) (source: [`main.tex`](main.tex) / [`main.pdf`](main.pdf))
+- **Live Interactive Demo:** [huggingface.co/spaces/skal65535/sncm-demo](https://huggingface.co/spaces/skal65535/sncm-demo)
+- **Checkpoints:** [huggingface.co/skal65535/ncm-omp-xsum](https://huggingface.co/skal65535/ncm-omp-xsum)
+
+### Key Results
+- **44–56% shallower decoding (`K=9 → 5` or `4`):** placing 4-atom coherence-bounded Cholesky-OMP (`τ=0.60`, signed selection, decoupled STE, coupled shared slot head) on just two fine levels delivers **`1.7–2.1×` faster** NCM rollout (`1.62×` E2E / `2.16×` NCM-only at 100M 12L scale), **`13–17%` smaller** fp32 model footprint, and **`21–27%` lower** Stage 2 training peak memory.
+- **Quality & fluency:** beats `K=9` EMA on 3-seed XSum ROUGE-1/2/L (`16.83/1.82/13.57`), cuts word repetition `1.8–2.9×`, and lowers sampled GPT-2-Medium perplexity `17–41%` below EMA via zero-training greedy tail-slot decoding (`T_tail=0`).
+- **Clear regime boundary:** verified across XSum, CNN/DailyMail, 50k vs. 8k WMT14 De→En, Python CodeSearchNet, and 100M `L=128` TinyStories — sparse coding wins on large-vocabulary conditional tasks with a pretrained encoder, while EMA stays ahead on small, near-saturated unanchored vocabularies.
+
+### Local Interactive Demo & Tests
+```bash
+# Run the interactive SNCM playground (BBC Summarization, WMT14 264M, TinyStories 12L, Neural X-Ray)
+python demo/app.py --host 127.0.0.1 --port 8765
+
+# Run the unit test suite (139 tests)
+pytest -q tests/
+```
+
+---
+
 <h1 align="center"><img src="assets/ncm_logo.png" height="28" alt="NCM logo" /> Next-Concept Modeling</h1>
 
 <p align="center"><strong>Fast, Parallel Coarse-to-Fine Text Generation</strong></p>
