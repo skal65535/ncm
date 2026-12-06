@@ -259,6 +259,7 @@ def generate_ts_omp_batch(
     clamp_nonneg: bool = True,
     return_stages: bool = False,
     seed: int = 42,
+    token_picker=None,
 ):
     gen.eval()
     prefix_id = torch.full((batch_size, 1), PAD_ID, dtype=torch.long, device=device)
@@ -297,7 +298,9 @@ def generate_ts_omp_batch(
         if next_in is not None:
             cur_in = next_in
         if return_stages or li == len(gen.levels) - 1:
-            tok_ids = frozen_s1.decoder(z_hat).argmax(-1).cpu()
+            dec_logits = frozen_s1.decoder(z_hat)
+            use_picker = token_picker is not None and li == len(gen.levels) - 1
+            tok_ids = token_picker(dec_logits) if use_picker else dec_logits.argmax(-1).cpu()
             stage_ids.append(tok_ids)
     return stage_ids if return_stages else stage_ids[-1]
 

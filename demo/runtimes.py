@@ -35,6 +35,50 @@ ROOT = Path(__file__).resolve().parent.parent
 # Single process-wide lock for all MPS inference & global RNG operations.
 _MPS_LOCK = threading.Lock()
 
+
+def _pick_penalized_tokens(
+    logits: torch.Tensor,
+    frequency: float = 0.25,
+    adjacency: tuple[float, int, float] | None = (3.5, 4, 0.5),
+    ignore_ids: tuple[int, ...] = (),
+) -> torch.Tensor:
+    """NCM decode-time frequency & adjacency penalty (CPU fp32 for MPS/CPU parity)."""
+    if frequency <= 0.0 and not adjacency:
+        return logits.argmax(dim=-1).cpu()
+    x = logits.detach().float().cpu()
+    batch, length, vocab = x.shape
+    strength = float(adjacency[0]) if adjacency else 0.0
+    window = int(adjacency[1]) if adjacency and len(adjacency) > 1 else 1
+    decay = float(adjacency[2]) if adjacency and len(adjacency) > 2 else 1.0
+    counts = torch.zeros((batch, vocab), dtype=torch.float32)
+    out = torch.empty((batch, length), dtype=torch.long)
+    ignore_set = set(int(i) for i in ignore_ids)
+    scale = x.std(dim=-1, keepdim=True).clamp_min(1.0)  # (B, L, 1)
+    history: list[torch.Tensor] = []
+    for pos in range(length):
+        step = x[:, pos, :].clone()
+        sc = scale[:, pos, :]
+        if frequency > 0.0:
+            step = step - (frequency * sc) * counts
+        if strength > 0.0 and window > 0:
+            for dist, prev_tok in enumerate(reversed(history[-window:])):
+                pen = -strength * (decay ** dist)
+                for b in range(batch):
+                    tid = int(prev_tok[b].item())
+                    if tid not in ignore_set:
+                        if dist == 0:
+                            step[b, tid] = float("-inf")
+                        else:
+                            step[b, tid] += pen * float(sc[b, 0].item())
+        tok = step.argmax(dim=-1)
+        out[:, pos] = tok
+        history.append(tok)
+        for b in range(batch):
+            tid = int(tok[b].item())
+            if tid not in ignore_set:
+                counts[b, tid] += 1.0
+    return out
+
 try:
     from rouge_score import rouge_scorer
     from transformers import GPT2Model
@@ -1342,7 +1386,74 @@ class XSumRuntime:
                     pred = sample_xsum_logits(logits, temperature=temperature, top_p=top_p, generator=g_cpu)
 
             z_hat, next_in = xsum_vq_step_z_hat(s1.vq, z_hat, li, pred)
-            stage_ids.append(s1.decoder(z_hat).argmax(dim=-1).cpu())
+            dec_logits = s1.decoder(z_hat)
+            if li == len(gen.levels) - 1:
+                stage_ids.append(
+                    _pick_penalized_tokens(
+                        dec_logits,
+                        frequency=0.25,
+                        adjacency=(3.5, 4, 0.5),
+                        ignore_ids=(XSUM_EOS_ID, XSUM_PAD_ID),
+                    )
+                )
+            else:
+                stage_ids.append(dec_logits.argmax(dim=-1).cpu())
+            if next_in is not None:
+                cur_in = next_in
+        return stage_ids
+
+    @torch.no_grad()
+    def _generate_ema_stages(
+        self,
+        entry: dict[str, Any],
+        prefix_ctx: torch.Tensor,
+        pad_mask: torch.Tensor,
+        temperature: float,
+        top_p: float,
+        seed: int,
+    ) -> list[torch.Tensor]:
+        gen = entry["s2"]
+        s1 = entry["s1"]
+        B = prefix_ctx.shape[0]
+        h_prefix = gen.ctx_ln(gen.ctx_proj(prefix_ctx))
+        g_cpu = torch.Generator(device=self.device if self.device.type != "mps" else "cpu")
+        g_cpu.manual_seed(int(seed))
+
+        z_hat = torch.zeros(B, XSUM_SUMMARY_LEN, s1.embed_dim, device=self.device)
+        cur_in = gen.l0_query.expand(B, -1, -1)
+        stage_ids: list[torch.Tensor] = []
+        use_amp = self.device.type in ("mps", "cuda")
+
+        for li in range(len(gen.levels)):
+            with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=use_amp):
+                out_li = gen.forward_single_level(h_prefix, cur_in, li, prefix_pad_mask=pad_mask)
+            if gen.level_kinds[li] == "omp":
+                logits, alpha = out_li
+                if temperature > 0.0 and self.device.type == "mps":
+                    idx_pred = sample_xsum_logits(logits.cpu(), temperature=temperature, top_p=top_p, generator=g_cpu).to(self.device)
+                else:
+                    idx_pred = sample_xsum_logits(logits, temperature=temperature, top_p=top_p, generator=g_cpu)
+                pred = (idx_pred.unsqueeze(-1), alpha)
+            else:
+                logits = out_li
+                if temperature > 0.0 and self.device.type == "mps":
+                    pred = sample_xsum_logits(logits.cpu(), temperature=temperature, top_p=top_p, generator=g_cpu).to(self.device)
+                else:
+                    pred = sample_xsum_logits(logits, temperature=temperature, top_p=top_p, generator=g_cpu)
+
+            z_hat, next_in = xsum_vq_step_z_hat(s1.vq, z_hat, li, pred)
+            dec_logits = s1.decoder(z_hat)
+            if li == len(gen.levels) - 1:
+                stage_ids.append(
+                    _pick_penalized_tokens(
+                        dec_logits,
+                        frequency=0.25,
+                        adjacency=(3.5, 4, 0.5),
+                        ignore_ids=(XSUM_EOS_ID, XSUM_PAD_ID),
+                    )
+                )
+            else:
+                stage_ids.append(dec_logits.argmax(dim=-1).cpu())
             if next_in is not None:
                 cur_in = next_in
         return stage_ids
@@ -1385,16 +1496,13 @@ class XSumRuntime:
                         tail_temperature=tail_temperature,
                     )
                 else:
-                    stage_tensors = generate_summaries_batch(
-                        entry["s2"],
-                        entry["s1"],
-                        self.gpt2,
-                        prefix_ids,
-                        self.device,
-                        temperature=temperature,
-                        top_p=top_p,
-                        return_stages=True,
-                        seed=int(seed),
+                    stage_tensors = self._generate_ema_stages(
+                        entry,
+                        prefix_ctx,
+                        pad_mask,
+                        temperature,
+                        top_p,
+                        int(seed),
                     )
                 if self.device.type == "mps":
                     torch.mps.synchronize()
@@ -2180,10 +2288,14 @@ class LargeTSRuntime:
                     return_latent=True,
                     return_trajectory=True,
                 )
+                ts_picker = lambda lg: _pick_penalized_tokens(
+                    lg, frequency=0.15, adjacency=(3.5, 4, 0.5), ignore_ids=(eos_id, pad_id)
+                )
                 level_texts: list[str] = []
                 final_ids_t = None
                 for lvl_i in range(len(levels)):
-                    raw_out = codec.decoder(latents[:, lvl_i]).argmax(-1)[0].cpu()
+                    dec_lg = codec.decoder(latents[:, lvl_i])
+                    raw_out = ts_picker(dec_lg)[0] if lvl_i == len(levels) - 1 else dec_lg.argmax(-1)[0].cpu()
                     final_ids_t = raw_out
                     out_list = raw_out.tolist()
                     if eos_id in out_list:
@@ -2213,6 +2325,11 @@ class LargeTSRuntime:
                     pre = load_ts_large_bpe()
                 self._sync_device(dev)
                 t_omp = time.perf_counter()
+                omp_eos = pre.eos_token_id if hasattr(pre, "eos_token_id") else 0
+                omp_pad = pre.pad_token_id if hasattr(pre, "pad_token_id") else 1
+                omp_picker = lambda lg: _pick_penalized_tokens(
+                    lg, frequency=0.15, adjacency=(3.5, 4, 0.5), ignore_ids=(omp_eos, omp_pad)
+                )
                 stages = generate_ts_omp_batch(
                     self._omp_s2,
                     self._omp_s1,
@@ -2226,6 +2343,7 @@ class LargeTSRuntime:
                     clamp_nonneg=True,
                     return_stages=True,
                     seed=int(seed),
+                    token_picker=omp_picker,
                 )
                 stage_texts = [decode_ts_large_story(pre, st[0]) for st in stages]
                 self._sync_device(dev)
