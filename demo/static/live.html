@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>NCM × OMP — Live BBC News Neural X-Ray</title>
+  <link rel="stylesheet" href="/static/live.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="pulse-dot" id="status-dot"></div>
+      <div>
+        <h1>NCM <span class="mul">×</span> OMP <span class="tag">NEURAL X-RAY</span></h1>
+        <p class="sub">Watching a 6-layer Next-Concept Transformer + Sparse Cholesky-OMP summarize BBC News in 5 parallel passes</p>
+      </div>
+    </div>
+    <nav class="top-links">
+      <span class="device-pill" id="device-pill">loading...</span>
+      <a class="back-link" href="/">← Full Playground</a>
+    </nav>
+  </header>
+
+  <section class="control-bar">
+    <div class="ctrl-group ctrl-preset">
+      <label for="preset-select">BBC News Article</label>
+      <select id="preset-select"></select>
+    </div>
+    <div class="ctrl-group">
+      <label for="variant-select">OMP Model</label>
+      <select id="variant-select"></select>
+    </div>
+    <div class="ctrl-group">
+      <label>Decoding Mode</label>
+      <div class="seg" id="decode-seg">
+        <button data-mode="tail_greedy" class="active" title="Sample EMA + slot 1 at T=0.7; keep OMP refinement slots 2..s greedy (T=0)">Tail-Greedy ★</button>
+        <button data-mode="greedy" title="Deterministic argmax across all levels and slots">Greedy</button>
+        <button data-mode="sampled" title="Uniform T=0.7 nucleus sampling across all slots">Uniform T=0.7</button>
+      </div>
+    </div>
+    <div class="ctrl-group ctrl-seed">
+      <label for="seed-input">Seed</label>
+      <input id="seed-input" type="number" value="42" min="0" max="9999" />
+    </div>
+    <div class="ctrl-actions">
+      <button id="toggle-edit-btn" class="btn-ghost" title="Paste or edit custom news text">Edit Text</button>
+      <button id="run-btn" class="btn-primary">Run X-Ray</button>
+    </div>
+  </section>
+
+  <section class="custom-editor hidden" id="custom-editor">
+    <textarea id="custom-article" rows="4" placeholder="Paste any news paragraph here (first 256 GPT-2 BPE tokens are encoded)..."></textarea>
+    <div class="editor-foot">
+      <input id="custom-ref" type="text" placeholder="Optional reference headline for live ROUGE scoring" />
+      <button id="apply-custom-btn" class="btn-primary">Summarize Custom Text</button>
+    </div>
+  </section>
+
+  <main class="studio-grid">
+    <!-- LEFT: BBC Article with Real Cross-Attention Heatmap -->
+    <aside class="panel panel-article">
+      <div class="panel-head">
+        <div>
+          <h2>Source Article <span class="badge-live" id="attn-badge">Level L0 Attention</span></h2>
+          <p class="hint">Tokens glow by real Stage-2 Transformer cross-attention. Hover any summary word to focus its exact source words.</p>
+        </div>
+        <span class="meta-chip" id="doc-tok-count">0 tok</span>
+      </div>
+      <div class="article-body" id="article-tokens"></div>
+      <div class="ref-box" id="ref-box">
+        <span class="ref-label">BBC Gold Headline</span>
+        <p id="ref-text">—</p>
+      </div>
+    </aside>
+
+    <!-- CENTER: Neural Net + Hidden Layer + Latent Canvas + Parallel Crystallizer -->
+    <section class="panel panel-center">
+      <!-- Playback & Level Scrubber -->
+      <div class="timeline-bar">
+        <div class="play-controls">
+          <button id="play-btn" class="btn-play" title="Play / Pause coarse-to-fine animation">▶ Play</button>
+          <button id="step-prev-btn" class="btn-icon" title="Previous level">⟨</button>
+          <button id="step-next-btn" class="btn-icon" title="Next level">⟩</button>
+          <select id="speed-select" class="speed-select" title="Playback speed">
+            <option value="1600">0.6×</option>
+            <option value="1050" selected>1.0×</option>
+            <option value="550">1.8×</option>
+          </select>
+        </div>
+        <div class="level-pills" id="level-pills"></div>
+      </div>
+
+      <!-- Animated Architecture & Layer Energy Strip -->
+      <div class="arch-strip">
+        <div class="arch-node" id="node-gpt2">
+          <span class="node-k">GPT-2 124M</span>
+          <span class="node-v" id="node-gpt2-ms">—</span>
+        </div>
+        <div class="arch-arrow">→</div>
+        <div class="arch-node arch-transformer" id="node-tr">
+          <span class="node-k">Stage-2 Transformer (6L)</span>
+          <div class="layer-bars" id="layer-bars"></div>
+        </div>
+        <div class="arch-arrow">→</div>
+        <div class="arch-node" id="node-quant">
+          <span class="node-k" id="node-quant-label">Quantizer</span>
+          <span class="node-v" id="node-quant-detail">—</span>
+        </div>
+        <div class="arch-arrow">→</div>
+        <div class="arch-node" id="node-dec">
+          <span class="node-k">Latent ẑ → 48 Tok</span>
+          <span class="node-v" id="node-step-ms">—</span>
+        </div>
+      </div>
+
+      <!-- Dual Live Tensor Heatmaps -->
+      <div class="canvas-stack">
+        <div class="canvas-card">
+          <div class="canvas-head">
+            <span><strong>Intermediate Hidden Layer</strong> <code id="h-shape">h_out (L_k × 384 → 24 bands)</code></span>
+            <span class="legend">−1 <i class="grad-bar"></i> +1</span>
+          </div>
+          <canvas id="h-canvas" width="760" height="96"></canvas>
+        </div>
+        <div class="canvas-card">
+          <div class="canvas-head">
+            <span><strong>Cumulative Latent Canvas</strong> <code id="z-shape">ẑ (48 × 256 → 24 bands) + ‖Δz‖ energy</code></span>
+            <span class="meta-chip" id="delta-summary">Δz —</span>
+          </div>
+          <canvas id="z-canvas" width="760" height="114"></canvas>
+        </div>
+      </div>
+
+      <!-- Parallel Coarse-to-Fine Summary Crystallizer -->
+      <div class="crystallizer">
+        <div class="crys-head">
+          <div>
+            <h3>Parallel Summary Output <span class="badge-step" id="crys-level-tag">L0</span></h3>
+            <span class="hint">Click or hover any word to inspect its OMP sparse atoms &amp; BBC attention</span>
+          </div>
+          <div class="metric-chips" id="hero-metrics"></div>
+        </div>
+        <div class="token-ribbon" id="token-ribbon"></div>
+      </div>
+
+      <!-- Synchronized Speed & Quality Race vs K=9 EMA -->
+      <div class="race-box">
+        <div class="race-head">
+          <h3>Live Pass Race: <span class="accent-omp" id="race-hero-name">K=5 OMP</span> vs. <span class="accent-ema">K=9 EMA Baseline</span></h3>
+          <span class="race-note" id="race-verdict">Running identical BBC prefix &amp; seed</span>
+        </div>
+        <div class="race-lanes">
+          <div class="race-lane lane-hero">
+            <div class="lane-meta">
+              <strong id="lane-hero-label">OMP</strong>
+              <span id="lane-hero-prog">0/5</span>
+              <span class="lane-ms" id="lane-hero-ms">—</span>
+            </div>
+            <div class="lane-track"><div class="lane-fill fill-hero" id="lane-hero-fill"></div></div>
+            <p class="lane-text" id="lane-hero-text">—</p>
+          </div>
+          <div class="race-lane lane-ema">
+            <div class="lane-meta">
+              <strong>Baseline EMA (K=9)</strong>
+              <span id="lane-ema-prog">0/9</span>
+              <span class="lane-ms" id="lane-ema-ms">—</span>
+            </div>
+            <div class="lane-track"><div class="lane-fill fill-ema" id="lane-ema-fill"></div></div>
+            <p class="lane-text" id="lane-ema-text">—</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT: Multi-Atom OMP Microscope -->
+    <aside class="panel panel-microscope">
+      <div class="panel-head">
+        <div>
+          <h2>OMP Atom Microscope</h2>
+          <p class="hint" id="micro-subtitle">Inspecting sparse dictionary decomposition</p>
+        </div>
+        <span class="meta-chip chip-token" id="selected-tok-chip">pos #0</span>
+      </div>
+
+      <div id="micro-ema-view" class="micro-ema hidden">
+        <div class="ema-orb" id="ema-code-orb">#—</div>
+        <p class="ema-desc">
+          Coarse level uses a single <strong>EMA 1-NN</strong> anchor code.
+          Keeping coarse levels on EMA locks in global structure and eliminates exposure-bias drift;
+          step forward to <strong>L3 / L4</strong> to inspect multi-atom Cholesky-OMP!
+        </p>
+        <div class="ema-codes-strip" id="ema-codes-strip"></div>
+      </div>
+
+      <div id="micro-omp-view" class="micro-omp">
+        <div class="omp-kpis">
+          <div class="kpi"><span class="kpi-l">Max |cos|</span><strong id="kpi-cos">—</strong></div>
+          <div class="kpi"><span class="kpi-l">Neg α</span><strong id="kpi-neg">—</strong></div>
+          <div class="kpi"><span class="kpi-l">Sparsity s</span><strong id="kpi-s">—</strong></div>
+        </div>
+
+        <div class="micro-block">
+          <div class="block-title">Selected Atoms &amp; Signed Weights α<sub>1..s</sub></div>
+          <div class="atom-bars" id="atom-bars"></div>
+        </div>
+
+        <div class="micro-block">
+          <div class="block-title">
+            <span>Gram Matrix |d<sub>a</sub><sup>⊤</sup> d<sub>b</sub>|</span>
+            <span class="coherence-tag">τ ≤ 0.60 bound</span>
+          </div>
+          <canvas id="gram-canvas" width="240" height="240"></canvas>
+        </div>
+
+        <div class="micro-block">
+          <div class="block-title">Residual Vector Fit Across Slots</div>
+          <svg id="fit-svg" viewBox="0 0 260 88" class="fit-svg"></svg>
+          <p class="micro-caption">
+            Slot 1 captures the primary semantic direction; tail slots 2..s add orthogonal detail — which is why keeping tail slots greedy (T<sub>tail</sub>=0) sharpens sampled fluency.
+          </p>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <script src="/static/live.js"></script>
+</body>
+</html>

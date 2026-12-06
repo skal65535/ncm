@@ -170,10 +170,16 @@ def test_http_handler_security_validation_and_static_allowlist(tmp_path: Path):
         # Static allowlist works and blocks traversal
         st, hdrs, body = _req("/")
         assert st == 200 and b"/static/app.js" in body
+        st, _, body = _req("/live")
+        assert st == 200 and b"/static/live.js" in body
         st, _, body = _req("/static/styles.css")
         assert st == 200 and b"--accent" in body
+        st, _, body = _req("/static/live.css")
+        assert st == 200 and b"studio-grid" in body
         st, _, body = _req("/static/app.js")
         assert st == 200 and b"syncWmtSoftControls" in body
+        st, _, body = _req("/static/live.js")
+        assert st == 200 and b"/api/xsum/xray" in body
         st, _, _ = _req("/static/../app.py")
         assert st == 404
 
@@ -249,12 +255,22 @@ def test_xsum_runtime_includes_track_a_specs_and_phase3_table(tmp_path: Path):
     ids = [v["id"] for v in meta["variants"]]
     assert ids == [
         "baseline",
-        "hybrid_signed_v4",
-        "a1_chol_s2_coupled",
         "a2_k6_chol_s2_coupled",
+        "s4_k5_coupled_s0",
+        "s4_k4_shared_s0",
+        "s8_k5_shared_s0",
     ]
-    assert len(meta["phase3_table"]) >= 12
-    assert any(r["highlight"] and r["k"] == 6 for r in meta["phase3_table"])
+    assert len(meta["phase3_table"]) >= 16
+    assert any(r["highlight"] and r["k"] == 5 for r in meta["phase3_table"])
+    assert len(meta["pareto_points"]) >= 8
+
+    # Pool helper normalizes activations into [-1, 1] with exact target shape
+    grid = XSumRuntime._pool_activation_grid(torch.randn(10, 384), n_bins=24)
+    assert len(grid) == 10 and len(grid[0]) == 24
+    assert all(-1.0 <= v <= 1.0 for row in grid for v in row)
+
+    with pytest.raises(RuntimeError, match="not loaded"):
+        rt.xray("Some BBC article text")
 
 
 def test_multiscale_rvq_distances_and_wmt14_omp_probe(tmp_path: Path):

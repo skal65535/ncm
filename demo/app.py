@@ -37,8 +37,12 @@ MAX_BODY_BYTES = 1_048_576  # 1 MiB cap on incoming JSON payloads
 _STATIC_FILES: dict[str, tuple[str, str]] = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/live": ("live.html", "text/html; charset=utf-8"),
+    "/live.html": ("live.html", "text/html; charset=utf-8"),
     "/static/styles.css": ("styles.css", "text/css; charset=utf-8"),
     "/static/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/static/live.css": ("live.css", "text/css; charset=utf-8"),
+    "/static/live.js": ("live.js", "application/javascript; charset=utf-8"),
 }
 
 
@@ -139,11 +143,28 @@ def make_handler(
                         )
                     )
                 elif path == "/api/xsum/summarize":
+                    raw_tail = body.get("tail_temperature", None)
+                    tail_temp = None if raw_tail is None else float(raw_tail)
                     self._send_json(
                         xsum_runtime.summarize(
                             str(body.get("article", "")),
                             reference=str(body.get("reference", "")),
                             temperature=float(body.get("temperature", 0.0)),
+                            tail_temperature=tail_temp,
+                            top_p=float(body.get("top_p", 0.9)),
+                            seed=int(body.get("seed", 42)),
+                        )
+                    )
+                elif path == "/api/xsum/xray":
+                    raw_tail = body.get("tail_temperature", 0.0)
+                    tail_temp = None if raw_tail is None else float(raw_tail)
+                    self._send_json(
+                        xsum_runtime.xray(
+                            str(body.get("article", "")),
+                            reference=str(body.get("reference", "")),
+                            variant=str(body.get("variant", "s4_k5_coupled_s0")),
+                            temperature=float(body.get("temperature", 0.7)),
+                            tail_temperature=tail_temp,
                             top_p=float(body.get("top_p", 0.9)),
                             seed=int(body.get("seed", 42)),
                         )

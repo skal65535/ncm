@@ -26,7 +26,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from omegaconf import OmegaConf
 
-from models.common import Block, LayerNorm, precompute_rope_cos_sin
+from models.common import Block, LayerNorm, apply_rotary_emb, precompute_rope_cos_sin
 from models.vqvae import VQVAE
 from tokenization.bpe_tokenizer import BPETokenizer
 
@@ -39,6 +39,7 @@ try:
     from rouge_score import rouge_scorer
     from transformers import GPT2Model
     from scripts.train_xsum import (
+        EOS_ID as XSUM_EOS_ID,
         LEVELS as XSUM_LEVELS,
         PAD_ID as XSUM_PAD_ID,
         PREFIX_LEN as XSUM_PREFIX_LEN,
@@ -295,34 +296,10 @@ XSUM_VARIANT_SPECS = [
         "s2_file": "stage2_baseline.pt",
         "s1_metrics_file": "stage1_baseline_metrics.json",
         "s2_results_file": "stage2_baseline_results.json",
-        "label": "XSum Baseline (K=9, 9 EMA)",
+        "label": "Baseline EMA (K=9, 9 EMA)",
         "short": "Baseline EMA (K=9)",
-        "color": "#38bdf8",
-        "description": "All 9 levels EMA RVQ (52.0M): 90.8% S1, 11.52/1.60/9.71 greedy (36.8% rep), 26.6 ms NCM",
-    },
-    {
-        "id": "hybrid_signed_v4",
-        "source": "xsum",
-        "s1_file": "stage1_hybrid_signed_v4.pt",
-        "s2_file": "stage2_hybrid_signed_v4.pt",
-        "s1_metrics_file": "stage1_hybrid_signed_v4_metrics.json",
-        "s2_results_file": "stage2_hybrid_signed_v4_results.json",
-        "label": "Hybrid Signed s=1 (K=9, 6 EMA + 3 OMP)",
-        "short": "Hybrid s=1 (K=9)",
-        "color": "#fbbf24",
-        "description": "6 EMA + 3 signed-OMP s=1 (clean_ste, 52.0M): 93.0% S1, 13.85/1.42/11.28 greedy (22.3% rep), 25.0 ms NCM",
-    },
-    {
-        "id": "a1_chol_s2_coupled",
-        "source": "track_a",
-        "s1_file": "stage1_a0a_chol_s2_coh06.pt",
-        "s2_file": "stage2_a1_chol_s2_coupled.pt",
-        "s1_metrics_file": "stage1_a0a_chol_s2_coh06_results.json",
-        "s2_results_file": "stage2_a1_chol_s2_coupled_results.json",
-        "label": "Track A1: Cholesky-OMP s=2 Coupled (K=9)",
-        "short": "A1 s=2 Coupled (K=9)",
-        "color": "#a78bfa",
-        "description": "6 EMA + 3 s=2 Cholesky-OMP (coh=0.60, coupled head, 56.1M): 94.8% S1, 15.48/1.34/12.50 greedy (14.4% rep)",
+        "color": "#64748b",
+        "description": "9 EMA levels (52.0M): 90.8% S1, 11.52/1.60/9.71 greedy (36.8% rep), 12.2 ms NCM",
     },
     {
         "id": "a2_k6_chol_s2_coupled",
@@ -331,30 +308,82 @@ XSUM_VARIANT_SPECS = [
         "s2_file": "stage2_a2_k6_chol_s2_coupled.pt",
         "s1_metrics_file": "stage1_a2_k6_chol_s2_coh06_results.json",
         "s2_results_file": "stage2_a2_k6_chol_s2_coupled_results.json",
-        "label": "Track A2: Cholesky-OMP s=2 Coupled (K=6, 1.63x Faster)",
-        "short": "A2 s=2 Coupled (K=6 ★)",
-        "color": "#34d399",
-        "description": "3 EMA + 3 s=2 Cholesky-OMP (K=6, 51.5M): 94.5% S1, 15.90±0.90/1.48/12.77 greedy (12.7% rep), 16.3 ms NCM (1.63x)",
+        "label": "Cholesky-OMP s=2 Coupled (K=6, 1.45×)",
+        "short": "OMP s=2 (K=6)",
+        "color": "#06b6d4",
+        "description": "3 EMA + 3 s=2 OMP (51.5M): 94.5% S1, 15.90/1.48/12.77 greedy (12.7% rep), 8.4 ms NCM (1.45×)",
+    },
+    {
+        "id": "s4_k5_coupled_s0",
+        "source": "track_a",
+        "s1_file": "stage1_s4_k5_coh60_s0.pt",
+        "s2_file": "stage2_s4_k5_coupled_s0.pt",
+        "s1_metrics_file": "stage1_s4_k5_coh60_s0_results.json",
+        "s2_results_file": "stage2_s4_k5_coupled_s0_results.json",
+        "label": "Cholesky-OMP s=4 Coupled (K=5, 1.69× ★)",
+        "short": "OMP s=4 (K=5 ★)",
+        "color": "#10b981",
+        "description": "3 EMA + 2 s=4 OMP (54.2M): 95.3% S1, 16.83/1.82/13.57 3s greedy, 17.08/1.56/12.92 tail=0 (PPL 1039), 7.2 ms (1.69×)",
+    },
+    {
+        "id": "s4_k4_shared_s0",
+        "source": "track_a",
+        "s1_file": "stage1_s4_k4_coh60_s0.pt",
+        "s2_file": "stage2_s4_k4_shared_s0.pt",
+        "s1_metrics_file": "stage1_s4_k4_coh60_s0_results.json",
+        "s2_results_file": "stage2_s4_k4_shared_s0_results.json",
+        "label": "Cholesky-OMP s=4 Shared (K=4, 2.09×, 46.3M)",
+        "short": "OMP s=4 (K=4, 2.1×)",
+        "color": "#a855f7",
+        "description": "2 EMA + 2 s=4 OMP shared head (46.3M, 5.7M < EMA): 95.3% S1, 16.85/1.37/13.60 greedy (11.4% rep), 5.8 ms (2.09×)",
+    },
+    {
+        "id": "s8_k5_shared_s0",
+        "source": "track_a",
+        "s1_file": "stage1_s8_k5_coh60_s0.pt",
+        "s2_file": "stage2_s8_k5_shared_s0.pt",
+        "s1_metrics_file": "stage1_s8_k5_coh60_s0_results.json",
+        "s2_results_file": "stage2_s8_k5_shared_s0_results.json",
+        "label": "Cholesky-OMP s=8 Shared (K=5 Frontier, 48.2M)",
+        "short": "OMP s=8 (K=5)",
+        "color": "#f59e0b",
+        "description": "3 EMA + 2 s=8 OMP shared head (48.2M, 0.0% neg-α): 95.7% S1, 17.15/1.64/14.15 greedy, 17.43 R1 / 997 PPL tail=0",
     },
 ]
 
-# Phase 3 verified XSum comparison table (RESULT3.md Sections A & B, N=256 held-out test)
+# Verified Pareto + Cross-Domain Headroom Law table (RESULT3.md Sections A-E, awake AC-power MPS)
 PHASE3_XSUM_SUMMARY_TABLE = [
-    {"group": "Ref", "label": "Baseline EMA (K=9, 3-seed)", "k": 9, "params": "52.0M", "s1_acc": "90.84±0.09%", "tf_acc": "—", "g_rouge": "11.52 / 1.60 / 9.71", "g_rep": "36.8%", "s_rouge": "13.51 / 1.28 / 10.65", "s_rep": "20.9%", "ncm_ms": "26.6 (1.00×)", "highlight": False},
-    {"group": "B", "label": "B1 Spherical EMA (cos, all 9)", "k": 9, "params": "52.0M", "s1_acc": "90.40%", "tf_acc": "60.46%", "g_rouge": "11.44 / 1.79 / 9.61", "g_rep": "35.9%", "s_rouge": "12.65 / 0.98 / 10.00", "s_rep": "18.8%", "ncm_ms": "—", "highlight": False},
-    {"group": "B", "label": "B2 Grad-1NN (L6–8 Euclidean)", "k": 9, "params": "52.0M", "s1_acc": "83.12%", "tf_acc": "59.58%", "g_rouge": "9.54 / 1.53 / 8.44", "g_rep": "53.6%", "s_rouge": "11.58 / 1.23 / 9.58", "s_rep": "25.7%", "ncm_ms": "—", "highlight": False},
-    {"group": "B", "label": "B3 Tapered-V + Root-Sparing EMA", "k": 9, "params": "~52M", "s1_acc": "91.33%", "tf_acc": "52.04%", "g_rouge": "12.08 / 1.50 / 10.20", "g_rep": "36.3%", "s_rouge": "13.88 / 1.41 / 10.98", "s_rep": "19.9%", "ncm_ms": "—", "highlight": False},
-    {"group": "B", "label": "B4 Gain-Shape EMA (cos + α)", "k": 9, "params": "52.0M", "s1_acc": "91.58%", "tf_acc": "60.56%", "g_rouge": "10.35 / 1.57 / 8.85", "g_rep": "41.3%", "s_rouge": "12.88 / 1.11 / 10.02", "s_rep": "25.2%", "ncm_ms": "—", "highlight": False},
-    {"group": "B", "label": "B5 Grad+Cos 1NN (99% util, EB collapse)", "k": 9, "params": "52.0M", "s1_acc": "88.72%", "tf_acc": "42.18%", "g_rouge": "7.84 / 1.27 / 7.12", "g_rep": "60.2%", "s_rouge": "10.99 / 1.17 / 8.94", "s_rep": "30.9%", "ncm_ms": "—", "highlight": False},
-    {"group": "B", "label": "B6 Tapered-V + s=1 OMP (L6–8)", "k": 9, "params": "~52M", "s1_acc": "—", "tf_acc": "50.80%", "g_rouge": "14.31 / 1.45 / 11.78", "g_rep": "9.0%", "s_rouge": "13.07 / 1.06 / 10.35", "s_rep": "4.6%", "ncm_ms": "—", "highlight": False},
-    {"group": "Ref", "label": "Hybrid Signed s=1 (K=9, 3-seed)", "k": 9, "params": "52.0M", "s1_acc": "92.98±0.14%", "tf_acc": "48.17%", "g_rouge": "13.85 / 1.42 / 11.28", "g_rep": "22.3%", "s_rouge": "14.04 / 1.12 / 11.00", "s_rep": "9.3%", "ncm_ms": "25.0 (1.07×)", "highlight": False},
-    {"group": "A", "label": "A1 Cholesky-OMP s=2 (K=9, indep.)", "k": 9, "params": "54.4M", "s1_acc": "94.77%", "tf_acc": "37.72%", "g_rouge": "14.56 / 1.39 / 12.07", "g_rep": "13.6%", "s_rouge": "14.21 / 0.73 / 10.91", "s_rep": "5.2%", "ncm_ms": "24.0 (1.11×)", "highlight": False},
-    {"group": "A", "label": "A1 Cholesky-OMP s=2 (K=9, coupled)", "k": 9, "params": "56.1M", "s1_acc": "94.77%", "tf_acc": "38.73%", "g_rouge": "15.48 / 1.34 / 12.50", "g_rep": "14.4%", "s_rouge": "14.58 / 0.73 / 10.90", "s_rep": "5.9%", "ncm_ms": "25.2 (1.06×)", "highlight": False},
-    {"group": "A", "label": "A2 Pure EMA Depth-Cut Control (K=6)", "k": 6, "params": "47.5M", "s1_acc": "88.46%", "tf_acc": "60.04%", "g_rouge": "10.77 / 1.34 / 9.08", "g_rep": "42.0%", "s_rouge": "12.38 / 1.22 / 9.99", "s_rep": "23.9%", "ncm_ms": "17.8 (1.49×)", "highlight": False},
-    {"group": "A", "label": "A2/A3 Cholesky-OMP s=2 (K=6, coupled, 3-seed ★)", "k": 6, "params": "51.5M", "s1_acc": "94.53±0.03%", "tf_acc": "47.22%", "g_rouge": "15.90 / 1.48 / 12.77", "g_rep": "12.7%", "s_rouge": "14.52 / 0.80 / 11.31", "s_rep": "5.0%", "ncm_ms": "16.3 (1.63×)", "highlight": True},
-    {"group": "CNN", "label": "CNN/DM Baseline EMA (K=9, L=64)", "k": 9, "params": "52.0M", "s1_acc": "92.41%", "tf_acc": "50.94%", "g_rouge": "8.80 / 0.51 / 6.95", "g_rep": "39.8%", "s_rouge": "12.11 / 0.48 / 8.58", "s_rep": "20.1%", "ncm_ms": "—", "highlight": False},
-    {"group": "CNN", "label": "CNN/DM Hybrid s=1 (K=9, L=64)", "k": 9, "params": "52.0M", "s1_acc": "94.83%", "tf_acc": "38.13%", "g_rouge": "11.82 / 0.51 / 8.98", "g_rep": "25.7%", "s_rouge": "13.61 / 0.41 / 9.17", "s_rep": "9.4%", "ncm_ms": "—", "highlight": False},
-    {"group": "CNN", "label": "CNN/DM A3 Cholesky-OMP s=2 (K=6, L=64 ★)", "k": 6, "params": "51.5M", "s1_acc": "96.30%", "tf_acc": "38.36%", "g_rouge": "15.21 / 0.79 / 11.01", "g_rep": "14.6%", "s_rouge": "14.78 / 0.50 / 10.00", "s_rep": "4.9%", "ncm_ms": "—", "highlight": True},
+    {"group": "XSum", "label": "Baseline EMA (K=9, 3-seed)", "k": 9, "params": "52.0M", "s1_acc": "90.84%", "g_rouge": "11.52 / 1.60 / 9.71", "g_rep": "36.8%", "s_rouge": "13.51 / 1.28 / 10.65", "tail_rouge": "—", "ppl": "487 / 1251", "ncm_ms": "12.2 (1.00×)", "highlight": False},
+    {"group": "XSum", "label": "Tapered-V EMA (root-sparing, B3)", "k": 9, "params": "~52M", "s1_acc": "91.33%", "g_rouge": "12.08 / 1.50 / 10.20", "g_rep": "36.3%", "s_rouge": "13.88 / 1.41 / 10.98", "tail_rouge": "—", "ppl": "—", "ncm_ms": "—", "highlight": False},
+    {"group": "XSum", "label": "Hybrid Signed s=1 (K=9, 3-seed)", "k": 9, "params": "52.0M", "s1_acc": "92.98%", "g_rouge": "13.85 / 1.42 / 11.28", "g_rep": "22.3%", "s_rouge": "14.04 / 1.12 / 11.00", "tail_rouge": "—", "ppl": "863 / 1910", "ncm_ms": "12.0 (1.02×)", "highlight": False},
+    {"group": "XSum", "label": "Pure EMA Depth-Cut Control (K=6)", "k": 6, "params": "47.5M", "s1_acc": "88.46%", "g_rouge": "10.77 / 1.34 / 9.08", "g_rep": "42.0%", "s_rouge": "12.38 / 1.22 / 9.99", "tail_rouge": "—", "ppl": "685 / 1225", "ncm_ms": "8.2 (1.49×)", "highlight": False},
+    {"group": "XSum", "label": "Cholesky-OMP s=2 Coupled (K=6, 3-seed)", "k": 6, "params": "51.5M", "s1_acc": "94.53%", "g_rouge": "15.90 / 1.48 / 12.77", "g_rep": "12.7%", "s_rouge": "14.52 / 0.80 / 11.31", "tail_rouge": "14.91 / 0.95 / 11.30", "ppl": "956 / 1762*", "ncm_ms": "8.4 (1.45×)", "highlight": False},
+    {"group": "XSum", "label": "Cholesky-OMP s=4 Coupled (K=5, 3-seed ★)", "k": 5, "params": "54.2M", "s1_acc": "95.31%", "g_rouge": "16.83 / 1.82 / 13.57", "g_rep": "12.8%", "s_rouge": "15.77 / 0.82 / 12.03", "tail_rouge": "17.08 / 1.56 / 12.92", "ppl": "597 / 1039*", "ncm_ms": "7.2 (1.69×)", "highlight": True},
+    {"group": "XSum", "label": "Cholesky-OMP s=4 Shared (K=5, 47.8M)", "k": 5, "params": "47.8M", "s1_acc": "95.33%", "g_rouge": "16.49 / 1.66 / 13.55", "g_rep": "13.3%", "s_rouge": "15.65 / 0.84 / 12.27", "tail_rouge": "17.01 / 1.18 / 13.13", "ppl": "560 / 1028*", "ncm_ms": "7.2 (1.71×)", "highlight": False},
+    {"group": "XSum", "label": "Cholesky-OMP s=8 Shared (K=5 Frontier)", "k": 5, "params": "48.2M", "s1_acc": "95.70%", "g_rouge": "17.15 / 1.64 / 14.15", "g_rep": "16.4%", "s_rouge": "16.05 / 0.85 / 12.56", "tail_rouge": "17.43 / 1.07 / 13.82", "ppl": "620 / 997*", "ncm_ms": "—", "highlight": True},
+    {"group": "XSum", "label": "Cholesky-OMP s=4 Shared (K=4, 2.09×)", "k": 4, "params": "46.3M", "s1_acc": "95.33%", "g_rouge": "16.85 / 1.37 / 13.60", "g_rep": "11.4%", "s_rouge": "15.21 / 0.68 / 11.45", "tail_rouge": "16.07 / 1.04 / 12.38", "ppl": "771 / 1339*", "ncm_ms": "5.8 (2.09×)", "highlight": False},
+    {"group": "CNN/DM", "label": "CNN/DM Baseline EMA (K=9, L=64)", "k": 9, "params": "52.0M", "s1_acc": "92.41%", "g_rouge": "8.80 / 0.51 / 6.95", "g_rep": "39.8%", "s_rouge": "12.11 / 0.48 / 8.58", "tail_rouge": "—", "ppl": "269 / 1131", "ncm_ms": "—", "highlight": False},
+    {"group": "CNN/DM", "label": "CNN/DM OMP s=2 Coupled (K=6, 3+3)", "k": 6, "params": "51.5M", "s1_acc": "96.30%", "g_rouge": "15.21 / 0.79 / 11.01", "g_rep": "14.6%", "s_rouge": "14.78 / 0.50 / 10.00", "tail_rouge": "15.13 / 0.53 / 10.25", "ppl": "413 / 1017*", "ncm_ms": "—", "highlight": False},
+    {"group": "CNN/DM", "label": "CNN/DM OMP s=4 Coupled (K=5, 3+2 ★)", "k": 5, "params": "54.2M", "s1_acc": "97.05%", "g_rouge": "13.35 / 0.83 / 10.51", "g_rep": "13.7%", "s_rouge": "15.52 / 0.45 / 10.45", "tail_rouge": "15.96 / 0.80 / 11.13", "ppl": "348 / 665*", "ncm_ms": "—", "highlight": True},
+    {"group": "CNN/DM", "label": "CNN/DM OMP s=4 Coupled (K=6, 4+2 ★)", "k": 6, "params": "55.7M", "s1_acc": "97.04%", "g_rouge": "15.19 / 0.74 / 11.25", "g_rep": "13.2%", "s_rouge": "15.93 / 0.47 / 10.88", "tail_rouge": "15.19 / 0.50 / 10.71", "ppl": "422 / 724*", "ncm_ms": "—", "highlight": True},
+    {"group": "WMT14 50k", "label": "WMT14 50k+Qwen3 EMA (K=9, N=3003)", "k": 9, "params": "52.0M", "s1_acc": "80.09%", "g_rouge": "chrF++ 13.04 (BLEU 0.19)", "g_rep": "32.6%", "s_rouge": "chrF++ 14.21", "tail_rouge": "—", "ppl": "TF MSE 0.436", "ncm_ms": "14.7 E2E", "highlight": False},
+    {"group": "WMT14 50k", "label": "WMT14 50k+Qwen3 OMP s=4 (K=5 ★)", "k": 5, "params": "54.3M", "s1_acc": "86.70%", "g_rouge": "chrF++ 14.30 (BLEU 0.15)", "g_rep": "5.9%", "s_rouge": "chrF++ 15.20", "tail_rouge": "chrF++ 15.15 (BLEU 0.19)", "ppl": "TF MSE 0.198", "ncm_ms": "12.6 E2E", "highlight": True},
+    {"group": "Code 50k", "label": "Python CodeSearchNet EMA (K=9, N=1000)", "k": 9, "params": "52.0M", "s1_acc": "96.55%", "g_rouge": "BLEU 9.82 (def 93.3%)", "g_rep": "18.4%", "s_rouge": "BLEU 9.67", "tail_rouge": "—", "ppl": "TF MSE 0.432", "ncm_ms": "16.4 E2E", "highlight": False},
+    {"group": "Code 50k", "label": "Python CodeSearchNet OMP s=2 (K=6 ★)", "k": 6, "params": "51.5M", "s1_acc": "97.71%", "g_rouge": "BLEU 10.84 (def 98.5%)", "g_rep": "4.9%", "s_rouge": "BLEU 9.93", "tail_rouge": "—", "ppl": "TF MSE 0.230", "ncm_ms": "13.5 E2E", "highlight": True},
+    {"group": "Code 50k", "label": "Python CodeSearchNet OMP s=4 (K=5)", "k": 5, "params": "54.3M", "s1_acc": "97.99%", "g_rouge": "BLEU 6.97 (over-compressed)", "g_rep": "8.4%", "s_rouge": "BLEU 7.59", "tail_rouge": "BLEU 7.60", "ppl": "TF MSE 0.154", "ncm_ms": "—", "highlight": False},
+]
+
+PARETO_FRONTIER_POINTS = [
+    {"id": "ema_k9", "label": "EMA K=9 (52.0M)", "k": 9, "s": 1, "ms": 12.21, "r1": 11.52, "r2": 1.60, "rep": 36.8, "params": 52.0, "color": "#64748b", "group": "ema"},
+    {"id": "ema_k6", "label": "EMA K=6 (47.5M)", "k": 6, "s": 1, "ms": 8.22, "r1": 10.77, "r2": 1.34, "rep": 42.0, "params": 47.5, "color": "#94a3b8", "group": "ema"},
+    {"id": "s1_k9", "label": "s=1 K=9 (52.0M)", "k": 9, "s": 1, "ms": 12.00, "r1": 13.85, "r2": 1.42, "rep": 22.3, "params": 52.0, "color": "#3b82f6", "group": "omp"},
+    {"id": "s2_k9", "label": "s=2 K=9 (56.1M)", "k": 9, "s": 2, "ms": 12.48, "r1": 15.48, "r2": 1.34, "rep": 14.4, "params": 56.1, "color": "#06b6d4", "group": "omp"},
+    {"id": "s2_k6", "label": "s=2 K=6 (51.5M)", "k": 6, "s": 2, "ms": 8.40, "r1": 15.90, "r2": 1.48, "rep": 12.7, "params": 51.5, "color": "#14b8a6", "group": "omp"},
+    {"id": "s4_k6", "label": "s=4 K=6 (59.8M)", "k": 6, "s": 4, "ms": 8.65, "r1": 17.20, "r2": 1.26, "rep": 13.6, "params": 59.8, "color": "#f59e0b", "group": "omp"},
+    {"id": "s4_k5", "label": "s=4 K=5 coupled ★ (54.2M)", "k": 5, "s": 4, "ms": 7.21, "r1": 16.83, "r2": 1.82, "rep": 12.8, "params": 54.2, "color": "#10b981", "group": "star"},
+    {"id": "s4_k5_sh", "label": "s=4 K=5 shared (47.8M)", "k": 5, "s": 4, "ms": 7.16, "r1": 16.49, "r2": 1.66, "rep": 13.3, "params": 47.8, "color": "#34d399", "group": "omp"},
+    {"id": "s4_k4", "label": "s=4 K=4 coupled (52.7M, 2.1×)", "k": 4, "s": 4, "ms": 5.82, "r1": 17.07, "r2": 1.30, "rep": 9.8, "params": 52.7, "color": "#a855f7", "group": "omp"},
+    {"id": "s4_k4_sh", "label": "s=4 K=4 shared (46.3M, 2.1×)", "k": 4, "s": 4, "ms": 5.83, "r1": 16.85, "r2": 1.37, "rep": 11.4, "params": 46.3, "color": "#c084fc", "group": "omp"},
 ]
 
 TS_LARGE_VARIANT_SPECS = [
@@ -1121,6 +1150,7 @@ class XSumRuntime:
             "variants": self.active_specs if self.active_specs else XSUM_VARIANT_SPECS,
             "benchmarks": self.benchmarks,
             "phase3_table": PHASE3_XSUM_SUMMARY_TABLE,
+            "pareto_points": PARETO_FRONTIER_POINTS,
             "presets": self.presets,
         }
 
@@ -1131,6 +1161,85 @@ class XSumRuntime:
             ids = ids + [XSUM_PAD_ID] * (XSUM_PREFIX_LEN - n_tok)
         return torch.tensor([ids], dtype=torch.long), n_tok
 
+    @staticmethod
+    def _pool_activation_grid(x_LD: torch.Tensor, n_bins: int = 24) -> list[list[float]]:
+        """Downsample a (L, D) activation tensor into (L, n_bins) normalized to [-1, 1]."""
+        xf = x_LD.detach().float().cpu()
+        L, D = xf.shape
+        bins = max(1, min(n_bins, D))
+        # Adaptive average pool across feature dimension D -> bins
+        pooled = F.adaptive_avg_pool1d(xf.unsqueeze(1), bins).squeeze(1)
+        scale = float(pooled.std().item())
+        if scale < 1e-6:
+            scale = 1.0
+        normed = torch.tanh(pooled / (1.8 * scale))
+        return [[round(float(v), 3) for v in row] for row in normed.tolist()]
+
+    @torch.no_grad()
+    def _trace_single_level_hidden_and_attn(
+        self,
+        gen: Any,
+        h_prefix: torch.Tensor,
+        x_level: torch.Tensor,
+        level_idx: int,
+        pad_mask: torch.Tensor,
+        n_doc_tokens: int,
+    ) -> tuple[torch.Tensor, list[float], torch.Tensor]:
+        """Run one Stage 2 level while recording per-layer norms and real cross-attention."""
+        P = gen.prefix_len
+        lv = gen.levels[level_idx]
+        lv_emb = gen.wle.weight[level_idx].view(1, 1, -1)
+        h_cur = gen.wte(x_level) + lv_emb
+        h = torch.cat([h_prefix, h_cur], dim=1)
+
+        mask = torch.zeros(1, 1, P + lv, P + lv, dtype=h.dtype, device=h.device)
+        mask[:, :, :P, P:] = float("-inf")
+        if pad_mask is not None:
+            mask = mask + gen._prefix_pad_bias(pad_mask, P + lv, mask.dtype, h.device)
+
+        cos = getattr(gen, f"rope_cos_gen_{level_idx}")
+        sin = getattr(gen, f"rope_sin_gen_{level_idx}")
+
+        layer_energies: list[float] = []
+        attn_accum: torch.Tensor | None = None
+        n_attn = 0
+        n_blocks = len(gen.blocks)
+        n_valid = max(1, min(int(n_doc_tokens), P))
+
+        for bi, blk in enumerate(gen.blocks):
+            if bi >= n_blocks - 2:
+                # Extract exact multi-head cross-attention from target queries -> BBC prefix keys
+                x_ln = blk.ln_1(h)
+                attn_mod = blk.attn
+                B, T, C = x_ln.shape
+                hd = C // attn_mod.n_head
+                q, k, _ = attn_mod.c_attn(x_ln).split(
+                    [attn_mod.n_embd, attn_mod._kv_dim, attn_mod._kv_dim], dim=2
+                )
+                q = q.view(B, T, attn_mod.n_head, hd).transpose(1, 2)
+                k = k.view(B, T, attn_mod.n_kv_head, hd).transpose(1, 2)
+                if attn_mod.n_kv_head != attn_mod.n_head:
+                    k = k.repeat_interleave(attn_mod.n_head // attn_mod.n_kv_head, dim=1)
+                if attn_mod.use_qk_norm:
+                    q = attn_mod.q_norm(q)
+                    k = attn_mod.k_norm(k)
+                q = apply_rotary_emb(q, cos[:T], sin[:T])
+                k = apply_rotary_emb(k, cos[:T], sin[:T])
+                scores = torch.matmul(
+                    q[:, :, P:, :].float(),
+                    k[:, :, :n_valid, :].float().transpose(-2, -1),
+                ) / math.sqrt(hd)
+                probs = F.softmax(scores, dim=-1).mean(dim=1)[0]  # (lv, n_valid)
+                attn_accum = probs if attn_accum is None else (attn_accum + probs)
+                n_attn += 1
+
+            h = blk(h, attn_mask=mask, rope_cos_sin=(cos, sin))
+            layer_energies.append(round(float(h[0, P:, :].float().norm(dim=-1).mean().item()), 3))
+
+        h_out = gen.ln_f(h)[:, P:, :]
+        cross_attn = (attn_accum / float(max(n_attn, 1))).detach().cpu()
+        return h_out, layer_energies, cross_attn
+
     @torch.no_grad()
     def _generate_track_a_stages(
         self,
@@ -1140,6 +1249,7 @@ class XSumRuntime:
         temperature: float,
         top_p: float,
         seed: int,
+        tail_temperature: float | None = None,
     ) -> list[torch.Tensor]:
         gen = entry["s2"]
         s1 = entry["s1"]
@@ -1165,6 +1275,7 @@ class XSumRuntime:
                     generator=g_cpu,
                     coherence_thresh=entry["coherence_thresh"],
                     clamp_nonneg=entry["clamp_nonneg"],
+                    tail_temperature=tail_temperature,
                 )
                 pred = (sup, alp)
             else:
@@ -1186,6 +1297,7 @@ class XSumRuntime:
         article: str,
         reference: str = "",
         temperature: float = 0.0,
+        tail_temperature: float | None = None,
         top_p: float = 0.9,
         seed: int = 42,
     ) -> dict[str, Any]:
@@ -1195,6 +1307,8 @@ class XSumRuntime:
             raise ValueError("Article text must not be empty.")
         t0 = time.perf_counter()
         temperature = float(max(0.0, min(temperature, 1.5)))
+        if tail_temperature is not None:
+            tail_temperature = float(max(0.0, min(tail_temperature, 1.5)))
         top_p = float(max(0.1, min(top_p, 1.0)))
         prefix_ids, n_doc_tokens = self._encode_article(article)
 
@@ -1206,7 +1320,13 @@ class XSumRuntime:
                 tv0 = time.perf_counter()
                 if entry["is_track_a"]:
                     stage_tensors = self._generate_track_a_stages(
-                        entry, prefix_ctx, pad_mask, temperature, top_p, int(seed)
+                        entry,
+                        prefix_ctx,
+                        pad_mask,
+                        temperature,
+                        top_p,
+                        int(seed),
+                        tail_temperature=tail_temperature,
                     )
                 else:
                     stage_tensors = generate_summaries_batch(
@@ -1257,9 +1377,332 @@ class XSumRuntime:
             "device": self.device_name,
             "n_doc_tokens": n_doc_tokens,
             "temperature": temperature,
+            "tail_temperature": tail_temperature,
             "top_p": top_p,
             "seed": int(seed),
             "variants": variants_out,
+        }
+
+    @torch.no_grad()
+    def xray(
+        self,
+        article: str,
+        reference: str = "",
+        variant: str = "s4_k5_coupled_s0",
+        temperature: float = 0.7,
+        tail_temperature: float | None = 0.0,
+        top_p: float = 0.9,
+        seed: int = 42,
+    ) -> dict[str, Any]:
+        """Full neural X-ray of a BBC article summarization pass for /live.
+
+        Captures real Stage 2 cross-attention over BBC tokens, intermediate hidden
+        layer activations (h_out), cumulative latent canvas (z_hat), per-token
+        multi-atom OMP decompositions (atoms, alphas, s x s Gram matrix, residual
+        decay), and a synchronized K=9 EMA baseline race trace.
+        """
+        if not self.available:
+            raise RuntimeError("XSum checkpoints are not loaded.")
+        if not article.strip():
+            raise ValueError("Article text must not be empty.")
+        if variant not in self.variants:
+            # Fall back to first available Track A variant if default missing
+            track_a_ids = [k for k, v in self.variants.items() if v["is_track_a"]]
+            if not track_a_ids:
+                raise ValueError(f"Unknown variant: {variant!r}")
+            variant = track_a_ids[0]
+
+        t0 = time.perf_counter()
+        temperature = float(max(0.0, min(temperature, 1.5)))
+        if tail_temperature is not None:
+            tail_temperature = float(max(0.0, min(tail_temperature, 1.5)))
+        top_p = float(max(0.1, min(top_p, 1.0)))
+
+        prefix_ids, n_doc_tokens = self._encode_article(article)
+        raw_doc_ids = prefix_ids[0, :n_doc_tokens].tolist()
+        doc_tokens = [{"i": i, "text": self.tok.decode([tid])} for i, tid in enumerate(raw_doc_ids)]
+
+        entry = self.variants[variant]
+        gen = entry["s2"]
+        s1 = entry["s1"]
+        use_amp = self.device.type in ("mps", "cuda")
+
+        with _MPS_LOCK:
+            t_gpt0 = time.perf_counter()
+            prefix_ctx, pad_mask = encode_xsum_prefix(self.gpt2, prefix_ids.long().to(self.device), self.device)
+            if self.device.type == "mps":
+                torch.mps.synchronize()
+            gpt2_ms = round((time.perf_counter() - t_gpt0) * 1000.0, 2)
+
+            # ---- Hero OMP model detailed trace ----
+            h_prefix = gen.ctx_ln(gen.ctx_proj(prefix_ctx))
+            g_cpu = torch.Generator(device=self.device if self.device.type != "mps" else "cpu")
+            g_cpu.manual_seed(int(seed))
+
+            z_hat = torch.zeros(1, XSUM_SUMMARY_LEN, s1.embed_dim, device=self.device)
+            cur_in = gen.l0_query.expand(1, -1, -1)
+            prev_tok_ids: list[int] | None = None
+            hero_steps: list[dict[str, Any]] = []
+            cum_ms = 0.0
+            final_tok_ids: list[int] = []
+
+            for li in range(len(gen.levels)):
+                kind = gen.level_kinds[li]
+                omp_info = None
+                ema_codes = None
+                raw_omp_tensors = None
+
+                # Time pure neural inference (apples-to-apples with K=9 EMA baseline)
+                ts0 = time.perf_counter()
+                with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=use_amp):
+                    h_out = gen.forward_single_level_hidden(h_prefix, cur_in, li, prefix_pad_mask=pad_mask)
+
+                if kind == "omp" and entry["is_track_a"]:
+                    D_norm = entry["dicts_norm"][li]
+                    sup, alp = gen.level_heads[li].sample_level(
+                        h_out,
+                        D_norm,
+                        temperature=temperature,
+                        top_p=top_p,
+                        generator=g_cpu,
+                        coherence_thresh=entry["coherence_thresh"],
+                        clamp_nonneg=entry["clamp_nonneg"],
+                        tail_temperature=tail_temperature,
+                    )
+                    pred = (sup, alp)
+                    raw_omp_tensors = (sup, alp, D_norm)
+                elif kind == "omp":
+                    logits, alpha_pred = gen.level_heads[li](h_out)
+                    idx = sample_xsum_logits(
+                        logits.cpu() if (temperature > 0.0 and self.device.type == "mps") else logits,
+                        temperature=temperature,
+                        top_p=top_p,
+                        generator=g_cpu,
+                    ).to(self.device)
+                    pred = (idx.unsqueeze(-1), alpha_pred.float().clamp_min(0.0))
+                else:
+                    logits = gen.level_heads[li](h_out)
+                    if temperature > 0.0 and self.device.type == "mps":
+                        pred = sample_xsum_logits(logits.cpu(), temperature=temperature, top_p=top_p, generator=g_cpu).to(self.device)
+                    else:
+                        pred = sample_xsum_logits(logits, temperature=temperature, top_p=top_p, generator=g_cpu)
+
+                z_prev = z_hat.clone()
+                z_hat, next_in = xsum_vq_step_z_hat(s1.vq, z_hat, li, pred)
+                tok_ids_t = s1.decoder(z_hat).argmax(dim=-1)[0].cpu().tolist()
+                if self.device.type == "mps":
+                    torch.mps.synchronize()
+                step_ms = round((time.perf_counter() - ts0) * 1000.0, 2)
+                cum_ms = round(cum_ms + step_ms, 2)
+
+                # Extract X-Ray telemetry outside the neural latency timer
+                with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=use_amp):
+                    _, layer_energies, cross_attn = self._trace_single_level_hidden_and_attn(
+                        gen, h_prefix, cur_in, li, pad_mask, n_doc_tokens
+                    )
+                z_delta = (z_hat - z_prev)[0].float().norm(dim=-1).cpu()
+                if kind == "ema":
+                    ema_codes = [int(x) for x in pred[0].detach().cpu().tolist()]
+                if raw_omp_tensors is not None:
+                    sup, alp, D_norm = raw_omp_tensors
+                    sup_cpu = sup[0].detach().cpu()
+                    alp_cpu = alp[0].detach().float().cpu()
+                    D_cpu = D_norm.detach().float().cpu()
+                    s_dim = int(sup_cpu.shape[-1])
+                    positions = []
+                    max_offdiag = 0.0
+                    neg_alpha_count = int((alp_cpu < 0).sum().item())
+                    for p in range(sup_cpu.shape[0]):
+                        a_ids = sup_cpu[p]
+                        a_vals = alp_cpu[p]
+                        vecs = D_cpu[a_ids]
+                        gram_m = torch.matmul(vecs, vecs.t()).abs()
+                        if s_dim > 1:
+                            off = gram_m.clone()
+                            off.fill_diagonal_(0.0)
+                            max_offdiag = max(max_offdiag, float(off.max().item()))
+                        weighted = vecs * a_vals.unsqueeze(-1)
+                        total_vec = weighted.sum(dim=0)
+                        total_norm = float(total_vec.norm().item()) + 1e-8
+                        cum_frac = []
+                        running = torch.zeros_like(total_vec)
+                        for slot_i in range(s_dim):
+                            running = running + weighted[slot_i]
+                            rem = float((total_vec - running).norm().item()) / total_norm
+                            cum_frac.append(round(max(0.0, min(1.0, 1.0 - rem)), 3))
+                        positions.append({
+                            "atoms": [int(x) for x in a_ids.tolist()],
+                            "alphas": [round(float(x), 3) for x in a_vals.tolist()],
+                            "gram": [[round(float(v), 3) for v in row] for row in gram_m.tolist()],
+                            "cum_fit": cum_frac,
+                        })
+                    omp_info = {
+                        "sparsity": s_dim,
+                        "mean_alpha_per_slot": [round(float(v), 3) for v in alp_cpu.mean(dim=0).tolist()],
+                        "max_gram_offdiag": round(max_offdiag, 3),
+                        "neg_alpha_count": neg_alpha_count,
+                        "positions": positions,
+                    }
+
+                # Decode individual tokens cleanly up to EOS/PAD
+                tok_texts = []
+                stopped = False
+                for tid in tok_ids_t:
+                    if tid in (XSUM_EOS_ID, XSUM_PAD_ID):
+                        stopped = True
+                    tok_texts.append("" if stopped else self.tok.decode([tid]))
+                changed = [
+                    True if prev_tok_ids is None else (tok_ids_t[i] != prev_tok_ids[i])
+                    for i in range(len(tok_ids_t))
+                ]
+                prev_tok_ids = tok_ids_t
+                final_tok_ids = tok_ids_t
+
+                # Aggregate BBC cross-attention across this level's queries (normalized 0..1)
+                level_doc_attn = cross_attn.mean(dim=0)  # (n_doc_tokens,)
+                a_max = float(level_doc_attn.max().item()) + 1e-8
+                doc_attn_norm = [round(float(v) / a_max, 3) for v in level_doc_attn.tolist()]
+
+                # Per-summary-token top-12 BBC cross-attention for interactive word hover on final level
+                token_doc_attn = None
+                if li == len(gen.levels) - 1:
+                    k_top = min(14, cross_attn.shape[1])
+                    top_vals, top_idx = torch.topk(cross_attn, k=k_top, dim=-1)
+                    token_doc_attn = []
+                    for p in range(cross_attn.shape[0]):
+                        row_max = float(top_vals[p, 0].item()) + 1e-8
+                        token_doc_attn.append([
+                            [int(top_idx[p, j].item()), round(float(top_vals[p, j].item()) / row_max, 3)]
+                            for j in range(k_top)
+                        ])
+
+                hero_steps.append({
+                    "level_idx": li,
+                    "L_k": int(gen.levels[li]),
+                    "kind": kind,
+                    "elapsed_ms": step_ms,
+                    "cum_ms": cum_ms,
+                    "text": decode_summary_ids(self.tok, tok_ids_t),
+                    "token_texts": tok_texts,
+                    "changed_positions": changed,
+                    "doc_attn": doc_attn_norm,
+                    "token_doc_attn": token_doc_attn,
+                    "layer_energies": layer_energies,
+                    "h_grid": self._pool_activation_grid(h_out[0], n_bins=24),
+                    "z_grid": self._pool_activation_grid(z_hat[0], n_bins=24),
+                    "z_delta_norms": [round(float(v), 3) for v in z_delta.tolist()],
+                    "ema_codes": ema_codes,
+                    "omp": omp_info,
+                })
+                if next_in is not None:
+                    cur_in = next_in
+
+            hero_final_text = hero_steps[-1]["text"]
+            hero_health = xsum_text_health([hero_final_text])
+            hero_rouge = None
+            if reference.strip():
+                sc = self.scorer.score(reference.strip(), hero_final_text)
+                hero_rouge = {
+                    "rouge1": round(sc["rouge1"].fmeasure * 100.0, 2),
+                    "rouge2": round(sc["rouge2"].fmeasure * 100.0, 2),
+                    "rougeL": round(sc["rougeL"].fmeasure * 100.0, 2),
+                }
+            final_tokens = []
+            stopped = False
+            for pos_i, tid in enumerate(final_tok_ids):
+                if tid in (XSUM_EOS_ID, XSUM_PAD_ID):
+                    stopped = True
+                final_tokens.append({
+                    "pos": pos_i,
+                    "id": int(tid),
+                    "text": "" if stopped else self.tok.decode([tid]),
+                    "is_pad": stopped,
+                })
+
+            # ---- Synchronized K=9 EMA Baseline Race ----
+            baseline_out = None
+            if "baseline" in self.variants:
+                b_entry = self.variants["baseline"]
+                b_gen = b_entry["s2"]
+                b_s1 = b_entry["s1"]
+                b_h_prefix = b_gen.ctx_ln(b_gen.ctx_proj(prefix_ctx))
+                b_rng = torch.Generator(device=self.device if self.device.type != "mps" else "cpu")
+                b_rng.manual_seed(int(seed))
+                b_z = torch.zeros(1, XSUM_SUMMARY_LEN, b_s1.embed_dim, device=self.device)
+                b_in = b_gen.l0_query.expand(1, -1, -1)
+                b_steps = []
+                b_cum = 0.0
+                for bli in range(len(b_gen.levels)):
+                    bt0 = time.perf_counter()
+                    with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=use_amp):
+                        b_logits = b_gen.forward_single_level(b_h_prefix, b_in, bli, prefix_pad_mask=pad_mask)
+                    if temperature > 0.0 and self.device.type == "mps":
+                        b_pred = sample_xsum_logits(b_logits.cpu(), temperature=temperature, top_p=top_p, generator=b_rng).to(self.device)
+                    else:
+                        b_pred = sample_xsum_logits(b_logits, temperature=temperature, top_p=top_p, generator=b_rng)
+                    b_z_prev = b_z.clone()
+                    b_z, b_next = xsum_vq_step_z_hat(b_s1.vq, b_z, bli, b_pred)
+                    b_ids = b_s1.decoder(b_z).argmax(dim=-1)[0].cpu().tolist()
+                    if self.device.type == "mps":
+                        torch.mps.synchronize()
+                    b_ms = round((time.perf_counter() - bt0) * 1000.0, 2)
+                    b_cum = round(b_cum + b_ms, 2)
+                    b_steps.append({
+                        "level_idx": bli,
+                        "L_k": int(b_gen.levels[bli]),
+                        "elapsed_ms": b_ms,
+                        "cum_ms": b_cum,
+                        "text": decode_summary_ids(self.tok, b_ids),
+                        "z_delta_mean": round(float((b_z - b_z_prev)[0].float().norm(dim=-1).mean().item()), 3),
+                    })
+                    if b_next is not None:
+                        b_in = b_next
+                b_text = b_steps[-1]["text"]
+                b_rouge = None
+                if reference.strip():
+                    bsc = self.scorer.score(reference.strip(), b_text)
+                    b_rouge = {
+                        "rouge1": round(bsc["rouge1"].fmeasure * 100.0, 2),
+                        "rouge2": round(bsc["rouge2"].fmeasure * 100.0, 2),
+                        "rougeL": round(bsc["rougeL"].fmeasure * 100.0, 2),
+                    }
+                baseline_out = {
+                    "id": "baseline",
+                    "label": b_entry["spec"]["label"],
+                    "levels": b_entry["levels"],
+                    "total_ms": b_cum,
+                    "summary": b_text,
+                    "rouge": b_rouge,
+                    "health": xsum_text_health([b_text]),
+                    "steps": b_steps,
+                }
+
+        return {
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "gpt2_ms": gpt2_ms,
+            "device": self.device_name,
+            "temperature": temperature,
+            "tail_temperature": tail_temperature,
+            "top_p": top_p,
+            "seed": int(seed),
+            "n_doc_tokens": n_doc_tokens,
+            "doc_tokens": doc_tokens,
+            "hero": {
+                "id": entry["spec"]["id"],
+                "label": entry["spec"]["label"],
+                "short": entry["spec"]["short"],
+                "color": entry["spec"]["color"],
+                "levels": entry["levels"],
+                "level_kinds": entry["level_kinds"],
+                "sparsity": entry["sparsity"],
+                "total_ms": cum_ms,
+                "summary": hero_final_text,
+                "rouge": hero_rouge,
+                "health": hero_health,
+                "final_tokens": final_tokens,
+                "steps": hero_steps,
+            },
+            "baseline": baseline_out,
         }
 
 
