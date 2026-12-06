@@ -2487,6 +2487,96 @@ class WMT14Runtime:
                 "german": "Doch die Mehrheit im Repräsentantenhaus verhinderte den Vorstoß und reagierte damit auf die Bedenken von Abgeordneten aus ländlichen Gebieten.",
                 "english": "But the House leadership killed the proposal, acting on concerns of rural lawmakers.",
             },
+            {
+                "idx": 2,
+                "title": "newstest2014 #2: Zwei Anlagen so nah beieinander: Absicht oder Schildbürgerstreich?",
+                "german": "Zwei Anlagen so nah beieinander: Absicht oder Schildbürgerstreich?",
+                "english": "Two sets of lights so close to one another: intentional or just a silly error?",
+            },
+            {
+                "idx": 18,
+                "title": "newstest2014 #18: Arnold erklärte die Technik der neuen Anlage...",
+                "german": "Arnold erklärte die Technik der neuen Anlage: Diese ist mit zwei Radarsensoren ausgestattet.",
+                "english": "Arnold explained the technology used by the new system: It is fitted with two radar sensors.",
+            },
+            {
+                "idx": 33,
+                "title": "newstest2014 #33: Vor allem die Schauspielerinnen kommen bei den...",
+                "german": "Vor allem die Schauspielerinnen kommen bei den mitunter etwas fragwürdigen szenischen Umsetzungen dran.",
+                "english": "In particular, the actresses play a major role in the sometimes rather dubious staging.",
+            },
+            {
+                "idx": 45,
+                "title": "newstest2014 #45: Die amerikanische Bürgerrechtsvereinigung (ACLU)...",
+                "german": "Die amerikanische Bürgerrechtsvereinigung (ACLU) ist ebenfalls zutiefst besorgt und äußert eine Reihe von Datenschutzbedenken.",
+                "english": "The American Civil Liberties Union is deeply concerned, too, raising a variety of privacy issues.",
+            },
+            {
+                "idx": 110,
+                "title": "newstest2014 #110: Zwei Atemschutzträger der Wehr machten sich...",
+                "german": "Zwei Atemschutzträger der Wehr machten sich nach der ersten Überprüfung der Sachlage durch Hans Kammerer bereit, das Gebäude zu betreten.",
+                "english": "Two fire fighters equipped with respiratory gear prepared to enter the building following the initial inspection of the situation by Hans Kammerer.",
+            },
+            {
+                "idx": 158,
+                "title": "newstest2014 #158: Ein wichtiges Wort bei der historischen Schulmauersanierung...",
+                "german": "Ein wichtiges Wort bei der historischen Schulmauersanierung, die sogar schon für Filmaufnahmen benutzt wurde, wird das Landesdenkmalamt mitsprechen.",
+                "english": "The Regional Memorial Authority will have a major say in the historic school wall renovation, which has even been used for filming.",
+            },
+            {
+                "idx": 180,
+                "title": "newstest2014 #180: Auf mexikanischer Seite liegt der Zugang in einem Gebäude...",
+                "german": "Auf mexikanischer Seite liegt der Zugang in einem Gebäude, das 80 Meter von der Grenze entfernt ist.",
+                "english": "On the Mexican side, the entrance is located in a building located 80 metres from the border.",
+            },
+            {
+                "idx": 240,
+                "title": "newstest2014 #240: Die Untersuchung kam zu dem Ergebnis, dass nicht auszuschließen...",
+                "german": "Die Untersuchung kam zu dem Ergebnis, dass nicht auszuschließen sei, dass die Neigungsverhältnisse der Straße dazu führen könnten, dass längere Fahrzeuge aufsitzen.",
+                "english": "The investigation came to the conclusion that it could not be ruled out that the inclination of the road could result in longer vehicles becoming stuck.",
+            },
+            {
+                "idx": 420,
+                "title": "newstest2014 #420: Das geschieht während des gesamten Flugprogramms.",
+                "german": "Das geschieht während des gesamten Flugprogramms.",
+                "english": "That will happen all through the flight program.",
+            },
+            {
+                "idx": 500,
+                "title": "newstest2014 #500: Anwälte müssen die höchsten Standards an Integrität...",
+                "german": "Anwälte müssen die höchsten Standards an Integrität aufrechterhalten und in der Öffentlichkeit für Vertrauen und Zuversicht sorgen.",
+                "english": "Solicitors should uphold the highest standards of integrity and should instil trust and confidence in the public.",
+            },
+            {
+                "idx": 610,
+                "title": "newstest2014 #610: Helfer können Eltern, Großeltern, Freunde, Vereine...",
+                "german": "Helfer können Eltern, Großeltern, Freunde, Vereine und natürlich die Erzieher und Kinder selbst sein.",
+                "english": "Helpers can include parents, grandparents, friends, organisations and, of course, the teachers and children themselves.",
+            },
+            {
+                "idx": 720,
+                "title": "newstest2014 #720: Vegane Ernährung erfordert pflanzliche Alternativen...",
+                "german": "Vegane Ernährung erfordert pflanzliche Alternativen zu Eiern, Milch und Milchprodukten.",
+                "english": "Vegan nutrition promotes vegetable alternatives to eggs, milk and dairy products.",
+            },
+            {
+                "idx": 1200,
+                "title": "newstest2014 #1200: „So funktioniert das nicht“, sagt Hasso Plattner...",
+                "german": "„So funktioniert das nicht“, sagt Hasso Plattner, Vorsitzender des deutschen Softwareherstellers SAP.",
+                "english": '"That\'s not the way," Hasso Plattner, chairman of German business software company SAP, says.',
+            },
+            {
+                "idx": 1350,
+                "title": "newstest2014 #1350: Das ist kein Kampf, zu dem man kleine Kinder...",
+                "german": "Das ist kein Kampf, zu dem man kleine Kinder zu diesem Zeitpunkt zwingen sollte.",
+                "english": "That is not a battle young children should have to take up at this point.",
+            },
+            {
+                "idx": 1500,
+                "title": "newstest2014 #1500: Auf der Strecke kann die Mail über etliche andere Server...",
+                "german": "Auf der Strecke kann die Mail über etliche andere Server im Internet laufen.",
+                "english": "En route, the mail can pass through any number of other servers on the Internet.",
+            },
         ]
         presets = list(curated)
         seen_idx = {p["idx"] for p in curated}
