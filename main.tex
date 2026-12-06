@@ -87,24 +87,24 @@ Putting $s$ atoms inside one level differs from adding $s{-}1$ extra 1-NN residu
     \item \textbf{Same resolution and shared dictionary:} Extra NCM levels split the residual across separate temporal resolutions and separate codebooks, which can dilute the fine-level signal. Inside an $s$-atom OMP level, all $s$ atoms act at the same sequence resolution from one coherence-bounded dictionary, working together to represent fine local detail.
 \end{enumerate}
 
-\paragraph{Overview of the final Sparse-NCM recipe.} We will investigate each individual step in Sections~\ref{sec:fix}--\ref{sec:multi}. Figure~\ref{fig:arch} and Table~\ref{tab:recipe} summarize the winning approach upfront.
+\paragraph{Overview of the final Sparse-NCM pipeline.} We will investigate each individual step in Sections~\ref{sec:fix}--\ref{sec:multi}. Figure~\ref{fig:arch} and Table~\ref{tab:pipeline} summarize the winning approach upfront.
 
 \begin{figure}[t]
 \centering
 \includegraphics[width=\textwidth]{figure0_arch.png}
-\caption{\textbf{Overview of the Sparse-NCM architecture.} \textbf{(a)} A 5-pass hybrid hierarchy pairs three coarse EMA 1-NN anchor levels (L0--L2) with two fine $4$-atom Cholesky-OMP levels (L3--L4), cutting sequential Transformer passes by $44\%$ vs.\ $K{=}9$ EMA. \textbf{(b)} Inside each fine OMP level, a lightweight coupled micro-head predicts slots $1 \dots s$ and their weights $\alpha_{1..s}$ from a single Transformer hidden state $h$, capping dictionary coherence at $\tau \le 0.60$ and keeping tail slots deterministic during stochastic sampling.}
+\caption{\textbf{Sparse-NCM architecture.} Dashed borders mark single-code or greedy steps; double borders mark multi-atom OMP blocks; shaded boxes mark shared backbone, regression, and I/O modules. All $s$ slots in panel~\textbf{(b)} share one Transformer pass, while Table~\ref{tab:pipeline} lists the training and decoding fixes applied to this pipeline.}
 \label{fig:arch}
 \end{figure}
 
 \begin{table}[t]
 \centering
-\caption{Summary of the six ingredients in our final Sparse-NCM recipe, what failure each solves, and where it is isolated.}
-\label{tab:recipe}
+\caption{Summary of the six techniques in our final Sparse-NCM pipeline, what failure each solves, and where it is isolated.}
+\label{tab:pipeline}
 \scriptsize
 \setlength{\tabcolsep}{3pt}
 \begin{tabular}{lllc}
 \toprule
-Ingredient & Where & Failure / Trade-Off Solved & Section \\
+Technique & Where & Failure / Trade-Off Solved & Section \\
 \midrule
 Signed correlation ($\langle u, d\rangle$) & Stage~1 OMP & Stops $2$--$6\times$ sign-flip instability under noise & \ref{sec:fix} \\
 Coarse EMA + fine OMP hybrid & Hierarchy & Keeps global outline stable; avoids rollout drift & \ref{sec:fix}, \ref{sec:ema-ablations} \\
@@ -265,7 +265,7 @@ A simpler structural change works well. Keeping the $8$ coarsest levels on EMA a
 With parity secured on small TinyStories, we test whether stabilized sparse coding actually \emph{outperforms} EMA at larger scale ($23$--$52$M parameters, $d{=}256$, $V{=}2048$, $\sim\!200$k documents) across four benchmarks designed to separate vocabulary saturation from prefix conditioning:
 \begin{itemize}
     \item \textbf{Conditional XSum (3 seeds)}~\cite{narayan2018xsum}: 204k BBC news articles (50k GPT-2 BPE vocabulary, $K{=}9$, target length $L{=}48$), $33.8$M Stage~1 + $18.1$M Stage~2 conditioned on frozen GPT-2 (124M) article states, evaluated on 256 test articles with ROUGE across seeds 0--2.
-    \item \textbf{Conditional CNN/DailyMail}~\cite{see2017get}: 191k news articles (50k vocabulary, $K{=}9$, $L{=}64$ multi-sentence highlights) using the same frozen-GPT-2 recipe, evaluated on 256 test articles.
+    \item \textbf{Conditional CNN/DailyMail}~\cite{see2017get}: 191k news articles (50k vocabulary, $K{=}9$, $L{=}64$ multi-sentence highlights) using the same frozen-GPT-2 conditioning setup, evaluated on 256 test articles.
     \item \textbf{Conditional WMT14 De--En (8k raw prefix)}: 200k disjoint translation pairs (from-scratch 8k joint BPE vocabulary, $K{=}11$ production levels, $L{=}64$), raw 96-token German prefix embedded without a pretrained encoder ($22.6$M Stage~2), evaluated on all 3,003 \texttt{newstest2014} pairs with BLEU and chrF++.
     \item \textbf{Unconditional Large TinyStories}: 200k stories (8k vocabulary, $K{=}12$, $L{=}128$), $14.5$--$16.0$M Stage~1 + $17.9$--$20.2$M Stage~2, evaluated on 256 samples with GPT-2 (124M) and GPT-2-Medium (355M).
 \end{itemize}
@@ -328,7 +328,7 @@ TS-L ($T{=}0.85^\dagger$) & Hybrid ($V{=}512$, depth) & 98.99\% & 0.341 & 0.408 
 
 Before testing multi-atom OMP, we check whether a simpler change to EMA can match our $s{=}1$ hybrid on XSum and CNN/DailyMail without sparse coding. We test every controlled EMA ablation on the locked Large XSum protocol ($50$k vocab, $L{=}48$, $N{=}256$; Table~\ref{tab:phase3}, top).
 
-\paragraph{Why simpler EMA shortcuts fail.} Only three ingredients separate $s{=}1$ signed OMP on fine levels 6--8 from EMA: (1)~gradient-trained codebooks, (2)~unit-sphere cosine matching, and (3)~a free continuous scale factor $\alpha$. We test every non-trivial subset using EMA or standard backprop, and none matches OMP (Table~\ref{tab:phase3}, top). Spherical cosine EMA matches the baseline. Gain-shape EMA~\cite{sabin1984gainshape,kim2026gsrq} gets the highest teacher-forced accuracy ($60.56\%$) yet hurts free-running generation, showing that static compression gains can reverse during sequential rollouts. Gradient-trained Euclidean 1-NN collapses on the trained levels ($7$--$27\%$ utilization). Gradient-trained cosine 1-NN restores full utilization ($99\%$) yet produces the worst rollout ($60.2\%$ repeat).
+\paragraph{Why simpler EMA shortcuts fail.} Only three components separate $s{=}1$ signed OMP on fine levels 6--8 from EMA: (1)~gradient-trained codebooks, (2)~unit-sphere cosine matching, and (3)~a free continuous scale factor $\alpha$. We test every non-trivial subset using EMA or standard backprop, and none matches OMP (Table~\ref{tab:phase3}, top). Spherical cosine EMA matches the baseline. Gain-shape EMA~\cite{sabin1984gainshape,kim2026gsrq} gets the highest teacher-forced accuracy ($60.56\%$) yet hurts free-running generation, showing that static compression gains can reverse during sequential rollouts. Gradient-trained Euclidean 1-NN collapses on the trained levels ($7$--$27\%$ utilization). Gradient-trained cosine 1-NN restores full utilization ($99\%$) yet produces the worst rollout ($60.2\%$ repeat).
 
 An XSum rollout-drift probe ($N{=}512$) explains why. Collapsed codebooks look stable under self-conditioning only because Stage~2 predicts near-constant codes (\emph{dead-code inertia}, $67$--$89\%$ retention). Once plain cosine backprop activates those levels, rollout drift becomes severe ($15.7\%$ retention at level 8, cumulative MSE $1.541$). By contrast, live $s{=}1$ OMP stays active while keeping $86.3\%$ of level-6 accuracy. Three EMA variants beat OMP on one-step teacher-forced accuracy ($59.6$--$60.6\%$ vs.\ $48.2\%$) while still trailing free-running.
 

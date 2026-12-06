@@ -1,18 +1,19 @@
-"""Generate figure0_arch.png: Publication schematic of Hybrid Coarse-EMA + Multi-Atom OMP NCM.
+"""Generate figure0_arch.png: Minimalist monochrome schematic of Sparse-NCM.
 
 Pure-stdlib SVG generator converted to high-DPI PNG via `/opt/homebrew/bin/rsvg-convert`.
-Illustrates:
-  (a) 5-pass coarse-to-fine hybrid NCM pipeline (3 coarse EMA anchors + 2 fine s=4 OMP levels)
-  (b) Inside the zero-extra-Transformer-pass Coupled Multi-Atom Micro-Head & tail-greedy decoding
+Uses distinct box border/fill styles instead of colors:
+  (a) 5-pass hybrid hierarchy: coarse 1-NN EMA levels (dashed) + fine s-atom OMP levels (double border)
+  (b) Inside one fine OMP level: coupled micro-head predicting s atoms and weights from one Transformer pass
 """
 import html
 import os
 import subprocess
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FONT = "Times New Roman, Times, serif"
 
 
-def txt_raw(x, y, inner_svg, size=11, fill="#111827", anchor="middle", weight="normal", style="normal", fam="Georgia, serif"):
+def txt_raw(x, y, inner_svg, size=13.5, fill="#111111", anchor="middle", weight="normal", style="normal", fam=FONT):
     return (
         f'<text x="{x:.1f}" y="{y:.1f}" font-family="{fam}" font-size="{size}" '
         f'fill="{fill}" text-anchor="{anchor}" font-weight="{weight}" font-style="{style}">'
@@ -20,147 +21,138 @@ def txt_raw(x, y, inner_svg, size=11, fill="#111827", anchor="middle", weight="n
     )
 
 
-def sub(s, sz=7.5):
-    return f'<tspan baseline-shift="sub" font-size="{sz}">{html.escape(s)}</tspan>'
-
-
-def sup(s, sz=7.5):
-    return f'<tspan baseline-shift="super" font-size="{sz}">{html.escape(s)}</tspan>'
-
-
-def txt(x, y, s, size=11, fill="#111827", anchor="middle", weight="normal", style="normal", fam="Georgia, serif"):
+def txt(x, y, s, size=13.5, fill="#111111", anchor="middle", weight="normal", style="normal", fam=FONT):
     return txt_raw(x, y, html.escape(s), size=size, fill=fill, anchor=anchor, weight=weight, style=style, fam=fam)
 
 
-def box(x, y, w, h, fill, stroke, sw=1.4, rx=8):
-    return f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="{rx}" fill="{fill}" stroke="{stroke}" stroke-width="{sw}"/>'
+def sub(s, sz=9.8, italic=False):
+    st = "italic" if italic else "normal"
+    return f'<tspan baseline-shift="sub" font-size="{sz}" font-style="{st}">{html.escape(s)}</tspan>'
 
 
-def arrow(x1, y1, x2, y2, color="#475569", sw=1.6, marker="arr-slate", dash=""):
+def m(s):
+    """Italic math variable."""
+    return f'<tspan font-style="italic">{html.escape(s)}</tspan>'
+
+
+def box(x, y, w, h, fill="white", stroke="#111111", sw=1.25, rx=5, dash=""):
     da = f' stroke-dasharray="{dash}"' if dash else ""
-    return f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="{color}" stroke-width="{sw}"{da} marker-end="url(#{marker})"/>'
+    return (
+        f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" '
+        f'rx="{rx}" fill="{fill}" stroke="{stroke}" stroke-width="{sw}"{da}/>'
+    )
+
+
+def double_box(x, y, w, h, fill="white", stroke="#111111", sw_out=1.8, sw_in=0.85, inset=3.5, rx=6):
+    outer = box(x, y, w, h, fill=fill, stroke=stroke, sw=sw_out, rx=rx)
+    inner = box(x + inset, y + inset, w - 2 * inset, h - 2 * inset, fill="none", stroke=stroke, sw=sw_in, rx=max(2, rx - 2))
+    return outer + "\n" + inner
+
+
+def arrow(x1, y1, x2, y2, color="#222222", sw=1.4):
+    return (
+        f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
+        f'stroke="{color}" stroke-width="{sw}" marker-end="url(#arr)"/>'
+    )
 
 
 def main():
-    W, H = 1080, 445
+    W, H = 980, 332
     el = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">',
         "<defs>",
-        '<marker id="arr-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/></marker>',
-        '<marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#0f766e"/></marker>',
-        '<marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#b45309"/></marker>',
+        '<marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.2" markerHeight="6.2" orient="auto-start-reverse">'
+        '<path d="M 0 1.2 L 10 5 L 0 8.8 z" fill="#222222"/></marker>',
         "</defs>",
         f'<rect width="{W}" height="{H}" fill="white"/>',
     ]
 
-    # ==================== TOP BAND (a): 5-PASS HYBRID PIPELINE ====================
-    el.append(txt(24, 26, "(a) Hybrid Coarse-to-Fine Next-Concept Pipeline (K = 5 passes vs. K = 9 EMA baseline)", size=13.5, weight="bold", anchor="start"))
+    # ==================== TOP PANEL (a): HYBRID PIPELINE ====================
+    el.append(txt(16, 25, "(a) Hybrid Coarse-to-Fine Hierarchy", size=15.5, weight="bold", anchor="start"))
 
-    # Box 1: Source + Frozen Prefix Encoder
-    el.append(box(24, 44, 152, 114, "#f8fafc", "#64748b"))
-    el.append(txt(100, 68, "Source Context", size=11.5, weight="bold", fill="#1e293b"))
-    el.append(txt(100, 87, "BBC article / De /", size=10, fill="#475569"))
-    el.append(txt(100, 101, "Python docstring", size=10, fill="#475569"))
-    el.append(box(38, 114, 124, 32, "#e2e8f0", "#64748b", sw=1.0, rx=5))
-    el.append(txt(100, 134, "Frozen GPT-2 / Qwen3", size=9.8, weight="bold", fill="#0f172a"))
+    # 1. Source Prefix (thin solid, light gray fill)
+    el.append(box(16, 40, 120, 98, fill="#f3f4f6", stroke="#555555", sw=1.15, rx=5))
+    el.append(txt(76, 80, "Source", size=14.2, weight="bold"))
+    el.append(txt(76, 99, "Prefix", size=14.2, weight="bold"))
+    el.append(txt(76, 120, "(optional)", size=12.0, style="italic", fill="#555555"))
 
-    el.append(arrow(176, 101, 204, 101))
+    el.append(arrow(136, 89, 162, 89))
 
-    # Box 2: Coarse EMA Anchors (L0-L2)
-    el.append(box(208, 44, 246, 114, "#eff6ff", "#2563eb", sw=1.5))
-    el.append(txt(331, 66, "Coarse EMA 1-NN Anchors (L0–L2)", size=11.2, weight="bold", fill="#1e3a8a"))
-    el.append(txt(331, 82, "Locks global structure • low rollout drift", size=9.6, style="italic", fill="#3b82f6"))
-    # 3 mini level pills
-    for i, (lbl, n) in enumerate([("L0", "4"), ("L1", "10"), ("L2", "18")]):
-        bx = 224 + i * 74
-        el.append(box(bx, 95, 64, 46, "white", "#60a5fa", sw=1.2, rx=6))
-        el.append(txt(bx + 32, 114, f"{lbl}: {n}", size=10.5, weight="bold", fill="#1e40af"))
-        el.append(txt(bx + 32, 130, "1 code", size=9.2, fill="#475569"))
+    # 2. Coarse EMA 1-NN Levels (dashed outer border)
+    el.append(box(166, 40, 266, 98, fill="white", stroke="#333333", sw=1.35, rx=6, dash="5,3"))
+    el.append(txt(299, 63, "Coarse EMA 1-NN (L0–L2)", size=14.0, weight="bold"))
+    for i, lbl in enumerate(["L0", "L1", "L2"]):
+        bx = 180 + i * 84
+        el.append(box(bx, 75, 70, 50, fill="#f9fafb", stroke="#555555", sw=1.05, rx=4))
+        el.append(txt(bx + 35, 97, lbl, size=13.5, weight="bold"))
+        el.append(txt(bx + 35, 115, "1 code", size=11.8, fill="#444444"))
         if i < 2:
-            el.append(arrow(bx + 64, 118, bx + 72, 118, color="#3b82f6", sw=1.2))
+            el.append(arrow(bx + 70, 100, bx + 82, 100, sw=1.15))
 
-    el.append(arrow(454, 101, 482, 101, color="#0f766e", marker="arr-teal"))
+    el.append(arrow(432, 89, 458, 89))
 
-    # Box 3: Fine s-Atom Cholesky-OMP Levels (L3-L4)
-    el.append(box(486, 44, 344, 114, "#ecfdf5", "#0f766e", sw=1.8))
-    el.append(txt(658, 66, "Fine Multi-Atom Cholesky-OMP (L3–L4, s = 4)", size=11.2, weight="bold", fill="#065f46"))
-    el.append(txt(658, 82, "Signed match • Decoupled STE • Coherence cap τ ≤ 0.60", size=9.5, style="italic", fill="#0f766e"))
-    for i, (lbl, n) in enumerate([("L3", "30 pos"), ("L4", "48 pos")]):
-        bx = 508 + i * 154
-        el.append(box(bx, 95, 138, 46, "white", "#10b981", sw=1.3, rx=6))
-        el.append(txt(bx + 69, 114, f"{lbl}: {n}", size=10.5, weight="bold", fill="#065f46"))
-        el.append(txt(bx + 69, 130, "4 atoms + weights α", size=9.2, fill="#047857"))
-    el.append(arrow(646, 118, 660, 118, color="#0f766e", sw=1.3, marker="arr-teal"))
+    # 3. Fine Multi-Atom OMP Levels (double border = focal stage)
+    el.append(double_box(462, 40, 326, 98, fill="white", stroke="#111111", sw_out=1.85, sw_in=0.85, inset=3.5, rx=6))
+    el.append(txt_raw(625, 63, f'Fine {m("s")}-Atom OMP (L3–L4)', size=14.2, weight="bold"))
+    for i, lbl in enumerate(["L3", "L4"]):
+        bx = 482 + i * 154
+        el.append(box(bx, 76, 134, 48, fill="#f3f4f6", stroke="#111111", sw=1.2, rx=4))
+        el.append(txt(bx + 67, 97, lbl, size=13.5, weight="bold"))
+        el.append(txt_raw(bx + 67, 115, f'{m("s")} atoms + {m("α")}', size=12.4, fill="#222222"))
+    el.append(arrow(616, 100, 634, 100, sw=1.25))
 
-    el.append(arrow(830, 101, 858, 101, color="#0f766e", marker="arr-teal"))
+    el.append(arrow(788, 89, 814, 89))
 
-    # Box 4: Latent Canvas + Parallel Decode
-    el.append(box(862, 44, 194, 114, "#fefce8", "#ca8a04", sw=1.5))
-    el.append(txt(959, 68, "Cumulative Latent ẑ", size=11.2, weight="bold", fill="#854d0e"))
-    el.append(txt(959, 86, "Sum of all 5 level updates", size=9.6, fill="#713f12"))
-    el.append(box(880, 99, 158, 42, "white", "#eab308", sw=1.1, rx=6))
-    el.append(txt(959, 117, "Stage-1 Decoder", size=10.4, weight="bold", fill="#713f12"))
-    el.append(txt(959, 132, "All 48 tokens in parallel", size=9.4, fill="#854d0e"))
+    # 4. Latent Sum + Parallel Decoder (thin solid, light gray fill)
+    el.append(box(818, 40, 146, 98, fill="#f3f4f6", stroke="#555555", sw=1.15, rx=5))
+    el.append(txt_raw(891, 74, f'Sum {m("ẑ")}', size=14.2, weight="bold"))
+    el.append(txt(891, 97, "Stage-1 Decoder", size=13.0))
+    el.append(txt(891, 118, "(parallel tokens)", size=11.8, style="italic", fill="#555555"))
 
-    # Zoom-in dashed connector lines from Box 3 to Bottom Band (b)
-    el.append('<line x1="560" y1="158" x2="54" y2="206" stroke="#0f766e" stroke-width="1.2" stroke-dasharray="5,4" opacity="0.65"/>')
-    el.append('<line x1="760" y1="158" x2="1032" y2="206" stroke="#0f766e" stroke-width="1.2" stroke-dasharray="5,4" opacity="0.65"/>')
+    # Zoom-in dashed callout lines from Fine OMP box corners to Panel (b)
+    el.append('<line x1="472" y1="138" x2="24" y2="180" stroke="#666666" stroke-width="1.05" stroke-dasharray="4,3"/>')
+    el.append('<line x1="778" y1="138" x2="956" y2="180" stroke="#666666" stroke-width="1.05" stroke-dasharray="4,3"/>')
 
-    # ==================== BOTTOM BAND (b): COUPLED MULTI-ATOM MICRO-HEAD ====================
-    el.append(box(24, 206, 1032, 222, "#f8fafc", "#0f766e", sw=1.4, rx=10))
-    el.append(txt(42, 230, "(b) Inside One Fine OMP Level: Coupled Multi-Atom Micro-Head (zero extra Transformer passes)", size=13.0, weight="bold", fill="#065f46", anchor="start"))
+    # ==================== BOTTOM PANEL (b): MICRO-HEAD ====================
+    el.append(box(16, 180, 948, 138, fill="#fafafa", stroke="#333333", sw=1.15, rx=7))
+    el.append(txt(32, 205, "(b) Inside One Fine OMP Level: Coupled Micro-Head", size=15.0, weight="bold", anchor="start"))
 
-    # Stage 2 Transformer Hidden State h
-    el.append(box(44, 256, 138, 120, "white", "#475569", sw=1.3))
-    el.append(txt(113, 282, "Stage-2 Hidden", size=11.0, weight="bold", fill="#1e293b"))
-    el.append(txt(113, 300, "State h", size=11.0, weight="bold", fill="#1e293b"))
-    el.append(txt(113, 323, "6-layer Transformer", size=9.4, fill="#475569"))
-    el.append(txt(113, 338, "runs ONCE per level", size=9.4, fill="#475569"))
-    el.append(txt(113, 358, "(shared across slots)", size=9.0, style="italic", fill="#64748b"))
+    # 1. Transformer Hidden State h (light gray fill, thin solid)
+    el.append(box(32, 221, 136, 82, fill="#f3f4f6", stroke="#555555", sw=1.15, rx=5))
+    el.append(txt(100, 249, "Transformer", size=13.8, weight="bold"))
+    el.append(txt_raw(100, 270, f'1 pass → {m("h")}', size=13.2, fill="#222222"))
+    el.append(txt(100, 290, "(shared)", size=11.8, style="italic", fill="#555555"))
 
-    el.append(arrow(182, 316, 212, 316, color="#0f766e", marker="arr-teal"))
+    el.append(arrow(168, 262, 194, 262))
 
-    # Slot 1: Primary atom (stochastic T=0.7 or greedy)
-    el.append(box(216, 250, 174, 132, "#ecfeff", "#0891b2", sw=1.5))
-    el.append(txt(303, 272, "Slot 1: Primary Atom", size=11.0, weight="bold", fill="#155e75"))
-    el.append(txt_raw(303, 291, f'h → logits(i{sub("1")}) → d{sub("1")}', size=10.2, fill="#0e7490", fam="Menlo, monospace"))
-    el.append(box(232, 306, 142, 30, "white", "#06b6d4", sw=1.0, rx=5))
-    el.append(txt(303, 325, "Sampled at T = 0.7", size=9.8, weight="bold", fill="#0e7490"))
-    el.append(txt(303, 355, "Captures main concept", size=9.4, fill="#475569"))
-    el.append(txt(303, 369, "direction (diversity)", size=9.4, fill="#475569"))
+    # 2. Slot 1 (solid medium border, white fill)
+    el.append(box(198, 221, 146, 82, fill="white", stroke="#111111", sw=1.45, rx=5))
+    el.append(txt(271, 247, "Slot 1", size=13.8, weight="bold"))
+    el.append(txt_raw(271, 269, f'{m("h")} → {m("d")}{sub("1")}', size=13.6))
+    el.append(txt(271, 290, "sampled or greedy", size=11.8, style="italic", fill="#444444"))
 
-    el.append(arrow(390, 316, 422, 316, color="#b45309", marker="arr-amber"))
+    el.append(arrow(344, 262, 370, 262))
 
-    # Slots 2..s: Orthogonal refinement (greedy T_tail=0.0 + coherence mask)
-    el.append(box(426, 250, 246, 132, "#fffbeb", "#d97706", sw=1.6))
-    el.append(txt(549, 272, "Slots 2 .. s: Refinement Atoms", size=11.0, weight="bold", fill="#92400e"))
-    el.append(txt_raw(549, 291, f'[h, d{sub("1")}..d{sub("k−1")}] → logits(i{sub("k")})', size=10.0, fill="#b45309", fam="Menlo, monospace"))
-    el.append(box(442, 306, 214, 30, "white", "#f59e0b", sw=1.1, rx=5))
-    el.append(txt_raw(549, 325, f'Greedy tail (T{sub("tail", 7.2)} = 0.0) ★', size=9.8, weight="bold", fill="#b45309"))
-    el.append(txt_raw(549, 354, f'Masks near-duplicates |d{sub("a", 7.0)}{sup("T", 6.8)}d{sub("b", 7.0)}| ≥ 0.60', size=9.3, fill="#78350f"))
-    el.append(txt(549, 369, "Optional shared vocab head (−6.4M params)", size=9.1, style="italic", fill="#78350f"))
+    # 3. Slots 2..s (dashed medium border, white fill = deterministic refinement)
+    el.append(box(374, 221, 212, 82, fill="white", stroke="#111111", sw=1.45, rx=5, dash="5,3"))
+    el.append(txt_raw(480, 247, f'Slots 2 … {m("s")}', size=13.8, weight="bold"))
+    el.append(txt_raw(480, 269, f'[{m("h")}, {m("d")}{sub("1")}, …, {m("d")}{sub("k−1", italic=True)}] → {m("d")}{sub("k", italic=True)}', size=13.0))
+    el.append(txt(480, 290, "greedy tail", size=11.8, style="italic", fill="#444444"))
 
-    el.append(arrow(672, 316, 704, 316, color="#0f766e", marker="arr-teal"))
+    el.append(arrow(586, 262, 612, 262))
 
-    # Coupled Alpha Head
-    el.append(box(708, 250, 174, 132, "#ecfdf5", "#10b981", sw=1.5))
-    el.append(txt(795, 272, "Coupled Weight Head", size=11.0, weight="bold", fill="#065f46"))
-    el.append(txt_raw(795, 293, f'[h, d{sub("1")}..d{sub("s")}, Gram]', size=9.8, fill="#047857", fam="Menlo, monospace"))
-    el.append(txt_raw(795, 311, f'→ (α{sub("1")}, ..., α{sub("s")})', size=10.4, weight="bold", fill="#047857", fam="Menlo, monospace"))
-    el.append(box(724, 324, 142, 26, "white", "#10b981", sw=1.0, rx=5))
-    el.append(txt(795, 341, "0.0% negative α", size=9.8, weight="bold", fill="#065f46"))
-    el.append(txt(795, 369, "All weights well-conditioned", size=9.2, fill="#475569"))
+    # 4. Weight Head (shaded solid = continuous regression)
+    el.append(box(616, 221, 174, 82, fill="#efefef", stroke="#111111", sw=1.35, rx=5))
+    el.append(txt(703, 247, "Weight Head", size=13.8, weight="bold"))
+    el.append(txt_raw(703, 268, f'[{m("h")}, {m("d")}{sub("1")}, …, {m("d")}{sub("s", italic=True)}]', size=13.0))
+    el.append(txt_raw(703, 289, f'→ ({m("α")}{sub("1")}, …, {m("α")}{sub("s", italic=True)})', size=13.0))
 
-    el.append(arrow(882, 316, 912, 316, color="#0f766e", marker="arr-teal"))
+    el.append(arrow(790, 262, 816, 262))
 
-    # Sparse Update Output
-    el.append(box(916, 268, 122, 96, "#fefce8", "#ca8a04", sw=1.4))
-    el.append(txt(977, 294, "Level Update", size=10.8, weight="bold", fill="#854d0e"))
-    el.append(txt_raw(977, 319, f'Δẑ = Σ α{sub("k")} d{sub("k")}', size=11.2, weight="bold", fill="#713f12", fam="Menlo, monospace"))
-    el.append(txt(977, 344, "Added to ẑ", size=9.5, fill="#854d0e"))
-
-    # Footer summary note inside Box (b)
-    el.append(txt(540, 408, "Cost of +2 extra OMP slots at fixed depth: +0.25 ms (+3%)   •   Savings per removed Transformer level: −1.3 ms (−15%)", size=10.4, weight="bold", fill="#334155"))
+    # 5. Level Update (double border = sparse update output)
+    el.append(double_box(820, 221, 128, 82, fill="white", stroke="#111111", sw_out=1.7, sw_in=0.8, inset=3.2, rx=5))
+    el.append(txt(884, 250, "Level Update", size=13.4, weight="bold"))
+    el.append(txt_raw(884, 276, f'Δ{m("ẑ")} = Σ {m("α")}{sub("k", italic=True)}{m("d")}{sub("k", italic=True)}', size=13.4))
 
     el.append("</svg>")
 
@@ -169,7 +161,7 @@ def main():
     os.makedirs(os.path.dirname(svg_path), exist_ok=True)
     with open(svg_path, "w") as f:
         f.write("\n".join(el))
-    subprocess.run(["/opt/homebrew/bin/rsvg-convert", "-z", "2.2", "-o", png_path, svg_path], check=True)
+    subprocess.run(["/opt/homebrew/bin/rsvg-convert", "-z", "2.4", "-o", png_path, svg_path], check=True)
     print(f"Saved {png_path} ({os.path.getsize(png_path)/1024:.1f} KiB)")
 
 
