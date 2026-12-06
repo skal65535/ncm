@@ -55,7 +55,7 @@ The intuition for NCM is simple: if each level carries more information, the tok
 
 \paragraph{The question and overview.} Do ITAD and OMP improve NCM's tokenizer, and do those gains survive into \emph{free-running} Stage~2 generation (where the generator feeds on its own earlier predictions rather than ground-truth codes)? Transfer is not automatic. NCM's own ablations (Appendix~F.1.1 of~\cite{kumbong2026ncm}) already show that shrinking depth $K$ barely affects reconstruction ($\ge 99.95\%$) while steadily hurting generation quality.
 
-The rest of the paper follows three questions: (1)~do ITAD and OMP improve Stage~1 tokenization, and why does naive OMP fail in Stage~2 (Sections~\ref{sec:stage1}--\ref{sec:fix})? (2)~once stabilized, in which regimes does sparse coding actually beat EMA, and can simpler EMA tweaks match it (Sections~\ref{sec:regime}--\ref{sec:multi})? (3)~can multi-atom ($s{=}2$--$8$) OMP cut decoding depth while improving quality and speed, and does that regime hold causally and outside news (Sections~\ref{sec:multi}--\ref{sec:validation})?
+The rest of the paper follows three questions: (1)~do ITAD and OMP improve Stage~1 tokenization, and why does naive OMP fail in Stage~2 (Sections~\ref{sec:stage1}--\ref{sec:fix})? (2)~once stabilized, in which regimes does sparse coding actually beat EMA, and can simpler EMA tweaks match it (Sections~\ref{sec:regime}--\ref{sec:ema-ablations})? (3)~can multi-atom ($s{=}2$--$8$) OMP cut decoding depth while improving quality and speed, and does that regime hold causally and outside news (Sections~\ref{sec:multi}--\ref{sec:validation})?
 
 \section{Methods}
 \label{sec:methods}
@@ -67,6 +67,35 @@ We study three modular extensions to NCM's residual quantizer and generator:
     \item \textbf{Multi-Atom Sparse Coding ($s$-Sparse OMP):} We replace 1-NN lookup with batched greedy OMP. At each step, the algorithm picks the dictionary atom most correlated with the leftover residual and solves for the optimal linear weights $\alpha_S = G_S^{-1} D_S^\top u_k$ using fast incremental updates (Cholesky solves) on the tiny $s \times s$ table of pairwise atom dot products (the \emph{Gram matrix} $G_S = D_S^\top D_S + \epsilon I$, costing $O(s^2 d)$ per position). During backpropagation, the chosen atom indices $S$ stay fixed while gradients flow through the closed-form projection into both the encoder and the dictionary.
     \item \textbf{Multi-Atom Stage~2 Prediction:} When $s > 1$, the Stage~2 Transformer predicts $s$ ordered atom indices per position (matching OMP's greedy order) together with their continuous weights $\hat{\alpha}_S \in \mathbb{R}^s$. We compare independent parallel output heads against a lightweight \textbf{coupled micro-head} that predicts slots $1 \dots s$ one after another -- feeding previously chosen atom vectors into each next slot and then predicting $\hat{\alpha}_S$ -- adding zero extra Transformer passes. To avoid extra parameters at $s \ge 4$, we also test a \textbf{shared-classifier} variant that reuses one vocabulary projection across all $s$ slots.
 \end{itemize}
+
+\paragraph{Roadmap of the final Sparse-NCM recipe.} Although we uncover each design fix step by step across Sections~\ref{sec:fix}--\ref{sec:multi}, Figure~\ref{fig:arch} and Table~\ref{tab:recipe} summarize the complete winning approach upfront so the reader can see how the six pieces fit together before each is isolated empirically.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{figure0_arch.png}
+\caption{\textbf{Overview of the Sparse-NCM architecture.} \textbf{(a)} A 5-pass hybrid hierarchy pairs three coarse EMA 1-NN anchor levels (L0--L2) with two fine $4$-atom Cholesky-OMP levels (L3--L4), cutting sequential Transformer passes by $44\%$ vs.\ $K{=}9$ EMA. \textbf{(b)} Inside each fine OMP level, a lightweight coupled micro-head predicts slots $1 \dots s$ and their weights $\alpha_{1..s}$ from a single Transformer hidden state $h$, capping dictionary coherence at $\tau \le 0.60$ and keeping tail slots deterministic during stochastic sampling.}
+\label{fig:arch}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Summary of the six ingredients in our final Sparse-NCM recipe, what failure each solves, and where it is isolated.}
+\label{tab:recipe}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lllc}
+\toprule
+Ingredient & Where & Failure / Trade-Off Solved & Section \\
+\midrule
+Signed correlation ($\langle u, d\rangle$) & Stage~1 OMP & Stops $2$--$6\times$ sign-flip instability under noise & \ref{sec:fix} \\
+Coarse EMA + fine OMP hybrid & Hierarchy & Keeps global outline stable; avoids rollout drift & \ref{sec:fix}, \ref{sec:ema-ablations} \\
+Decoupled STE (detached quantizer) & Stage~1 hybrid & Prevents codebook MSE from shrinking encoder & \ref{sec:regime} \\
+Coherence cap ($\tau \le 0.60$) & Stage~1 \& 2 OMP & Eliminates negative weights ($0.0\%$ up to $s{=}8$) & \ref{sec:multi} \\
+Coupled / shared micro-head & Stage~2 OMP & Predicts $s$ slots at zero extra Transformer passes & \ref{sec:multi} \\
+Greedy tail-slot decoding (tail $T{=}0$) & Inference only & Removes tail noise; beats EMA on sampled PPL & \ref{sec:multi} \\
+\bottomrule
+\end{tabular}
+\end{table}
 
 \paragraph{How we evaluate generation.} Throughout the paper we separate two Stage~2 checks. \emph{Teacher-forced} evaluation feeds ground-truth coarser levels into the Transformer to measure one-step prediction accuracy and reconstruction error (MSE). \emph{Free-running} evaluation generates from scratch (or from a source text), feeding each level's own predictions into the next -- exposing compounding errors (\emph{exposure bias}) that teacher-forced metrics often hide. We also test both \emph{greedy decoding} (temperature $T{=}0$, always picking the highest-probability code) and \emph{stochastic sampling} ($T{>}0$, drawing from the top probability mass via \emph{nucleus sampling} for more varied phrasing). For text quality, \emph{generative perplexity} (Gen.\ PPL) measures how surprised a frozen reference language model (GPT-2) is by generated text (lower is more fluent); \emph{ROUGE-1/2/L} measures single-word, two-word (bigram), and longest-sequence overlap against reference summaries; and \emph{BLEU} and \emph{chrF++} measure word- and character-level overlap for translation and code.
 
@@ -167,7 +196,7 @@ OMP (coupled) + corr.  & Grad-dict OMP          & 12 & 2 & Yes & 0.681 & \emph{4
 \bottomrule
 \end{tabular}
 
-\footnotesize Fig.~1 plot IDs: \texttt{baseline\_gen} (EMA), \texttt{track\_a\_gen} (ITAD), \texttt{track\_d0} / \texttt{track\_c} / \texttt{track\_c1} / \texttt{track\_c3} (OMP $s{=}1,K{=}12$ / $s{=}2,K{=}6$ / $s{=}2,K{=}12$ / coupled); \texttt{\_corr} denotes conditioning corruption.
+\footnotesize Fig.~2 plot IDs: \texttt{baseline\_gen} (EMA), \texttt{track\_a\_gen} (ITAD), \texttt{track\_d0} / \texttt{track\_c} / \texttt{track\_c1} / \texttt{track\_c3} (OMP $s{=}1,K{=}12$ / $s{=}2,K{=}6$ / $s{=}2,K{=}12$ / coupled); \texttt{\_corr} denotes conditioning corruption.
 \end{table}
 
 \subsection{Groundwork: Why Naive OMP Fails and How to Stabilize It}
@@ -275,16 +304,21 @@ TS-L ($T{=}0.85^\dagger$) & Hybrid ($V{=}512$, depth) & 98.99\% & 0.341 & 0.408 
     \item \textbf{Coarse-level collapse:} All three Large TinyStories hybrids under-use coarse levels 2--4 ($1$--$28\%$ codebook utilization vs.\ EMA's $25$--$84\%$), pushing up to half of all token resolution onto the final level alone. A causal test adding uniform dead-code revival (resetting unused codes during training) and fine-level dropout successfully wakes levels 2--4 ($70$--$95\%$ utilization) and yields the lowest word repetition, yet worsens perplexity (Table~\ref{tab:scale}) because uniform revival also over-activates the two coarsest root levels, making early Stage~2 predictions harder.
 \end{enumerate}
 
-\subsection{Ruling Out EMA Shortcuts and Unlocking Multi-Atom ($s{=}2$--$8$) Depth Reduction}
-\label{sec:multi}
+\subsection{Ruling Out Simpler EMA Shortcuts}
+\label{sec:ema-ablations}
 
-The $s{=}1$ hybrid win on XSum and CNN/DailyMail raises two decisive questions: (i)~could a simpler EMA tweak match OMP without sparse coding at all, and (ii)~can genuine multi-atom ($s{=}2$--$8$) OMP buy fewer sequential decoding passes? We test both on the locked Large XSum protocol ($50$k vocab, $L{=}48$, $N{=}256$; Table~\ref{tab:phase3}).
+Before pushing OMP to multiple atoms, the $s{=}1$ hybrid win on XSum and CNN/DailyMail raises an obvious control question: could a simpler tweak to EMA match OMP without sparse coding at all? We test every controlled EMA ablation on the locked Large XSum protocol ($50$k vocab, $L{=}48$, $N{=}256$; Table~\ref{tab:phase3}, top).
 
 \paragraph{Why simpler EMA shortcuts fail.} Only three ingredients distinguish $s{=}1$ signed OMP on fine levels 6--8 from EMA: (1)~gradient-trained codebooks, (2)~unit-sphere cosine matching, and (3)~a free continuous scale factor $\alpha$. Testing every non-trivial subset via EMA or standard backprop shows that none reproduces OMP (Table~\ref{tab:phase3}, top): spherical cosine EMA is baseline-neutral; gain-shape EMA posts the highest teacher-forced accuracy ($60.56\%$) yet regresses free-running; gradient-trained Euclidean 1-NN collapses on the trained levels ($7$--$27\%$ utilization); and gradient-trained cosine 1-NN restores full utilization ($99\%$) yet produces the worst rollout ($60.2\%$ repeat).
 
 An XSum rollout-drift probe ($N{=}512$) explains that paradox: collapsed codebooks look stable under self-conditioning only because Stage~2 predicts near-constant codes (\emph{dead-code inertia}, $67$--$89\%$ retention), whereas waking those levels up with plain cosine backprop exposes severe drift ($15.7\%$ retention at level 8, cumulative MSE $1.541$). Live $s{=}1$ OMP stays active while retaining $86.3\%$ of level-6 accuracy. Notably, three EMA variants beat OMP on one-step teacher-forced accuracy ($59.6$--$60.6\%$ vs.\ $48.2\%$) while trailing badly free-running.
 
 \paragraph{One genuine zero-complexity EMA upgrade.} Applying our TinyStories lesson selectively -- \textbf{tapered codebook sizing} ($V{=}512$ on L0--L1, $1024$ on L2--L3, $2048$ on L4--L5, $4096$ on L6--L8) with \textbf{root-sparing revival} (reviving dead codes on L2--L8 only, exempting root levels L0--L1) -- halves Stage~1 MSE ($0.213$) and is the only pure-EMA variant to beat baseline across both greedy and sampled decoding, posting the highest sampled ROUGE-2 ($1.41$). Pairing it with $s{=}1$ OMP compounds strongly under greedy decoding ($9.0\%$ repeat) but trails under $T{=}0.7$ sampling.
+
+\subsection{Multi-Atom OMP ($s{=}2$--$8$): Cutting Depth and Closing the Fluency Gap}
+\label{sec:multi}
+
+With simpler EMA shortcuts ruled out, we ask the second decisive question: can genuine multi-atom ($s{=}2$--$8$) OMP carry enough information per level to cut the number of sequential decoding passes $K$ while simultaneously improving quality and fluency (Table~\ref{tab:phase3}, middle and bottom; Figure~\ref{fig:pareto})?
 
 \paragraph{Unlocking $2$-atom OMP via bounded similarity and a coupled micro-head.} Earlier $s{=}2$ failures ran OMP at every level with loose dictionary similarity -- allowing near-duplicate atoms whose least-squares refit flipped the second weight negative ($\alpha < 0$) -- and predicted both slots independently. Capping maximum pairwise dictionary cosine similarity (\emph{coherence}) at $\tau{=}0.60$ on fine levels 6--8 eliminates negative weights completely ($0.0\%$) and outperforms a simpler $2$-step non-negative greedy matching pursuit control (which suffers $2.1\times$ more atom order-swaps under noise). In Stage~2, replacing independent heads with our \textbf{coupled micro-head} ($h \to i_1 \to [h, d_1] \to i_2 \to [h, d_1, d_2, d_1^\top d_2] \to (\alpha_1, \alpha_2)$, zero extra Transformer passes) improves second-atom prediction ($+3.2$~pp), cuts weight MSE $12.3\%$, and lifts greedy ROUGE-1 nearly a full point (Table~\ref{tab:phase3}).
 
