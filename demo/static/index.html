@@ -3,102 +3,178 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>NCM × Sparse OMP — Interactive Playground</title>
+  <title>SNCM — Sparse Next-Concept Modeling</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
   <header class="hero">
-    <div class="hero-left">
-      <div class="eyebrow">NEXT-CONCEPT MODELING × CHOLESKY-OMP</div>
-      <h1>Sparse Dictionaries for Fast Parallel Text Generation</h1>
-      <p class="lead">
-        Bounding dictionary coherence (τ=0.60), coupling multi-atom prediction heads (s=2–8), and keeping tail slots greedy
-        cuts parallel decoding depth by <strong>44–56%</strong> (up to <strong>2.1× faster</strong>) while beating EMA on ROUGE, repetition, and fluency.
-      </p>
-    </div>
-    <div class="hero-right">
-      <a class="xray-cta" id="open-live-top" href="/live">
-        <span class="cta-dot"></span>
-        <span>
-          <strong>Launch Live Neural X-Ray</strong>
-          <small>Watch hidden layers, cross-attention &amp; 4-atom OMP think live →</small>
-        </span>
-      </a>
+    <div class="hero-inner">
+      <div class="hero-left">
+        <h1>SNCM: Sparse Next-Concept Modeling</h1>
+        <p class="lead">
+          4-atom Orthogonal Matching Pursuit cuts parallel decoding depth by <strong>44–56%</strong> —
+          <strong>1.7–2.1× faster</strong> rollout, <strong>13–17%</strong> smaller model footprint, and <strong>21–27%</strong> lower Stage 2 training memory.
+        </p>
+      </div>
+      <nav class="hero-links" aria-label="Project links">
+        <a class="nav-pill" href="https://huggingface.co/skal65535/ncm-omp-xsum/resolve/main/paper.pdf" target="_blank" rel="noopener">Paper (PDF)</a>
+        <a class="nav-pill" href="https://github.com/skal65535/ncm/tree/exp/itad-omp-tokenizer" target="_blank" rel="noopener">Code</a>
+        <a class="xray-link" id="open-live-top" href="/live">Neural X-Ray →</a>
+      </nav>
     </div>
   </header>
 
   <nav class="tabs" id="main-tabs">
-    <button class="tab active" data-tab="xsum">1. BBC News (XSum Live)</button>
-    <button class="tab" data-tab="pareto">2. Pareto &amp; Headroom Law</button>
-    <button class="tab" data-tab="flip">3. Flip-Rate Lab</button>
-    <button class="tab" data-tab="regime">4. Regime Flip (WMT14 &amp; Stories)</button>
+    <div class="tabs-inner">
+      <button class="tab active" data-tab="xsum">BBC Summarization</button>
+      <button class="tab" data-tab="wmt14">WMT14 De→En (264M)</button>
+      <button class="tab" data-tab="tsl">TinyStories (12L)</button>
+      <button class="tab" data-tab="pareto">Benchmarks</button>
+      <button class="tab" data-tab="flip">Why Naive OMP Fails</button>
+    </div>
   </nav>
 
   <main class="container">
     <!-- TAB 1: BBC NEWS (XSUM) -->
     <section class="tab-panel active" id="tab-xsum">
-      <div class="panel-card">
-        <div class="card-head">
-          <div>
-            <h2>Live BBC News Summarization — 5-Model Side-by-Side</h2>
-            <p class="sub">Compare locked <code>K=9 EMA</code> against depth-reduced <code>s=2</code>, <code>s=4</code> (K=5 ★ &amp; K=4 2.1×), and frontier <code>s=8</code> on real held-out BBC articles.</p>
-          </div>
-          <a class="btn-xray-inline" id="open-live-article" href="/live">Open This Article in Neural X-Ray →</a>
+      <div class="toolbar-wrap">
+        <div class="toolbar">
+          <select id="xsum-preset" class="toolbar-select" aria-label="BBC Test Article"></select>
+          <button type="button" class="btn-ghost" id="xsum-opts-btn" aria-expanded="false" aria-controls="xsum-opts-panel">Settings</button>
         </div>
-
-        <div class="controls-row">
-          <div class="field grow">
-            <label for="xsum-preset">BBC Test Article</label>
-            <select id="xsum-preset"></select>
+        <div class="adv-panel" id="xsum-opts-panel" hidden>
+          <div class="controls-row">
+            <div class="field">
+              <label>Decoding</label>
+              <div class="seg" id="xsum-decode-seg">
+                <button data-mode="tail_greedy" class="active">Tail-Greedy ★</button>
+                <button data-mode="greedy">Greedy</button>
+                <button data-mode="sampled">Uniform T=0.7</button>
+              </div>
+            </div>
+            <div class="field narrow">
+              <label for="xsum-seed">Seed</label>
+              <input id="xsum-seed" type="number" value="42" min="0" max="9999" />
+            </div>
+            <button class="btn-primary" id="xsum-run-btn">Re-run</button>
+            <a class="link-subtle" id="open-live-article" href="/live">Inspect in Neural X-Ray →</a>
           </div>
           <div class="field">
-            <label>Decoding</label>
-            <div class="seg" id="xsum-decode-seg">
-              <button data-mode="tail_greedy" class="active">Tail-Greedy ★</button>
-              <button data-mode="greedy">Greedy T=0</button>
-              <button data-mode="sampled">Uniform T=0.7</button>
-            </div>
+            <label for="xsum-article">Custom Article</label>
+            <textarea id="xsum-article" rows="3" placeholder="Paste or edit input article..."></textarea>
           </div>
-          <div class="field narrow">
-            <label for="xsum-seed">Seed</label>
-            <input id="xsum-seed" type="number" value="42" min="0" max="9999" />
+          <div class="field">
+            <label for="xsum-ref">Reference Headline (optional, for ROUGE)</label>
+            <input id="xsum-ref" type="text" placeholder="Optional reference headline" />
           </div>
-          <button class="btn-primary" id="xsum-run-btn">Summarize All 5</button>
+          <div class="status-line" id="xsum-status">Ready.</div>
+        </div>
+      </div>
+
+      <!-- STANFORD NCM BLOG-STYLE DUAL-TRACK TRAJECTORY RACE -->
+      <div class="ncm-race" id="ncm-race-widget" hidden>
+        <div class="ncm-race__head">
+          <div class="ncm-race__context" id="race-context"></div>
         </div>
 
-        <details class="article-drawer">
-          <summary>View / edit input BBC article &amp; gold headline</summary>
-          <textarea id="xsum-article" rows="4"></textarea>
-          <input id="xsum-ref" type="text" placeholder="Optional BBC gold headline for ROUGE" />
-        </details>
+        <div class="ncm-race__track" id="race-track-ema"></div>
+        <div class="ncm-race__track is-omp" id="race-track-omp"></div>
 
-        <div class="status-line" id="xsum-status">Ready.</div>
-        <div class="model-grid" id="xsum-results"></div>
+        <div class="ncm-race__controls">
+          <button class="ncm-race__btn" type="button" id="race-play">Play</button>
+          <button class="ncm-race__btn" type="button" id="race-prev">‹ Prev</button>
+          <button class="ncm-race__btn" type="button" id="race-next">Next ›</button>
+          <span class="ncm-race__step-label" id="race-step-label">Pass 1 of 9</span>
+          <span class="ncm-race__legend">
+            <span class="lg-chip"><i class="lg-dot ema"></i>EMA 1-NN</span>
+            <span class="lg-chip"><i class="lg-dot omp"></i>Multi-Atom OMP</span>
+            <span class="lg-chip"><i class="lg-dot rep"></i>Repeated word</span>
+          </span>
+        </div>
+
+        <div class="ncm-race__variants" id="race-variants"></div>
       </div>
     </section>
 
-    <!-- TAB 2: PARETO & HEADROOM LAW -->
+    <!-- TAB 2: WMT14 DE->EN (OFFICIAL 264M + FROZEN 1-NN VS OMP PROBE) -->
+    <section class="tab-panel" id="tab-wmt14">
+      <div class="toolbar-wrap">
+        <div class="toolbar">
+          <select id="wmt-preset" class="toolbar-select" aria-label="German Sentence"></select>
+          <button type="button" class="btn-ghost" id="wmt-opts-btn" aria-expanded="false" aria-controls="wmt-opts-panel">Settings</button>
+        </div>
+        <div class="adv-panel" id="wmt-opts-panel" hidden>
+          <div class="controls-row compact-row">
+            <div class="field narrow">
+              <label for="wmt-temp">Temp</label>
+              <input id="wmt-temp" type="number" value="1.0" min="0.1" max="1.5" step="0.1" />
+            </div>
+            <div class="field narrow">
+              <label for="wmt-topk">top-k</label>
+              <input id="wmt-topk" type="number" value="1" min="1" max="50" />
+            </div>
+            <label class="chk"><input type="checkbox" id="wmt-soft" checked /> Soft decisions (official NCM)</label>
+            <label class="chk"><input type="checkbox" id="wmt-probe" checked /> Compare 1-NN vs. 4-Atom OMP</label>
+            <button class="btn-primary" id="wmt-run-btn">Re-run</button>
+          </div>
+          <div class="field">
+            <label for="wmt-german">Custom German Sentence</label>
+            <textarea id="wmt-german" rows="2" class="compact-ta" placeholder="German sentence..."></textarea>
+          </div>
+          <div class="field">
+            <label for="wmt-ref">English Reference (optional, for BLEU)</label>
+            <input id="wmt-ref" type="text" class="compact-inp" placeholder="Optional English reference" />
+          </div>
+          <div class="status-line" id="wmt-status">Ready.</div>
+        </div>
+      </div>
+
+      <div class="ncm-race" id="wmt-race-widget">
+        <div class="ncm-race__head">
+          <div class="ncm-race__context" id="wmt-context"></div>
+        </div>
+
+        <div id="wmt-stage-box">
+          <div class="ncm-race__muted" style="font-size:13px;padding:10px 0;">Click <strong>Translate</strong> to watch the official 264M NCM decode level by level and compare 1-NN against 4-atom OMP on its frozen 144M codebook.</div>
+        </div>
+
+        <div class="ncm-race__controls" id="wmt-controls" hidden>
+          <button class="ncm-race__btn" type="button" id="wmt-play">Play</button>
+          <button class="ncm-race__btn" type="button" id="wmt-prev">‹ Prev</button>
+          <button class="ncm-race__btn" type="button" id="wmt-next">Next ›</button>
+          <span class="ncm-race__step-label" id="wmt-step-label">Level 1 of 11</span>
+          <span class="ncm-race__legend" id="wmt-latency-pill">
+            <span class="lg-chip"><i class="lg-dot ema"></i>Default 1-NN</span>
+            <span class="lg-chip"><i class="lg-dot omp"></i>4-Atom OMP</span>
+          </span>
+        </div>
+
+        <div class="ncm-probe" id="wmt-probe-box" hidden></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: BENCHMARKS -->
     <section class="tab-panel" id="tab-pareto">
       <div class="kpi-grid">
         <div class="kpi-card">
-          <span class="kpi-k">NCM Rollout Speedup</span>
-          <strong class="kpi-v accent">1.69× – 2.10×</strong>
-          <span class="kpi-s">K=5 (7.2 ms) &amp; K=4 (5.8 ms) vs. K=9 EMA (12.2 ms)</span>
+          <span class="kpi-k">Speed &amp; Memory</span>
+          <strong class="kpi-v accent">1.7× – 2.1× faster</strong>
+          <span class="kpi-s">−13–17% model memory · −21–27% training RAM</span>
         </div>
         <div class="kpi-card">
           <span class="kpi-k">3-Seed XSum Quality</span>
           <strong class="kpi-v">16.83 / 1.82 / 13.57</strong>
-          <span class="kpi-s">K=5 s=4 beats K=9 EMA (+5.3 R1, +0.22 R2, 2.9× less rep)</span>
+          <span class="kpi-s">K=5 s=4 beats K=9 EMA (+5.3 R1, 2.9× less rep)</span>
         </div>
         <div class="kpi-card">
-          <span class="kpi-k">Tail-Greedy Fluency</span>
-          <strong class="kpi-v cyan">−17% to −41% PPL</strong>
-          <span class="kpi-s">Beats sampled EMA on 12/12 multi-atom checkpoints (XSum 997, CNN 665)</span>
+          <span class="kpi-k">Sampled Fluency</span>
+          <strong class="kpi-v accent">−17% to −41% PPL</strong>
+          <span class="kpi-s">Greedy tail slots beat sampled EMA on 12/12 models</span>
         </div>
         <div class="kpi-card">
-          <span class="kpi-k">Conditioning up to s=8</span>
-          <strong class="kpi-v amber">0.0% Neg-α</strong>
-          <span class="kpi-s">τ=0.60 stays stable to s=8 (48.2M shared params, 17.43 R1)</span>
+          <span class="kpi-k">Stability up to s=8</span>
+          <strong class="kpi-v">0.0% negative α</strong>
+          <span class="kpi-s">Coherence cap τ=0.60 stays stable up to 8 atoms</span>
         </div>
       </div>
 
@@ -106,8 +182,8 @@
         <div class="panel-card">
           <div class="card-head">
             <div>
-              <h2>XSum Depth-vs.-Sparsity Pareto Frontier</h2>
-              <p class="sub">Uncontended AC-power MPS NCM rollout latency vs. greedy ROUGE-1. Hover any point for details.</p>
+              <h2>XSum Speed vs. Quality Frontier</h2>
+              <p class="sub">NCM rollout latency vs. greedy ROUGE-1. Hover a point for details.</p>
             </div>
             <span class="pill" id="pareto-hover-readout">Hover a point</span>
           </div>
@@ -117,30 +193,30 @@
         <div class="panel-card">
           <div class="card-head">
             <div>
-              <h2>The Unified Headroom Law</h2>
-              <p class="sub">One rule governs both OMP vs. EMA and s=2 vs. s=4 across all five benchmarks.</p>
+              <h2>When Sparse Coding Wins</h2>
+              <p class="sub">Match fine-level sparsity to remaining tokenizer headroom.</p>
             </div>
           </div>
           <div class="law-cards">
             <div class="law-row law-ema">
-              <span class="law-badge">EMA Wins</span>
+              <span class="law-badge">EMA</span>
               <div>
-                <strong>Small / Saturated Vocab without Pretrained Prefix</strong>
-                <p>TinyStories (8k, 99.7% EMA) &amp; 8k raw-prefix WMT14 (97.7% EMA): almost zero Stage-1 headroom left for sparse coding.</p>
+                <strong>Small, near-saturated vocabularies</strong>
+                <p>TinyStories (8k, 99.7% EMA) and 8k WMT14 without a pretrained encoder leave little error for OMP to fix.</p>
               </div>
             </div>
             <div class="law-row law-s2">
-              <span class="law-badge">K=6, s=2 ★</span>
+              <span class="law-badge">K=6, s=2</span>
               <div>
-                <strong>Near-Saturated 50k + Pretrained Prefix (≥96% EMA)</strong>
-                <p>CodeSearchNet Python (96.6% EMA, 32k funcs): <code>K=6 s=2</code> lifts BLEU 9.82→10.84 and cuts loops 3.8×; <code>s=4</code> over-compresses Stage 1.</p>
+                <strong>Near-saturated 50k tasks (≥96% EMA)</strong>
+                <p>Python code (96.6% EMA): 2-atom OMP lifts BLEU (9.82→10.84) and cuts loops 3.8×.</p>
               </div>
             </div>
             <div class="law-row law-s4">
-              <span class="law-badge">K=5/6, s=4 ★</span>
+              <span class="law-badge">K=5/4, s=4</span>
               <div>
-                <strong>Unsaturated 50k + Pretrained Prefix (80–92% EMA)</strong>
-                <p>XSum (90.8%), CNN/DM (92.4%, 4+2 scaffold for L=64), and 50k+Qwen3 WMT14 (80.1%): concentrating <code>s=4</code> onto 2 OMP levels sweeps ROUGE/chrF++, PPL &amp; speed.</p>
+                <strong>Large-vocabulary conditional tasks (80–92% EMA)</strong>
+                <p>XSum, CNN/DailyMail, and 50k WMT14: 4-atom OMP on two fine levels wins on quality, speed, and memory.</p>
               </div>
             </div>
           </div>
@@ -150,8 +226,8 @@
       <div class="panel-card">
         <div class="card-head">
           <div>
-            <h2>Verified Cross-Benchmark Summary Table</h2>
-            <p class="sub">All metrics audited directly from disk (<code>*</code> = zero-training tail-greedy T<sub>tail</sub>=0.0 GPT-2-Medium PPL).</p>
+            <h2>Cross-Benchmark Summary</h2>
+            <p class="sub"><code>*</code> indicates greedy tail-slot decoding (T<sub>tail</sub>=0.0).</p>
           </div>
           <div class="seg" id="table-filter-seg">
             <button data-group="ALL" class="active">All</button>
@@ -180,98 +256,87 @@
       <div class="panel-card">
         <div class="card-head">
           <div>
-            <h2>Why Naive OMP Failed: Latent Perturbation &amp; Code Flip-Rate Lab</h2>
-            <p class="sub">Inject small Gaussian noise ε into Stage-1 latents to simulate early Stage-2 errors. Unsigned <code>|⟨u,d⟩|</code> flips 2–6× more than EMA; signed correlation + fine-level hybrid fixes it.</p>
+            <h2>Why Naive OMP Failed: Code Flip-Rate Lab</h2>
+            <p class="sub">Small latent noise flips unsigned OMP codes 2–6× more than EMA; signed correlation on fine levels fixes it.</p>
           </div>
         </div>
 
-        <div class="controls-row">
-          <div class="field grow">
-            <label for="flip-preset">TinyStories Sample</label>
-            <select id="flip-preset"></select>
-          </div>
-          <div class="field">
-            <label for="flip-eps">Noise ε: <strong id="flip-eps-val">0.05</strong></label>
-            <input id="flip-eps" type="range" min="0.01" max="0.15" step="0.01" value="0.05" />
-          </div>
-          <div class="field">
-            <label for="flip-mode">Mode</label>
-            <select id="flip-mode">
-              <option value="cascaded" selected>Cascaded (real rollout)</option>
-              <option value="isolated">Isolated per level</option>
-            </select>
-          </div>
-          <button class="btn-primary" id="flip-run-btn">Run Perturbation</button>
+        <div class="toolbar">
+          <select id="flip-preset" class="toolbar-select" aria-label="TinyStories Sample"></select>
+          <button class="btn-primary" id="flip-run-btn">Run</button>
+          <details class="adv-drawer">
+            <summary>Options</summary>
+            <div class="adv-panel">
+              <div class="controls-row">
+                <div class="field">
+                  <label for="flip-eps">Noise ε: <strong id="flip-eps-val">0.05</strong></label>
+                  <input id="flip-eps" type="range" min="0.01" max="0.15" step="0.01" value="0.05" />
+                </div>
+                <div class="field">
+                  <label for="flip-mode">Mode</label>
+                  <select id="flip-mode">
+                    <option value="cascaded" selected>Cascaded (real rollout)</option>
+                    <option value="isolated">Isolated per level</option>
+                  </select>
+                </div>
+              </div>
+              <div class="field">
+                <label for="flip-text">Custom Story Text</label>
+                <textarea id="flip-text" rows="2" class="compact-ta"></textarea>
+              </div>
+            </div>
+          </details>
         </div>
 
-        <textarea id="flip-text" rows="2" class="compact-ta"></textarea>
         <div class="status-line" id="flip-status">Ready.</div>
         <div class="model-grid" id="flip-results"></div>
       </div>
     </section>
 
-    <!-- TAB 4: REGIME FLIP (WMT14 & LARGE TINYSTORIES) -->
-    <section class="tab-panel" id="tab-regime">
-      <div class="two-col">
-        <!-- WMT14 Official + Causal Flip -->
-        <div class="panel-card">
-          <div class="card-head">
-            <div>
-              <h2>WMT14 De→En: Official 264M NCM + Frozen OMP Probe</h2>
-              <p class="sub">Flipping only vocab (8k→50k) &amp; prefix encoder (raw→Qwen3-0.6B) reversed WMT14: <code>K=5 s=4</code> cuts rep <strong>5.5–8.1×</strong> vs. EMA (chrF++ 14.30 / 15.20).</p>
-            </div>
-          </div>
-
-          <div class="controls-row">
-            <div class="field grow">
-              <label for="wmt-preset">newstest2014 German Sentence</label>
-              <select id="wmt-preset"></select>
-            </div>
-            <div class="field narrow">
-              <label for="wmt-temp">Temp</label>
-              <input id="wmt-temp" type="number" value="0.7" min="0.1" max="1.5" step="0.1" />
-            </div>
-            <div class="field narrow">
-              <label for="wmt-topk">top-k</label>
-              <input id="wmt-topk" type="number" value="1" min="1" max="50" />
-            </div>
-          </div>
-
-          <div class="controls-row compact-row">
-            <label class="chk"><input type="checkbox" id="wmt-soft" checked /> Soft decisions (official NCM)</label>
-            <label class="chk"><input type="checkbox" id="wmt-probe" checked /> Run s=4 frozen-codebook OMP probe</label>
-            <button class="btn-primary" id="wmt-run-btn">Translate De→En</button>
-          </div>
-
-          <textarea id="wmt-german" rows="2" class="compact-ta" placeholder="German sentence..."></textarea>
-          <input id="wmt-ref" type="text" class="compact-inp" placeholder="Optional English reference" />
-          <div class="status-line" id="wmt-status">Click Translate (first call lazy-loads 264M official NCM).</div>
-          <div id="wmt-output"></div>
+    <!-- TAB 5: TINYSTORIES (12L DUAL-TRACK RACE) -->
+    <section class="tab-panel" id="tab-tsl">
+      <div class="toolbar-wrap">
+        <div class="toolbar">
+          <select id="tsl-preset" class="toolbar-select" aria-label="TinyStories Seed"></select>
+          <button type="button" class="btn-ghost" id="tsl-opts-btn" aria-expanded="false" aria-controls="tsl-opts-panel">Settings</button>
         </div>
-
-        <!-- Large TinyStories Saturation Boundary -->
-        <div class="panel-card">
-          <div class="card-head">
-            <div>
-              <h2>Large TinyStories (36M, 8k): Saturated EMA Boundary</h2>
-              <p class="sub">When EMA already hits 99.7% Stage-1 accuracy, shrinking OMP codebook <code>V=2048→512</code> removes crowding and closes 64% of the PPL gap (200→152 vs. 125).</p>
-            </div>
-          </div>
-
-          <div class="controls-row">
+        <div class="adv-panel" id="tsl-opts-panel" hidden>
+          <div class="controls-row compact-row">
             <div class="field narrow">
               <label for="tsl-temp">Temp</label>
-              <input id="tsl-temp" type="number" value="0.85" min="0.0" max="1.5" step="0.05" />
+              <input id="tsl-temp" type="number" value="0.85" min="0.1" max="1.5" step="0.05" />
             </div>
             <div class="field narrow">
-              <label for="tsl-seed">Seed</label>
-              <input id="tsl-seed" type="number" value="42" min="0" max="9999" />
+              <label for="tsl-seed">Custom Seed</label>
+              <input id="tsl-seed" type="number" value="42" min="0" max="99999" />
             </div>
-            <button class="btn-primary" id="tsl-run-btn">Generate Stories</button>
+            <button class="btn-primary" id="tsl-run-btn">Re-run</button>
           </div>
           <div class="status-line" id="tsl-status">Ready.</div>
-          <div class="stack-cards" id="tsl-results"></div>
         </div>
+      </div>
+
+      <div class="ncm-race" id="tsl-race-widget">
+        <div class="ncm-race__head">
+          <div class="ncm-race__context" id="tsl-context"></div>
+        </div>
+
+        <div id="tsl-stage-box">
+          <div class="ncm-race__muted" style="font-size:13px;padding:10px 0;">Loading TinyStories 12L dual-track race...</div>
+        </div>
+
+        <div class="ncm-race__controls" id="tsl-controls" hidden>
+          <button class="ncm-race__btn" type="button" id="tsl-play">Play</button>
+          <button class="ncm-race__btn" type="button" id="tsl-prev">‹ Prev</button>
+          <button class="ncm-race__btn" type="button" id="tsl-next">Next ›</button>
+          <span class="ncm-race__step-label" id="tsl-step-label">Level 1 of 12</span>
+          <span class="ncm-race__legend">
+            <span class="lg-chip"><i class="lg-dot ema"></i>Default 1-NN</span>
+            <span class="lg-chip"><i class="lg-dot omp"></i>4-Atom OMP</span>
+          </span>
+        </div>
+
+        <div class="ncm-probe" id="tsl-probe-box" hidden></div>
       </div>
     </section>
   </main>

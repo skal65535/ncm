@@ -254,6 +254,8 @@ def test_xsum_runtime_includes_track_a_specs_and_phase3_table(tmp_path: Path):
     assert meta["available"] is False
     ids = [v["id"] for v in meta["variants"]]
     assert ids == [
+        "showcase12l_ema_k9",
+        "showcase12l_omp_s4_k5_shared",
         "baseline",
         "a2_k6_chol_s2_coupled",
         "s4_k5_coupled_s0",
@@ -319,6 +321,12 @@ def test_multiscale_rvq_distances_and_wmt14_omp_probe(tmp_path: Path):
 
     probe = wmt_rt._run_tier1_omp_probe("hello world")
     assert len(probe["levels"]) == 2
+    assert probe["elapsed_1nn_ms"] >= 0.0
+    assert probe["elapsed_s4_ms"] >= 0.0
+    for lvl in probe["levels"]:
+        assert lvl["cum_ms_1nn"] >= 0.0
+        assert lvl["cum_ms_s4"] >= 0.0
+        assert lvl["cum_positions"] > 0
 
     # Exercise DemoRuntime._quantize_single_level on an rvq model as well
     demo_rt = DemoRuntime(tmp_path / "m")

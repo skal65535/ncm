@@ -7,6 +7,31 @@ const appState = {
   wmtMeta: null,
   xsumDecodeMode: "tail_greedy",
   tableFilter: "ALL",
+  race: {
+    variants: [],
+    challengerId: "showcase12l_omp_s4_k5_shared",
+    step: 0,
+    maxSteps: 9,
+    playing: false,
+    timer: null,
+    article: "",
+    reference: "",
+    initialized: false,
+  },
+  wmt: {
+    data: null,
+    step: 0,
+    playing: false,
+    timer: null,
+    initialized: false,
+  },
+  tsl: {
+    data: null,
+    step: 0,
+    playing: false,
+    timer: null,
+    initialized: false,
+  },
 };
 
 const $ = (id) => document.getElementById(id);
@@ -26,7 +51,24 @@ function setupTabs() {
       document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
       btn.classList.add("active");
       $(`tab-${btn.dataset.tab}`).classList.add("active");
+      if (btn.dataset.tab === "wmt14" && !appState.wmt.data && appState.wmtMeta?.official_available) {
+        runWmtTranslate();
+      }
+      if (btn.dataset.tab === "tsl" && !appState.tsl.data && appState.tslMeta?.available) {
+        runTsLarge();
+      }
     });
+  });
+}
+
+function bindSettingsToggle(btnId, panelId) {
+  const btn = $(btnId);
+  const panel = $(panelId);
+  if (!btn || !panel) return;
+  btn.addEventListener("click", () => {
+    const open = panel.hidden;
+    panel.hidden = !open;
+    btn.setAttribute("aria-expanded", open ? "true" : "false");
   });
 }
 
@@ -51,10 +93,22 @@ async function init() {
   appState.tslMeta = tslMeta;
   appState.wmtMeta = wmtMeta;
 
+  // Hide tabs whose checkpoints are not mounted on this server
+  const wmtTabBtn = $("main-tabs").querySelector('[data-tab="wmt14"]');
+  if (wmtTabBtn && !wmtMeta.official_available) wmtTabBtn.hidden = true;
+  const flipTabBtn = $("main-tabs").querySelector('[data-tab="flip"]');
+  if (flipTabBtn && !demoMeta.available) flipTabBtn.hidden = true;
+  const tslTabBtn = $("main-tabs").querySelector('[data-tab="tsl"]');
+  if (tslTabBtn && !tslMeta.available) tslTabBtn.hidden = true;
+
+  bindSettingsToggle("xsum-opts-btn", "xsum-opts-panel");
+  bindSettingsToggle("wmt-opts-btn", "wmt-opts-panel");
+  bindSettingsToggle("tsl-opts-btn", "tsl-opts-panel");
   initXSumTab(xsumMeta);
+  initWmtTab(wmtMeta);
   initParetoTab(xsumMeta);
   initFlipTab(demoMeta);
-  initRegimeTab(wmtMeta, tslMeta);
+  initTslTab(tslMeta);
 }
 
 /* ==================== TAB 1: BBC NEWS (XSUM) ==================== */
@@ -64,7 +118,9 @@ function initXSumTab(meta) {
   (meta.presets || []).forEach((p, idx) => {
     const opt = document.createElement("option");
     opt.value = String(idx);
-    opt.textContent = p.title;
+    const lead = (p.document || "").replace(/\s+/g, " ").trim();
+    const shortLead = lead.length > 72 ? `${lead.slice(0, 72)}…` : lead;
+    opt.textContent = `BBC #${idx}: ${shortLead}`;
     sel.appendChild(opt);
   });
 
@@ -139,47 +195,284 @@ async function runXSum() {
         : "Uniform Sampled (T=0.7)";
     $("xsum-status").textContent = `${data.n_doc_tokens} BBC tokens • ${modeTag} • ${data.elapsed_ms} ms total on ${data.device.toUpperCase()}`;
 
-    const grid = $("xsum-results");
-    grid.innerHTML = "";
-    data.variants.forEach((v) => {
-      const card = document.createElement("div");
-      const isStar = v.id === "s4_k5_coupled_s0";
-      card.className = `model-card${isStar ? " star" : ""}`;
-      const repPct = (v.health.word_repeat_rate * 100).toFixed(1);
-      const repCls = Number(repPct) <= 10 ? "good" : Number(repPct) <= 22 ? "warn" : "bad";
-      const rougeHtml = v.rouge
-        ? `<span class="badge good">R1 ${v.rouge.rouge1}</span><span class="badge">R2 ${v.rouge.rouge2}</span><span class="badge">RL ${v.rouge.rougeL}</span>`
-        : "";
-      const stagesHtml = (v.stage_texts || [])
-        .map(
-          (st, i) =>
-            `<div class="stage-row"><code>L${i} (${v.levels[i]} ${v.level_kinds[i]})</code><span>${esc(st || "—")}</span></div>`
-        )
-        .join("");
-
-      card.innerHTML = `
-        <div class="mc-head">
-          <span class="mc-title"><i class="dot" style="background:${esc(v.color)}"></i>${esc(v.short)}</span>
-          <span class="badge">${v.levels.length} passes • ${v.elapsed_ms} ms</span>
-        </div>
-        <p class="mc-summary">${esc(v.summary)}</p>
-        <div class="mc-badges">
-          ${rougeHtml}
-          <span class="badge ${repCls}">Rep ${repPct}%</span>
-          <span class="badge">H ${v.health.word_entropy_H.toFixed(2)}</span>
-        </div>
-        <details class="stages-details">
-          <summary>Show coarse-to-fine progression (L0 → L${v.levels.length - 1})</summary>
-          <div class="stage-list">${stagesHtml}</div>
-        </details>
-      `;
-      grid.appendChild(card);
-    });
+    updateRaceWidget(data.variants || [], $("xsum-article").value, $("xsum-ref").value);
   } catch (err) {
     $("xsum-status").textContent = `Error: ${err.message}`;
   } finally {
     btn.disabled = false;
   }
+}
+
+/* ==================== STANFORD BLOG-STYLE DUAL-TRACK TRAJECTORY ==================== */
+function normWord(w) {
+  return String(w || "").toLowerCase().replace(/[^a-z0-9'-]/g, "");
+}
+
+function initRaceControlsOnce() {
+  const r = appState.race;
+  if (r.initialized) return;
+  r.initialized = true;
+
+  $("race-play").addEventListener("click", () => setRacePlaying(!r.playing));
+  $("race-prev").addEventListener("click", () => {
+    setRacePlaying(false);
+    renderRaceStep(Math.max(0, r.step - 1), true);
+  });
+  $("race-next").addEventListener("click", () => {
+    setRacePlaying(false);
+    renderRaceStep(Math.min(r.maxSteps - 1, r.step + 1), true);
+  });
+}
+
+function setRacePlaying(flag) {
+  const r = appState.race;
+  r.playing = Boolean(flag);
+  if (r.timer) {
+    window.clearTimeout(r.timer);
+    r.timer = null;
+  }
+  const playBtn = $("race-play");
+  if (playBtn) {
+    playBtn.textContent = r.playing ? "Pause" : "Play";
+    playBtn.setAttribute("aria-pressed", r.playing ? "true" : "false");
+  }
+  if (!r.playing) return;
+  const delay = r.step >= r.maxSteps - 1 ? 6000 : 750;
+  r.timer = window.setTimeout(() => {
+    const next = r.step >= r.maxSteps - 1 ? 0 : r.step + 1;
+    renderRaceStep(next, true);
+    setRacePlaying(true);
+  }, delay);
+}
+
+function findRaceBaseline(variants) {
+  return (
+    variants.find((v) => v.id === "showcase12l_ema_k9") ||
+    variants.find((v) => v.id === "baseline") ||
+    variants[0]
+  );
+}
+
+function updateRaceWidget(variants, article, reference) {
+  initRaceControlsOnce();
+  const r = appState.race;
+  setRacePlaying(false);
+
+  const widget = $("ncm-race-widget");
+  const ema = findRaceBaseline(variants);
+  const challengers = variants.filter((v) => v.id !== ema?.id);
+  if (!ema || challengers.length === 0) {
+    widget.hidden = true;
+    return;
+  }
+
+  r.variants = variants;
+  r.article = article.trim();
+  r.reference = reference.trim();
+  r.maxSteps = Math.max(ema.levels.length, ...challengers.map((c) => c.levels.length));
+
+  if (!challengers.some((c) => c.id === r.challengerId)) {
+    const preferred =
+      challengers.find((c) => c.id === "showcase12l_omp_s4_k5_shared") ||
+      challengers.find((c) => c.id === "s4_k5_coupled_s0") ||
+      challengers[0];
+    r.challengerId = preferred.id;
+  }
+
+  const artSnippet = r.article.length > 260 ? `${r.article.slice(0, 260)}…` : r.article;
+  const refLine = r.reference
+    ? `<div><strong>BBC Reference:</strong> ${esc(r.reference)}</div>`
+    : "";
+  $("race-context").innerHTML = `<div><strong>Article:</strong> ${esc(artSnippet)}</div>${refLine}`;
+
+  widget.hidden = false;
+  renderRaceVariants();
+  const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (reducedMotion) {
+    renderRaceStep(r.maxSteps - 1, false);
+  } else {
+    renderRaceStep(0, true);
+    setRacePlaying(true);
+  }
+}
+
+function renderHighlightedSummary(text) {
+  const words = String(text || "").trim() ? String(text).trim().split(/\s+/) : [];
+  if (!words.length) return `<span class="ncm-race__muted">—</span>`;
+  return words
+    .map((w, wi) => {
+      const nw = normWord(w);
+      const isRep = wi > 0 && nw.length > 0 && normWord(words[wi - 1]) === nw;
+      return `<span class="ncm-race__word${isRep ? " is-repeat" : ""}">${esc(w)}</span>`;
+    })
+    .join("");
+}
+
+function renderRaceVariants() {
+  const r = appState.race;
+  const host = $("race-variants");
+  if (!host) return;
+  const ema = findRaceBaseline(r.variants);
+  const others = r.variants.filter((v) => v.id !== ema?.id && v.id !== r.challengerId);
+  if (!others.length) {
+    host.innerHTML = "";
+    return;
+  }
+
+  const cardsHtml = others
+    .map((v) => {
+      const repPct = (v.health.word_repeat_rate * 100).toFixed(1);
+      const repCls = Number(repPct) <= 10 ? "is-good" : Number(repPct) >= 20 ? "is-bad" : "";
+      const spx = ema && v.elapsed_ms > 0 ? (ema.elapsed_ms / v.elapsed_ms).toFixed(1) : null;
+      const spTag = spx && Number(spx) > 1.05 ? ` · ${spx}× faster` : "";
+      const rHtml = v.rouge
+        ? `<span>R1 <strong>${v.rouge.rouge1}</strong></span><span>RL <strong>${v.rouge.rougeL}</strong></span>`
+        : "";
+      return `
+        <button type="button" class="ncm-var-card" data-pick-variant="${esc(v.id)}" title="Click to compare against EMA above">
+          <div class="ncm-var-card__head">
+            <span>${esc(v.short)}</span>
+            <span class="ncm-var-card__meta">${v.levels.length} passes · ${Math.round(v.elapsed_ms)} ms${spTag}</span>
+          </div>
+          <div class="ncm-var-card__text">${renderHighlightedSummary(v.summary)}</div>
+          <div class="ncm-var-card__foot">
+            ${rHtml}
+            <span class="${repCls}">Rep ${repPct}%</span>
+            <span>H ${v.health.word_entropy_H.toFixed(2)}</span>
+          </div>
+        </button>
+      `;
+    })
+    .join("");
+
+  host.innerHTML = `
+    <div class="ncm-race__variants-head">
+      <span>Other Sparse-OMP Variants</span>
+      <span>Click any variant to load its trajectory above</span>
+    </div>
+    <div class="ncm-race__variants-grid">${cardsHtml}</div>
+  `;
+
+  host.querySelectorAll("[data-pick-variant]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      r.challengerId = btn.dataset.pickVariant;
+      setRacePlaying(false);
+      renderRaceVariants();
+      renderRaceStep(0, true);
+      setRacePlaying(true);
+    });
+  });
+}
+
+function renderRaceTrack(container, variant, globalStep, maxSteps, animate, isOmp, emaLen, emaMs) {
+  const K = variant.levels.length;
+  const localIdx = Math.min(globalStep, K - 1);
+  const justFinishedOrDone = isOmp && globalStep >= K - 1 && K < emaLen;
+  const isWaitingAfterDone = isOmp && globalStep > K - 1;
+  const text = (variant.stage_texts || [])[localIdx] || "";
+  const prevText = localIdx > 0 ? (variant.stage_texts || [])[localIdx - 1] || "" : "";
+  const prevWords = prevText ? prevText.trim().split(/\s+/).map(normWord) : [];
+  const words = text.trim() ? text.trim().split(/\s+/) : [];
+
+  const sm = (variant.stage_metrics || [])[localIdx] || {};
+  const r1 = sm.rouge1;
+  const rep = sm.repeat_pct;
+
+  // Live ticking stopwatch + speedup pill
+  const totalMs = Number(variant.elapsed_ms || 0);
+  const curMs = Math.round(totalMs * ((localIdx + 1) / K));
+  const speedup = isOmp && emaMs > 0 && totalMs > 0 ? emaMs / totalMs : null;
+  const speedText = isOmp
+    ? `${curMs} ms${speedup && speedup > 1.05 ? ` · ${speedup.toFixed(1)}× faster` : ""}`
+    : `${curMs} / ${Math.round(totalMs)} ms`;
+  const speedHtml = `<span class="ncm-race__speed" title="Live wall-clock latency on this run">${speedText}</span>`;
+
+  // Segmented bar aligned on the shared maxSteps grid
+  let segsHtml = "";
+  for (let i = 0; i < K; i++) {
+    const kind = (variant.level_kinds || [])[i] === "ema" ? "kind-ema" : "kind-omp";
+    const complete = i <= localIdx ? "is-complete" : "";
+    const current = i === localIdx ? "is-current" : "";
+    const tip = `Level ${i + 1}/${K}: ${variant.levels[i]} pos (${variant.level_kinds[i]})`;
+    segsHtml += `<button type="button" class="ncm-race__seg ${kind} ${complete} ${current}" data-race-step="${i}" title="${esc(tip)}" aria-label="${esc(tip)}"></button>`;
+  }
+  if (K < maxSteps) {
+    const saved = maxSteps - K;
+    const pct = Math.round((saved / maxSteps) * 100);
+    segsHtml += `<div class="ncm-race__saved" style="grid-column: span ${saved};">−${saved} passes (−${pct}%)</div>`;
+  }
+
+  const doneBadge =
+    isOmp && K < emaLen
+      ? `<span class="ncm-race__done-pill${justFinishedOrDone ? "" : " is-hidden"}">✓ Finished at pass ${K}/${maxSteps}</span>`
+      : "";
+
+  const kindLabel = (variant.level_kinds || [])[localIdx] === "ema" ? "EMA 1-NN" : `OMP s=${variant.sparsity}`;
+  const scoreHtml =
+    r1 !== null && r1 !== undefined
+      ? `<span><span class="ncm-race__muted">ROUGE-1 </span><span class="ncm-race__score">${Number(r1).toFixed(1)}</span></span>`
+      : "";
+  const repCls = rep !== undefined ? (rep >= 20 ? "is-bad" : rep <= 10 ? "is-good" : "") : "";
+  const repHtml =
+    rep !== undefined ? `<span class="ncm-race__rep ${repCls}">Rep ${Number(rep).toFixed(1)}%</span>` : "";
+
+  const meterPct = r1 !== null && r1 !== undefined ? Math.min(100, Math.max(0, Number(r1) * 2.2)) : Math.round(((localIdx + 1) / K) * 100);
+
+  const wordsHtml = words.length
+    ? words
+        .map((w, wi) => {
+          const nw = normWord(w);
+          const changed = animate && !isWaitingAfterDone && prevWords[wi] !== nw;
+          const isRep = wi > 0 && nw.length > 0 && normWord(words[wi - 1]) === nw;
+          const cls = `ncm-race__word${changed ? " is-changed" : ""}${isRep ? " is-repeat" : ""}`;
+          return `<span class="${cls}">${esc(w)}</span>`;
+        })
+        .join("")
+    : `<span class="ncm-race__muted">—</span>`;
+
+  container.innerHTML = `
+    <div class="ncm-race__levels" style="grid-template-columns: repeat(${maxSteps}, 1fr);" role="tablist">
+      ${segsHtml}
+    </div>
+    <div class="ncm-race__status">
+      <div>
+        <strong>${esc(variant.short)}</strong>
+        <span class="ncm-race__muted"> · Level ${localIdx + 1} of ${K} (${variant.levels[localIdx]} pos, ${esc(kindLabel)})</span>
+        ${doneBadge}
+      </div>
+      <div class="ncm-race__metrics">
+        ${speedHtml}
+        ${scoreHtml}
+        ${repHtml}
+      </div>
+    </div>
+    <div class="ncm-race__meter" role="progressbar" aria-valuenow="${meterPct.toFixed(0)}" aria-valuemin="0" aria-valuemax="100">
+      <div class="ncm-race__meter-fill" style="width:${meterPct.toFixed(1)}%;"></div>
+    </div>
+    <div class="ncm-race__output" aria-live="polite">${wordsHtml}</div>
+  `;
+
+  container.querySelectorAll("[data-race-step]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      setRacePlaying(false);
+      renderRaceStep(Number(btn.dataset.raceStep), true);
+    });
+  });
+}
+
+function renderRaceStep(step, animate) {
+  const r = appState.race;
+  const ema = findRaceBaseline(r.variants);
+  const omp = r.variants.find((v) => v.id === r.challengerId) || r.variants[1];
+  if (!ema || !omp) return;
+
+  r.step = Math.max(0, Math.min(step, r.maxSteps - 1));
+  renderRaceTrack($("race-track-ema"), ema, r.step, r.maxSteps, animate, false, ema.levels.length, ema.elapsed_ms);
+  renderRaceTrack($("race-track-omp"), omp, r.step, r.maxSteps, animate, true, ema.levels.length, ema.elapsed_ms);
+
+  $("race-step-label").textContent = `Pass ${r.step + 1} of ${r.maxSteps}`;
+  $("race-prev").disabled = r.step === 0;
+  $("race-next").disabled = r.step >= r.maxSteps - 1;
 }
 
 /* ==================== TAB 2: PARETO & HEADROOM LAW ==================== */
@@ -206,35 +499,35 @@ function renderParetoChart(points) {
 
   let out = "";
   for (let x = 6; x <= 13; x++) {
-    out += `<line x1="${mx(x)}" y1="${pt}" x2="${mx(x)}" y2="${pt + ph}" stroke="#1e293b" stroke-width="1"/>`;
-    out += `<text x="${mx(x)}" y="${pt + ph + 16}" fill="#94a3b8" font-size="10.5" text-anchor="middle">${x} ms</text>`;
+    out += `<line x1="${mx(x)}" y1="${pt}" x2="${mx(x)}" y2="${pt + ph}" stroke="#eceef1" stroke-width="1"/>`;
+    out += `<text x="${mx(x)}" y="${pt + ph + 16}" fill="#6b7280" font-size="10.5" text-anchor="middle">${x} ms</text>`;
   }
   for (let y = 11; y <= 18; y++) {
-    out += `<line x1="${pl}" y1="${my(y)}" x2="${pl + pw}" y2="${my(y)}" stroke="#1e293b" stroke-width="1"/>`;
-    out += `<text x="${pl - 7}" y="${my(y) + 3.5}" fill="#94a3b8" font-size="10.5" text-anchor="end">${y}</text>`;
+    out += `<line x1="${pl}" y1="${my(y)}" x2="${pl + pw}" y2="${my(y)}" stroke="#eceef1" stroke-width="1"/>`;
+    out += `<text x="${pl - 7}" y="${my(y) + 3.5}" fill="#6b7280" font-size="10.5" text-anchor="end">${y}</text>`;
   }
-  out += `<rect x="${pl}" y="${pt}" width="${pw}" height="${ph}" fill="none" stroke="#334155" stroke-width="1"/>`;
-  out += `<text x="${pl + pw / 2}" y="${H - 8}" fill="#cbd5e1" font-size="11" text-anchor="middle">NCM Rollout Latency (ms/summary, awake MPS — lower is faster)</text>`;
-  out += `<text x="15" y="${pt + ph / 2}" fill="#cbd5e1" font-size="11" text-anchor="middle" transform="rotate(-90 15 ${pt + ph / 2})">Greedy ROUGE-1</text>`;
-  out += `<rect x="${pl + pw - 134}" y="${pt + 8}" width="126" height="20" rx="4" fill="rgba(16,185,129,0.14)" stroke="rgba(16,185,129,0.45)"/>`;
-  out += `<text x="${pl + pw - 71}" y="${pt + 21.5}" fill="#10b981" font-size="10" font-weight="700" text-anchor="middle">← Faster &amp; Better</text>`;
+  out += `<rect x="${pl}" y="${pt}" width="${pw}" height="${ph}" fill="none" stroke="#cbd2dc" stroke-width="1"/>`;
+  out += `<text x="${pl + pw / 2}" y="${H - 8}" fill="#374151" font-size="11" text-anchor="middle">NCM Rollout Latency (ms/summary — lower is faster)</text>`;
+  out += `<text x="15" y="${pt + ph / 2}" fill="#374151" font-size="11" text-anchor="middle" transform="rotate(-90 15 ${pt + ph / 2})">Greedy ROUGE-1</text>`;
+  out += `<rect x="${pl + pw - 134}" y="${pt + 8}" width="126" height="20" rx="4" fill="#ecfdf5" stroke="#6ee7b7"/>`;
+  out += `<text x="${pl + pw - 71}" y="${pt + 21.5}" fill="#047857" font-size="10" font-weight="700" text-anchor="middle">← Faster &amp; Better</text>`;
 
   // EMA degradation guide
   const e9 = points.find((p) => p.id === "ema_k9");
   const e6 = points.find((p) => p.id === "ema_k6");
   if (e9 && e6) {
-    out += `<line x1="${mx(e9.ms)}" y1="${my(e9.r1)}" x2="${mx(e6.ms)}" y2="${my(e6.r1)}" stroke="#64748b" stroke-dasharray="4,3" stroke-width="1.4"/>`;
+    out += `<line x1="${mx(e9.ms)}" y1="${my(e9.r1)}" x2="${mx(e6.ms)}" y2="${my(e6.r1)}" stroke="#9ca3af" stroke-dasharray="4,3" stroke-width="1.4"/>`;
   }
 
   points.forEach((p, idx) => {
     const cx = mx(p.ms), cy = my(p.r1);
     const r = p.group === "star" ? 7.5 : 5.6;
-    out += `<circle class="pt-dot" data-idx="${idx}" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${r}" fill="${p.color}" stroke="#080d17" stroke-width="1.5" style="cursor:pointer"/>`;
+    out += `<circle class="pt-dot" data-idx="${idx}" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${r}" fill="${p.color}" stroke="#ffffff" stroke-width="1.5" style="cursor:pointer"/>`;
     if (["ema_k9", "ema_k6", "s2_k6", "s4_k5", "s4_k4"].includes(p.id)) {
       const dy = p.id === "ema_k6" ? 15 : -10;
       const dx = p.id === "s4_k4" ? 10 : 0;
       const anc = p.id === "s4_k4" ? "start" : "middle";
-      out += `<text x="${(cx + dx).toFixed(1)}" y="${(cy + dy).toFixed(1)}" fill="#e2e8f0" font-size="10" font-weight="${p.id === "s4_k5" ? "700" : "500"}" text-anchor="${anc}">${esc(p.label.split(" (")[0])}</text>`;
+      out += `<text x="${(cx + dx).toFixed(1)}" y="${(cy + dy).toFixed(1)}" fill="#111827" font-size="10" font-weight="${p.id === "s4_k5" ? "700" : "500"}" text-anchor="${anc}">${esc(p.label.split(" (")[0])}</text>`;
     }
   });
   svg.innerHTML = out;
@@ -318,30 +611,31 @@ async function runFlip() {
 
     const grid = $("flip-results");
     grid.innerHTML = "";
-    data.variants.forEach((v) => {
+    (data.variants || []).forEach((v) => {
       const card = document.createElement("div");
       card.className = `model-card${v.id === "track_hybrid_signed" ? " star" : ""}`;
-      const meanFlip = (v.mean_flip_rate * 100).toFixed(1);
-      const cls = v.mean_flip_rate < 0.06 ? "good" : v.mean_flip_rate < 0.14 ? "warn" : "bad";
-      const maxF = Math.max(...v.per_level_flip_rate, 0.25);
-      const barsHtml = v.per_level_flip_rate
+      const meanFlipPct = Number(v.mean_flip_pct ?? 0);
+      const cls = meanFlipPct < 6.0 ? "good" : meanFlipPct < 14.0 ? "warn" : "bad";
+      const rates = Array.isArray(v.flip_rates) ? v.flip_rates : [];
+      const maxF = Math.max(...rates, 25.0);
+      const barsHtml = rates
         .map((f, i) => {
-          const h = Math.max(4, Math.round((f / maxF) * 100));
-          return `<div class="flip-bar-col" title="L${i}: ${(f * 100).toFixed(1)}% flip"><div class="flip-bar" style="height:${h}%;background:${esc(v.color)}"></div><span class="flip-bar-lbl">${i}</span></div>`;
+          const h = Math.max(4, Math.round((Number(f) / maxF) * 100));
+          return `<div class="flip-bar-col" title="L${i}: ${Number(f).toFixed(1)}% flip"><div class="flip-bar" style="height:${h}%;background:${esc(v.color)}"></div><span class="flip-bar-lbl">${i}</span></div>`;
         })
         .join("");
 
       card.innerHTML = `
         <div class="mc-head">
           <span class="mc-title"><i class="dot" style="background:${esc(v.color)}"></i>${esc(v.short)}</span>
-          <span class="badge ${cls}">Mean Flip ${meanFlip}%</span>
+          <span class="badge ${cls}">Mean Flip ${meanFlipPct.toFixed(1)}%</span>
         </div>
         <div class="flip-bars">${barsHtml}</div>
         <div class="mc-badges">
-          <span class="badge">Token Match ${(v.perturbed_token_match * 100).toFixed(1)}%</span>
-          <span class="badge">Clean Acc ${(v.clean_token_acc * 100).toFixed(1)}%</span>
+          <span class="badge">Noisy Acc ${Number(v.noisy_acc ?? 0).toFixed(1)}%</span>
+          <span class="badge">Clean Acc ${Number(v.clean_acc ?? 0).toFixed(1)}%</span>
         </div>
-        <p class="mc-summary">${esc(v.perturbed_text)}</p>
+        <p class="mc-summary">${esc(v.noisy_text || "—")}</p>
       `;
       grid.appendChild(card);
     });
@@ -352,50 +646,294 @@ async function runFlip() {
   }
 }
 
-/* ==================== TAB 4: REGIME FLIP (WMT14 & LARGE TS) ==================== */
-function initRegimeTab(wmtMeta, tslMeta) {
+/* ==================== TAB 2: WMT14 DE->EN (OFFICIAL 264M + FROZEN OMP PROBE) ==================== */
+function initWmtTab(wmtMeta) {
   const wSel = $("wmt-preset");
   wSel.innerHTML = "";
-  (wmtMeta.official_presets || []).forEach((p, idx) => {
+  const wPresets = wmtMeta.presets || [];
+  wPresets.forEach((p, idx) => {
     const opt = document.createElement("option");
     opt.value = String(idx);
     opt.textContent = p.title;
     wSel.appendChild(opt);
   });
   const syncWmt = () => {
-    const p = (wmtMeta.official_presets || [])[Number(wSel.value) || 0];
+    const p = wPresets[Number(wSel.value) || 0];
     if (p) {
-      $("wmt-german").value = p.de;
-      $("wmt-ref").value = p.en;
+      $("wmt-german").value = p.german || "";
+      $("wmt-ref").value = p.english || "";
+      $("wmt-context").innerHTML = `
+        <div><strong>German:</strong> ${esc(p.german || "")}</div>
+        ${p.english ? `<div><strong>Reference:</strong> ${esc(p.english)}</div>` : ""}
+      `;
     }
   };
-  wSel.addEventListener("change", syncWmt);
+  wSel.addEventListener("change", () => {
+    syncWmt();
+    if (wmtMeta.official_available) runWmtTranslate();
+  });
   syncWmt();
 
   $("wmt-soft").addEventListener("change", syncWmtSoftControls);
   syncWmtSoftControls();
   $("wmt-run-btn").addEventListener("click", () => runWmtTranslate());
 
-  $("tsl-run-btn").addEventListener("click", () => runTsLarge());
-  if (!tslMeta.available) {
-    $("tsl-status").textContent = "Large TinyStories checkpoints not loaded.";
-  } else {
-    $("tsl-status").textContent = `${tslMeta.variants.length} Large TinyStories models ready on ${tslMeta.device.toUpperCase()}.`;
+  if (!appState.wmt.initialized) {
+    appState.wmt.initialized = true;
+    $("wmt-play").addEventListener("click", () => setWmtPlaying(!appState.wmt.playing));
+    $("wmt-prev").addEventListener("click", () => {
+      setWmtPlaying(false);
+      renderWmtStep(Math.max(0, appState.wmt.step - 1), true);
+    });
+    $("wmt-next").addEventListener("click", () => {
+      setWmtPlaying(false);
+      renderWmtStep(Math.min(wmtEffectiveMaxSteps(appState.wmt.data) - 1, appState.wmt.step + 1), true);
+    });
   }
+}
+
+function wmtEffectiveMaxSteps(data) {
+  const pLevels = data?.omp_probe?.levels || [];
+  if (!pLevels.length) return data?.level_texts?.length || 1;
+  const K = pLevels.length;
+  const fNn = pLevels.findIndex((r) => r.acc_1nn_pct >= 99.9);
+  const fOmp = pLevels.findIndex((r) => r.acc_s4_pct >= 99.9);
+  const endNn = fNn >= 0 ? fNn : K - 1;
+  const endOmp = fOmp >= 0 ? fOmp : K - 1;
+  return Math.max(endNn, endOmp) + 1;
+}
+
+function setWmtPlaying(flag) {
+  const w = appState.wmt;
+  w.playing = Boolean(flag);
+  if (w.timer) {
+    window.clearTimeout(w.timer);
+    w.timer = null;
+  }
+  const btn = $("wmt-play");
+  if (btn) btn.textContent = w.playing ? "Pause" : "Play";
+  if (!w.playing || !w.data) return;
+  const n = wmtEffectiveMaxSteps(w.data);
+  const delay = w.step >= n - 1 ? 6000 : 750;
+  w.timer = window.setTimeout(() => {
+    renderWmtStep(w.step >= n - 1 ? 0 : w.step + 1, true);
+    setWmtPlaying(true);
+  }, delay);
+}
+
+function renderWmtStep(step, animate) {
+  const w = appState.wmt;
+  if (!w.data) return;
+  const probe = w.data.omp_probe;
+  const pLevels = probe?.levels || [];
+  const hasProbe = pLevels.length > 0;
+  const texts = w.data.level_texts || [];
+  const bleus = w.data.level_bleus || [];
+  const levels = w.data.levels || [];
+  const K = hasProbe ? pLevels.length : texts.length;
+  const maxStep = hasProbe ? wmtEffectiveMaxSteps(w.data) : K;
+  w.step = Math.max(0, Math.min(step, maxStep - 1));
+
+  if (hasProbe) {
+    const first100Nn = pLevels.findIndex((r) => r.acc_1nn_pct >= 99.9);
+    const first100Omp = pLevels.findIndex((r) => r.acc_s4_pct >= 99.9);
+
+    const buildTrack = (isOmp) => {
+      const stopIdx = isOmp
+        ? (first100Omp >= 0 ? first100Omp : K - 1)
+        : (first100Nn >= 0 ? first100Nn : K - 1);
+      const localIdx = Math.min(w.step, stopIdx);
+      const isDoneLocked = (isOmp ? first100Omp >= 0 : first100Nn >= 0) && w.step >= stopIdx;
+      const isWaitingAfterDone = w.step > stopIdx;
+      const row = pLevels[localIdx];
+      const prevRow = localIdx > 0 ? pLevels[localIdx - 1] : null;
+      const text = isOmp ? row.text_s4 || "" : row.text_1nn || "";
+      const prevText = prevRow ? (isOmp ? prevRow.text_s4 || "" : prevRow.text_1nn || "") : "";
+      const prevWords = prevText.trim() ? prevText.trim().split(/\s+/).map(normWord) : [];
+      const words = text.trim() ? text.trim().split(/\s+/) : [];
+      const acc = Number(isOmp ? row.acc_s4_pct : row.acc_1nn_pct);
+      const mse = Number(isOmp ? row.rel_mse_s4 : row.rel_mse_1nn);
+      const kindCls = isOmp ? "kind-omp" : "kind-ema";
+
+      const activeSegs = stopIdx + 1;
+      let segsHtml = "";
+      for (let i = 0; i < activeSegs; i++) {
+        const complete = i <= localIdx ? "is-complete" : "";
+        const cur = i === localIdx ? "is-current" : "";
+        segsHtml += `<button type="button" class="ncm-race__seg ${kindCls} ${complete} ${cur}" data-wmt-step="${i}" title="Level ${i + 1}/${K} (${pLevels[i].level_len} pos)"></button>`;
+      }
+      if (activeSegs < maxStep) {
+        const saved = maxStep - activeSegs;
+        segsHtml += `<div class="ncm-race__saved" style="grid-column: span ${saved};">−${saved} ${saved === 1 ? "level" : "levels"} saved</div>`;
+      }
+
+      const wordsHtml = words.length
+        ? words
+            .map((wd, wi) => {
+              const nw = normWord(wd);
+              const changed = animate && !isWaitingAfterDone && prevWords[wi] !== nw;
+              const isRep = wi > 0 && nw.length > 0 && normWord(words[wi - 1]) === nw;
+              return `<span class="ncm-race__word${changed ? " is-changed" : ""}${isRep ? " is-repeat" : ""}">${esc(wd)}</span>`;
+            })
+            .join("")
+        : `<span class="ncm-race__muted">—</span>`;
+
+      let doneBadge = "";
+      if (isOmp && first100Omp >= 0) {
+        const otherEnd = first100Nn >= 0 ? first100Nn : K - 1;
+        const diff = otherEnd - first100Omp;
+        const extra = diff > 0 ? ` (−${diff} ${diff === 1 ? "lvl" : "lvls"})` : "";
+        const vis = isDoneLocked ? "" : " is-hidden";
+        doneBadge = `<span class="ncm-race__done-pill${vis}">✓ 100% @ L${first100Omp + 1}${extra}</span>`;
+      } else if (!isOmp && first100Nn >= 0) {
+        const vis = isDoneLocked ? "" : " is-hidden";
+        doneBadge = `<span class="ncm-race__done-pill${vis}" style="background:#fef3c7;color:#92400e;">✓ 100% @ L${first100Nn + 1}</span>`;
+      }
+
+      const curMs = Number(isOmp ? row.cum_ms_s4 : row.cum_ms_1nn);
+      const totalTrackMs = Number(isOmp ? pLevels[stopIdx].cum_ms_s4 : pLevels[stopIdx].cum_ms_1nn);
+      const speedPill = Number.isFinite(curMs)
+        ? `<span class="ncm-race__speed" title="${
+            isOmp
+              ? "Stage 1 Cholesky-OMP encode time on this device (4 sequential codebook scans + Cholesky solves; Stage 2 generation skips OMP)"
+              : "Stage 1 1-NN encode time on this device (1 codebook scan)"
+          }">${curMs.toFixed(1)} / ${totalTrackMs.toFixed(1)} ms</span>`
+        : "";
+
+      return `
+        <div class="ncm-race__track${isOmp ? " is-omp" : ""}">
+          <div class="ncm-race__levels" style="grid-template-columns: repeat(${maxStep}, 1fr);">${segsHtml}</div>
+          <div class="ncm-race__status">
+            <div>
+              <strong>${isOmp ? "4-Atom OMP" : "Default 1-NN"}</strong>
+              <span class="ncm-race__muted"> · L${localIdx + 1}/${activeSegs} (${row.level_len} pos)</span>
+              ${doneBadge}
+            </div>
+            <div class="ncm-race__metrics">
+              ${speedPill}
+              <span class="ncm-race__slot-acc"><span class="ncm-race__muted">Acc </span><span class="ncm-race__score">${acc.toFixed(1)}%</span></span>
+              <span class="ncm-race__slot-mse ncm-race__muted">MSE ${mse.toFixed(3)}</span>
+            </div>
+          </div>
+          <div class="ncm-race__meter"><div class="ncm-race__meter-fill" style="width:${Math.min(100, Math.max(0, acc)).toFixed(1)}%;"></div></div>
+          <div class="ncm-race__output" aria-live="polite">${wordsHtml}</div>
+        </div>
+      `;
+    };
+
+    $("wmt-stage-box").innerHTML = `<div style="display:flex;flex-direction:column;gap:14px;">${buildTrack(false)}${buildTrack(true)}</div>`;
+  } else {
+    const text = texts[w.step] || "";
+    const prevText = w.step > 0 ? texts[w.step - 1] || "" : "";
+    const prevWords = prevText.trim() ? prevText.trim().split(/\s+/).map(normWord) : [];
+    const words = text.trim() ? text.trim().split(/\s+/) : [];
+    const bleu = bleus[w.step];
+    let segsHtml = "";
+    for (let i = 0; i < K; i++) {
+      segsHtml += `<button type="button" class="ncm-race__seg kind-ema ${i <= w.step ? "is-complete" : ""} ${i === w.step ? "is-current" : ""}" data-wmt-step="${i}"></button>`;
+    }
+    const wordsHtml = words.length
+      ? words.map((wd, wi) => `<span class="ncm-race__word${animate && prevWords[wi] !== normWord(wd) ? " is-changed" : ""}">${esc(wd)}</span>`).join("")
+      : `<span class="ncm-race__muted">—</span>`;
+    const scoreHtml = bleu !== null && bleu !== undefined ? `<span><span class="ncm-race__muted">BLEU </span><span class="ncm-race__score">${Number(bleu).toFixed(1)}</span></span>` : "";
+    const devLabel = (w.data.device || "cpu").toUpperCase();
+    const totalGenMs = Math.round(Number(w.data.elapsed_ms || 0));
+    const curGenMs = Math.round(totalGenMs * ((w.step + 1) / K));
+    const genPill = `<span class="ncm-race__speed">${curGenMs} / ${totalGenMs} ms (${esc(devLabel)})</span>`;
+    const meterPct = bleu !== null && bleu !== undefined ? Math.min(100, Math.max(0, Number(bleu))) : Math.round(((w.step + 1) / K) * 100);
+    $("wmt-stage-box").innerHTML = `
+      <div class="ncm-race__track">
+        <div class="ncm-race__levels" style="grid-template-columns: repeat(${K}, 1fr);">${segsHtml}</div>
+        <div class="ncm-race__status">
+          <div><strong>Official 264M NCM</strong> <span class="ncm-race__muted">· Level ${w.step + 1} of ${K} (${levels[w.step]} pos)</span></div>
+          <div class="ncm-race__metrics">${genPill}${scoreHtml}</div>
+        </div>
+        <div class="ncm-race__meter"><div class="ncm-race__meter-fill" style="width:${meterPct.toFixed(1)}%;"></div></div>
+        <div class="ncm-race__output" aria-live="polite">${wordsHtml}</div>
+      </div>
+    `;
+  }
+
+  $("wmt-stage-box").querySelectorAll("[data-wmt-step]").forEach((b) => {
+    b.addEventListener("click", () => {
+      setWmtPlaying(false);
+      renderWmtStep(Number(b.dataset.wmtStep), true);
+    });
+  });
+
+  $("wmt-controls").hidden = false;
+  $("wmt-step-label").textContent = `Level ${w.step + 1} of ${maxStep}`;
+  $("wmt-prev").disabled = w.step === 0;
+  $("wmt-next").disabled = w.step >= maxStep - 1;
+  renderWmtProbe(w.data, w.step);
+}
+
+function renderWmtProbe(data, stepIdx) {
+  const box = $("wmt-probe-box");
+  const probe = data?.omp_probe;
+  if (!probe || !probe.levels || !probe.levels.length) {
+    box.hidden = true;
+    return;
+  }
+  const idx = Math.max(0, Math.min(stepIdx ?? probe.levels.length - 1, probe.levels.length - 1));
+  const maxMse = Math.max(...probe.levels.map((r) => Math.max(r.rel_mse_1nn, r.rel_mse_s4)), 0.5);
+  const barsHtml = probe.levels
+    .map((r, bi) => {
+      const h1 = Math.max(4, Math.round((r.rel_mse_1nn / maxMse) * 100));
+      const h4 = Math.max(4, Math.round((r.rel_mse_s4 / maxMse) * 100));
+      const op = bi === idx ? "1" : "0.42";
+      return `<div class="ncm-probe__bar-pair" style="opacity:${op};cursor:pointer;" data-wmt-probe-step="${bi}" title="Level ${bi + 1} (${r.level_len} pos): 1-NN MSE ${r.rel_mse_1nn.toFixed(3)} vs OMP s=4 ${r.rel_mse_s4.toFixed(3)}"><div class="ncm-probe__bar is-nn" style="height:${h1}%"></div><div class="ncm-probe__bar is-omp" style="height:${h4}%"></div></div>`;
+    })
+    .join("");
+
+  const bleuPill =
+    data.bleu4 !== null && data.bleu4 !== undefined
+      ? `<span class="ncm-race__score">BLEU ${Number(data.bleu4).toFixed(1)}</span>`
+      : "";
+  const devLabel = (data.device || "cpu").toUpperCase();
+  const genTimePill = `<span class="ncm-race__speed" title="Official 264M NCM 11-level free-running generation latency">264M gen ${Math.round(Number(data.elapsed_ms || 0))} ms (${esc(devLabel)})</span>`;
+
+  box.innerHTML = `
+    <div class="ncm-probe__head">
+      <span class="ncm-probe__title">Official 264M NCM Free-Running Translation &amp; Per-Level MSE (amber 1-NN vs. green OMP s=4)</span>
+      <span class="ncm-race__metrics">${genTimePill}${bleuPill}<span class="ncm-race__done-pill">−${Number(probe.mse_drop_pct).toFixed(1)}% mean MSE</span></span>
+    </div>
+    <div class="ncm-probe__card" style="background:#f9fafb;">
+      <div class="ncm-probe__text" style="min-height:auto;">${esc(data.translation || "—")}</div>
+    </div>
+    <div class="ncm-probe__bars" style="grid-template-columns: repeat(${probe.levels.length}, 1fr);" aria-label="Per-level relative MSE comparison (amber 1-NN vs green OMP s=4)">
+      ${barsHtml}
+    </div>
+  `;
+  box.querySelectorAll("[data-wmt-probe-step]").forEach((el) => {
+    el.addEventListener("click", () => {
+      setWmtPlaying(false);
+      renderWmtStep(Number(el.dataset.wmtProbeStep), true);
+    });
+  });
+  box.hidden = false;
 }
 
 async function runWmtTranslate() {
   const btn = $("wmt-run-btn");
   btn.disabled = true;
-  $("wmt-status").textContent = "Translating with 264M official NCM...";
+  setWmtPlaying(false);
+  $("wmt-status").textContent = "Running official 264M NCM translator + frozen OMP probe...";
+  $("wmt-stage-box").innerHTML = `<div class="ncm-race__muted" style="font-size:13px;padding:10px 0;">Translating with official 264M NCM (first run loads weights)...</div>`;
   try {
+    const de = $("wmt-german").value;
+    const ref = $("wmt-ref").value;
+    $("wmt-context").innerHTML = `
+      <div><strong>German:</strong> ${esc(de)}</div>
+      ${ref.trim() ? `<div><strong>Reference:</strong> ${esc(ref)}</div>` : ""}
+    `;
     const res = await fetch("/api/wmt14/translate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        german: $("wmt-german").value,
-        reference: $("wmt-ref").value,
-        temperature: Number($("wmt-temp").value) || 0.7,
+        german: de,
+        reference: ref,
+        temperature: Number($("wmt-temp").value) || 1.0,
         top_k: Number($("wmt-topk").value) || 1,
         soft_decisions: $("wmt-soft").checked,
         run_omp_probe: $("wmt-probe").checked,
@@ -404,66 +942,346 @@ async function runWmtTranslate() {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "Translation failed");
-    $("wmt-status").textContent = `Done in ${data.elapsed_ms} ms on ${data.device.toUpperCase()}`;
-
-    const probeHtml = data.omp_probe
-      ? `<div class="mc-badges">
-           <span class="badge">Frozen 1-NN MSE ${data.omp_probe.overall_nn_mse.toFixed(3)}</span>
-           <span class="badge good">OMP s=4 MSE ${data.omp_probe.overall_omp_mse.toFixed(3)} (${data.omp_probe.mse_reduction_pct.toFixed(1)}% ↓)</span>
-         </div>`
-      : "";
-    $("wmt-output").innerHTML = `
-      <div class="wmt-out-box">
-        <p class="wmt-en">${esc(data.translation)}</p>
-        <div class="mc-badges">
-          ${data.bleu !== null ? `<span class="badge good">Sentence BLEU ${data.bleu.toFixed(1)}</span>` : ""}
-          <span class="badge">${data.levels.length} NCM levels</span>
-        </div>
-        ${probeHtml}
-      </div>
-    `;
+    appState.wmt.data = data;
+    const devLabel = (data.device || "cpu").toUpperCase();
+    const p = data.omp_probe;
+    if (p && p.elapsed_1nn_ms !== undefined && p.elapsed_s4_ms !== undefined) {
+      $("wmt-status").textContent = `264M gen ${data.elapsed_ms} ms · 1-NN encode ${p.elapsed_1nn_ms} ms · OMP encode ${p.elapsed_s4_ms} ms (${devLabel})`;
+    } else {
+      $("wmt-status").textContent = `Official 264M gen: ${data.elapsed_ms} ms on ${devLabel}`;
+    }
+    const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reducedMotion) {
+      renderWmtStep(data.level_texts.length - 1, false);
+    } else {
+      renderWmtStep(0, true);
+      setWmtPlaying(true);
+    }
   } catch (err) {
     $("wmt-status").textContent = `Error: ${err.message}`;
+    $("wmt-stage-box").innerHTML = `<div class="ncm-race__muted" style="color:#be123c;padding:10px 0;">Error: ${esc(err.message)}</div>`;
   } finally {
     btn.disabled = false;
   }
 }
 
+/* ==================== TAB 5: TINYSTORIES (12L DUAL-TRACK RACE) ==================== */
+function initTslTab(tslMeta) {
+  const sel = $("tsl-preset");
+  sel.innerHTML = "";
+  const presets = tslMeta.presets || [{ seed: 42, title: "Story Seed #42 (Default)" }];
+  presets.forEach((p, idx) => {
+    const opt = document.createElement("option");
+    opt.value = String(idx);
+    opt.textContent = p.title;
+    sel.appendChild(opt);
+  });
+  const syncSeed = () => {
+    const p = presets[Number(sel.value) || 0];
+    if (p) $("tsl-seed").value = String(p.seed);
+  };
+  sel.addEventListener("change", () => {
+    syncSeed();
+    if (tslMeta.available) runTsLarge();
+  });
+  syncSeed();
+
+  $("tsl-run-btn").addEventListener("click", () => runTsLarge());
+  if (!appState.tsl.initialized) {
+    appState.tsl.initialized = true;
+    $("tsl-play").addEventListener("click", () => setTslPlaying(!appState.tsl.playing));
+    $("tsl-prev").addEventListener("click", () => {
+      setTslPlaying(false);
+      renderTslStep(Math.max(0, appState.tsl.step - 1), true);
+    });
+    $("tsl-next").addEventListener("click", () => {
+      setTslPlaying(false);
+      renderTslStep(Math.min(tslEffectiveMaxSteps(appState.tsl.data) - 1, appState.tsl.step + 1), true);
+    });
+  }
+  if (!tslMeta.available) {
+    $("tsl-status").textContent = "TinyStories checkpoints not loaded.";
+  } else if (tslMeta.omp_showcase_available) {
+    $("tsl-status").textContent = `12L End-to-End Race ready (Official K=12 vs K=6 s=4 OMP on ${tslMeta.device.toUpperCase()}).`;
+  } else if (tslMeta.official_available) {
+    $("tsl-status").textContent = `Official 12L TinyStories + 1-NN vs 4-Atom OMP race ready on ${tslMeta.device.toUpperCase()}.`;
+  } else {
+    $("tsl-status").textContent = `${tslMeta.variants.length} TinyStories models ready on ${tslMeta.device.toUpperCase()}.`;
+  }
+}
+
+function tslEffectiveMaxSteps(data) {
+  if (!data) return 1;
+  if (data.mode === "e2e_race" && data.official) {
+    return data.official.levels.length;
+  }
+  const pLevels = data?.omp_probe?.levels || [];
+  if (pLevels.length) {
+    const K = pLevels.length;
+    const fNn = pLevels.findIndex((r) => r.acc_1nn_pct >= 99.9);
+    const fOmp = pLevels.findIndex((r) => r.acc_s4_pct >= 99.9);
+    const endNn = fNn >= 0 ? fNn : K - 1;
+    const endOmp = fOmp >= 0 ? fOmp : K - 1;
+    return Math.max(endNn, endOmp) + 1;
+  }
+  return data?.official?.levels?.length || 1;
+}
+
+function setTslPlaying(flag) {
+  const t = appState.tsl;
+  t.playing = Boolean(flag);
+  if (t.timer) {
+    window.clearTimeout(t.timer);
+    t.timer = null;
+  }
+  const btn = $("tsl-play");
+  if (btn) btn.textContent = t.playing ? "Pause" : "Play";
+  if (!t.playing || !t.data) return;
+  const n = tslEffectiveMaxSteps(t.data);
+  const delay = t.step >= n - 1 ? 6000 : 750;
+  t.timer = window.setTimeout(() => {
+    renderTslStep(t.step >= n - 1 ? 0 : t.step + 1, true);
+    setTslPlaying(true);
+  }, delay);
+}
+
+function renderTslStep(step, animate) {
+  const t = appState.tsl;
+  if (!t.data) return;
+  const data = t.data;
+  const maxStep = tslEffectiveMaxSteps(data);
+  t.step = Math.max(0, Math.min(step, maxStep - 1));
+  const devLabel = (data.device || "cpu").toUpperCase();
+
+  if (data.mode === "e2e_race" && data.official && data.omp_showcase) {
+    const off = data.official;
+    const omp = data.omp_showcase;
+    const buildE2ETrack = (entry, isOmp) => {
+      const K = entry.levels.length;
+      const localIdx = Math.min(t.step, K - 1);
+      const isDone = isOmp && t.step >= K - 1 && K < maxStep;
+      const isWaiting = isOmp && t.step > K - 1;
+      const text = (entry.stage_texts || [])[localIdx] || "";
+      const prevText = localIdx > 0 ? (entry.stage_texts || [])[localIdx - 1] || "" : "";
+      const prevWords = prevText.trim() ? prevText.trim().split(/\s+/).map(normWord) : [];
+      const words = text.trim() ? text.trim().split(/\s+/) : [];
+      const h = entry.health || {};
+      const repPct = (Number(h.word_repeat_rate ?? 0) * 100).toFixed(1);
+      const ent = Number(h.mean_entropy_H ?? 0).toFixed(2);
+      const totalMs = Number(entry.elapsed_ms || 0);
+      const curMs = Math.round(totalMs * ((localIdx + 1) / K));
+      const speedup = isOmp && off.elapsed_ms > 0 && totalMs > 0 ? off.elapsed_ms / totalMs : null;
+      const speedText = isOmp
+        ? `${curMs} ms${speedup && speedup > 1.05 ? ` · ${speedup.toFixed(1)}× faster` : ""}`
+        : `${curMs} / ${Math.round(totalMs)} ms`;
+
+      let segsHtml = "";
+      for (let i = 0; i < K; i++) {
+        const kd = (entry.level_kinds || [])[i] === "omp" ? "kind-omp" : "kind-ema";
+        segsHtml += `<button type="button" class="ncm-race__seg ${kd} ${i <= localIdx ? "is-complete" : ""} ${i === localIdx ? "is-current" : ""}" data-tsl-step="${i}" title="Level ${i + 1}/${K} (${entry.levels[i]} pos)"></button>`;
+      }
+      if (K < maxStep) {
+        const saved = maxStep - K;
+        const pct = Math.round((saved / maxStep) * 100);
+        segsHtml += `<div class="ncm-race__saved" style="grid-column: span ${saved};">−${saved} passes (−${pct}%)</div>`;
+      }
+      const doneBadge =
+        isOmp && K < maxStep
+          ? `<span class="ncm-race__done-pill${isDone ? "" : " is-hidden"}">✓ Done @ L${K}/${maxStep}</span>`
+          : "";
+      const wordsHtml = words.length
+        ? words
+            .map((wd, wi) => {
+              const nw = normWord(wd);
+              const changed = animate && !isWaiting && prevWords[wi] !== nw;
+              const isRep = wi > 0 && nw.length > 0 && normWord(words[wi - 1]) === nw;
+              return `<span class="ncm-race__word${changed ? " is-changed" : ""}${isRep ? " is-repeat" : ""}">${esc(wd)}</span>`;
+            })
+            .join("")
+        : `<span class="ncm-race__muted">—</span>`;
+      const meterPct = Math.round(((localIdx + 1) / K) * 100);
+      return `
+        <div class="ncm-race__track${isOmp ? " is-omp" : ""}">
+          <div class="ncm-race__levels" style="grid-template-columns: repeat(${maxStep}, 1fr);">${segsHtml}</div>
+          <div class="ncm-race__status">
+            <div>
+              <strong>${isOmp ? "4-Atom OMP (12L, K=6)" : "Default 1-NN (Official 12L, K=12)"}</strong>
+              <span class="ncm-race__muted"> · L${localIdx + 1}/${K} (${entry.levels[localIdx]} pos)</span>
+              ${doneBadge}
+            </div>
+            <div class="ncm-race__metrics">
+              <span class="ncm-race__speed">${speedText}</span>
+              <span class="ncm-race__slot-acc ncm-race__muted">Rep ${repPct}%</span>
+              <span class="ncm-race__slot-mse ncm-race__muted">H ${ent}</span>
+            </div>
+          </div>
+          <div class="ncm-race__meter"><div class="ncm-race__meter-fill" style="width:${meterPct}%;"></div></div>
+          <div class="ncm-race__output" aria-live="polite">${wordsHtml}</div>
+        </div>
+      `;
+    };
+    $("tsl-stage-box").innerHTML = `<div style="display:flex;flex-direction:column;gap:14px;">${buildE2ETrack(off, false)}${buildE2ETrack(omp, true)}</div>`;
+    $("tsl-probe-box").hidden = true;
+  } else if (data.omp_probe && (data.omp_probe.levels || []).length) {
+    const probe = data.omp_probe;
+    const pLevels = probe.levels;
+    const K = pLevels.length;
+    const first100Nn = pLevels.findIndex((r) => r.acc_1nn_pct >= 99.9);
+    const first100Omp = pLevels.findIndex((r) => r.acc_s4_pct >= 99.9);
+
+    const buildProbeTrack = (isOmp) => {
+      const stopIdx = isOmp
+        ? (first100Omp >= 0 ? first100Omp : K - 1)
+        : (first100Nn >= 0 ? first100Nn : K - 1);
+      const localIdx = Math.min(t.step, stopIdx);
+      const isDoneLocked = (isOmp ? first100Omp >= 0 : first100Nn >= 0) && t.step >= stopIdx;
+      const isWaiting = t.step > stopIdx;
+      const row = pLevels[localIdx];
+      const prevRow = localIdx > 0 ? pLevels[localIdx - 1] : null;
+      const text = isOmp ? row.text_s4 || "" : row.text_1nn || "";
+      const prevText = prevRow ? (isOmp ? prevRow.text_s4 || "" : prevRow.text_1nn || "") : "";
+      const prevWords = prevText.trim() ? prevText.trim().split(/\s+/).map(normWord) : [];
+      const words = text.trim() ? text.trim().split(/\s+/) : [];
+      const acc = Number(isOmp ? row.acc_s4_pct : row.acc_1nn_pct);
+      const mse = Number(isOmp ? row.rel_mse_s4 : row.rel_mse_1nn);
+      const kindCls = isOmp ? "kind-omp" : "kind-ema";
+
+      const activeSegs = stopIdx + 1;
+      let segsHtml = "";
+      for (let i = 0; i < activeSegs; i++) {
+        segsHtml += `<button type="button" class="ncm-race__seg ${kindCls} ${i <= localIdx ? "is-complete" : ""} ${i === localIdx ? "is-current" : ""}" data-tsl-step="${i}" title="Level ${i + 1}/${K} (${pLevels[i].level_len} pos)"></button>`;
+      }
+      if (activeSegs < maxStep) {
+        const saved = maxStep - activeSegs;
+        segsHtml += `<div class="ncm-race__saved" style="grid-column: span ${saved};">−${saved} ${saved === 1 ? "lvl" : "lvls"} saved</div>`;
+      }
+      let doneBadge = "";
+      if (isOmp && first100Omp >= 0) {
+        const otherEnd = first100Nn >= 0 ? first100Nn : K - 1;
+        const diff = otherEnd - first100Omp;
+        const extra = diff > 0 ? ` (−${diff} ${diff === 1 ? "lvl" : "lvls"})` : "";
+        doneBadge = `<span class="ncm-race__done-pill${isDoneLocked ? "" : " is-hidden"}">✓ 100% @ L${first100Omp + 1}${extra}</span>`;
+      } else if (!isOmp && first100Nn >= 0) {
+        doneBadge = `<span class="ncm-race__done-pill${isDoneLocked ? "" : " is-hidden"}" style="background:#fef3c7;color:#92400e;">✓ 100% @ L${first100Nn + 1}</span>`;
+      }
+      const curMs = Number(isOmp ? row.cum_ms_s4 : row.cum_ms_1nn);
+      const totalTrackMs = Number(isOmp ? pLevels[stopIdx].cum_ms_s4 : pLevels[stopIdx].cum_ms_1nn);
+      const speedPill = Number.isFinite(curMs)
+        ? `<span class="ncm-race__speed">${curMs.toFixed(1)} / ${totalTrackMs.toFixed(1)} ms</span>`
+        : "";
+      const wordsHtml = words.length
+        ? words
+            .map((wd, wi) => {
+              const nw = normWord(wd);
+              const changed = animate && !isWaiting && prevWords[wi] !== nw;
+              const isRep = wi > 0 && nw.length > 0 && normWord(words[wi - 1]) === nw;
+              return `<span class="ncm-race__word${changed ? " is-changed" : ""}${isRep ? " is-repeat" : ""}">${esc(wd)}</span>`;
+            })
+            .join("")
+        : `<span class="ncm-race__muted">—</span>`;
+      return `
+        <div class="ncm-race__track${isOmp ? " is-omp" : ""}">
+          <div class="ncm-race__levels" style="grid-template-columns: repeat(${maxStep}, 1fr);">${segsHtml}</div>
+          <div class="ncm-race__status">
+            <div>
+              <strong>${isOmp ? "4-Atom OMP" : "Default 1-NN"}</strong>
+              <span class="ncm-race__muted"> · L${localIdx + 1}/${activeSegs} (${row.level_len} pos)</span>
+              ${doneBadge}
+            </div>
+            <div class="ncm-race__metrics">
+              ${speedPill}
+              <span class="ncm-race__slot-acc"><span class="ncm-race__muted">Acc </span><span class="ncm-race__score">${acc.toFixed(1)}%</span></span>
+              <span class="ncm-race__slot-mse ncm-race__muted">MSE ${mse.toFixed(3)}</span>
+            </div>
+          </div>
+          <div class="ncm-race__meter"><div class="ncm-race__meter-fill" style="width:${Math.min(100, Math.max(0, acc)).toFixed(1)}%;"></div></div>
+          <div class="ncm-race__output" aria-live="polite">${wordsHtml}</div>
+        </div>
+      `;
+    };
+    $("tsl-stage-box").innerHTML = `<div style="display:flex;flex-direction:column;gap:14px;">${buildProbeTrack(false)}${buildProbeTrack(true)}</div>`;
+
+    const maxMse = Math.max(...pLevels.map((r) => Math.max(r.rel_mse_1nn, r.rel_mse_s4)), 0.5);
+    const barsHtml = pLevels
+      .map((r, bi) => {
+        const h1 = Math.max(4, Math.round((r.rel_mse_1nn / maxMse) * 100));
+        const h4 = Math.max(4, Math.round((r.rel_mse_s4 / maxMse) * 100));
+        const op = bi === Math.min(t.step, K - 1) ? "1" : "0.42";
+        return `<div class="ncm-probe__bar-pair" style="opacity:${op};cursor:pointer;" data-tsl-probe-step="${bi}" title="Level ${bi + 1} (${r.level_len} pos): 1-NN MSE ${r.rel_mse_1nn.toFixed(3)} vs OMP s=4 ${r.rel_mse_s4.toFixed(3)}"><div class="ncm-probe__bar is-nn" style="height:${h1}%"></div><div class="ncm-probe__bar is-omp" style="height:${h4}%"></div></div>`;
+      })
+      .join("");
+    const offMs = Math.round(Number(data.official?.elapsed_ms || 0));
+    const pBox = $("tsl-probe-box");
+    pBox.innerHTML = `
+      <div class="ncm-probe__head">
+        <span class="ncm-probe__title">Official 12L TinyStories Free-Running Story &amp; Per-Level MSE (amber 1-NN vs. green OMP s=4)</span>
+        <span class="ncm-race__metrics">
+          <span class="ncm-race__speed">12L gen ${offMs} ms (${esc(devLabel)})</span>
+          <span class="ncm-race__done-pill">−${Number(probe.mse_drop_pct).toFixed(1)}% mean MSE</span>
+        </span>
+      </div>
+      <div class="ncm-probe__card" style="background:#f9fafb;">
+        <div class="ncm-probe__text" style="min-height:auto;">${esc(data.official?.text || "—")}</div>
+      </div>
+      <div class="ncm-probe__bars" style="grid-template-columns: repeat(${K}, 1fr);">${barsHtml}</div>
+    `;
+    pBox.querySelectorAll("[data-tsl-probe-step]").forEach((el) => {
+      el.addEventListener("click", () => {
+        setTslPlaying(false);
+        renderTslStep(Number(el.dataset.tslProbeStep), true);
+      });
+    });
+    pBox.hidden = false;
+  }
+
+  $("tsl-stage-box").querySelectorAll("[data-tsl-step]").forEach((b) => {
+    b.addEventListener("click", () => {
+      setTslPlaying(false);
+      renderTslStep(Number(b.dataset.tslStep), true);
+    });
+  });
+
+  $("tsl-controls").hidden = false;
+  $("tsl-step-label").textContent = `Level ${t.step + 1} of ${maxStep}`;
+  $("tsl-prev").disabled = t.step === 0;
+  $("tsl-next").disabled = t.step >= maxStep - 1;
+}
+
 async function runTsLarge() {
   const btn = $("tsl-run-btn");
   btn.disabled = true;
-  $("tsl-status").textContent = "Generating Large TinyStories samples...";
+  setTslPlaying(false);
+  const seed = Number($("tsl-seed").value) || 42;
+  const temp = Number($("tsl-temp").value) || 0.85;
+  $("tsl-status").textContent = "Generating TinyStories 12L dual-track race...";
+  $("tsl-stage-box").innerHTML = `<div class="ncm-race__muted" style="font-size:13px;padding:10px 0;">Generating fluent 12L TinyStories trajectory (first run loads weights)...</div>`;
   try {
     const res = await fetch("/api/ts_large/generate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        temperature: Number($("tsl-temp").value),
-        top_p: 0.9,
-        seed: Number($("tsl-seed").value) || 42,
-      }),
+      body: JSON.stringify({ temperature: temp, top_p: 0.9, seed }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "Generation failed");
-    $("tsl-status").textContent = `${data.variants.length} models • T=${data.temperature} • ${data.elapsed_ms} ms`;
-
-    const wrap = $("tsl-results");
-    wrap.innerHTML = "";
-    data.variants.forEach((v) => {
-      const card = document.createElement("div");
-      card.className = "model-card";
-      const rep = (v.health.word_repeat_rate * 100).toFixed(1);
-      card.innerHTML = `
-        <div class="mc-head">
-          <span class="mc-title"><i class="dot" style="background:${esc(v.color)}"></i>${esc(v.short)}</span>
-          <span class="badge">Rep ${rep}% • H ${v.health.word_entropy_H.toFixed(2)}</span>
-        </div>
-        <p class="mc-summary">${esc(v.text)}</p>
-      `;
-      wrap.appendChild(card);
-    });
+    appState.tsl.data = data;
+    const devLabel = (data.device || "cpu").toUpperCase();
+    if (data.mode === "e2e_race") {
+      $("tsl-context").innerHTML = `<div><strong>Unconditional TinyStories (Seed #${seed}, T=${temp.toFixed(2)}):</strong> End-to-end generation race — Official 12-level 1-NN EMA (641 pos) vs. trained 6-level 4-Atom OMP (273 pos, 2× fewer passes).</div>`;
+      $("tsl-status").textContent = `Official K=12: ${data.official.elapsed_ms} ms · OMP K=6: ${data.omp_showcase.elapsed_ms} ms (${devLabel})`;
+    } else {
+      $("tsl-context").innerHTML = `<div><strong>Unconditional TinyStories (Seed #${seed}, T=${temp.toFixed(2)}):</strong> Official 12-level NCM story compared under Default 1-NN vs. drop-in 4-Atom OMP on its frozen 12-level codebook.</div>`;
+      $("tsl-status").textContent = `12L gen ${data.official?.elapsed_ms ?? data.elapsed_ms} ms on ${devLabel}`;
+    }
+    const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reducedMotion) {
+      renderTslStep(tslEffectiveMaxSteps(data) - 1, false);
+    } else {
+      renderTslStep(0, true);
+      setTslPlaying(true);
+    }
   } catch (err) {
     $("tsl-status").textContent = `Error: ${err.message}`;
+    $("tsl-stage-box").innerHTML = `<div class="ncm-race__muted" style="color:#be123c;padding:10px 0;">Error: ${esc(err.message)}</div>`;
   } finally {
     btn.disabled = false;
   }
