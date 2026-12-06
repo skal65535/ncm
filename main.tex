@@ -61,7 +61,12 @@ The intuition for NCM is simple: if each level carries more information, the tok
 
 Our main finding is simple. Once we stabilize OMP with signed selection, decoupled gradients, and bounded dictionary coherence, using $s{=}4$ atoms (and up to $s{=}8$ at little extra cost) on just two fine levels makes each pass more expressive. We can then cut decoding depth by $44$--$56\%$ ($K{=}9 \to 5$ or $4$). On large-vocabulary conditional tasks, this runs $1.7$--$2.1\times$ faster and reaches higher quality than deeper EMA baselines. By contrast, ITAD is neutral, and plain EMA stays ahead on small, near-saturated vocabularies.
 
-The rest of the paper answers three questions: (1)~do ITAD and OMP improve Stage~1 tokenization, and why does naive OMP fail in Stage~2 (Sections~\ref{sec:stage1}--\ref{sec:fix})? (2)~once stabilized, in which regimes does sparse coding beat EMA, and can simpler EMA tweaks -- including gain-shape quantization and revival -- match it (Sections~\ref{sec:regime}--\ref{sec:ema-ablations})? (3)~can multi-atom ($s{=}2$--$8$) OMP cut decoding depth while improving quality and speed, and does that pattern hold outside news (Sections~\ref{sec:multi}--\ref{sec:validation})?
+The rest of the paper answers three questions:
+\begin{itemize}
+    \item Do ITAD and OMP improve Stage~1 tokenization, and why does naive OMP fail in Stage~2 (Sections~\ref{sec:stage1}--\ref{sec:fix})?
+    \item Once stabilized, in which regimes does sparse coding beat EMA, and can simpler EMA tweaks -- including gain-shape quantization and revival -- match it (Sections~\ref{sec:regime}--\ref{sec:ema-ablations})?
+    \item Can multi-atom ($s{=}2$--$8$) OMP cut decoding depth while improving quality and speed, and does that pattern hold outside news (Sections~\ref{sec:multi}--\ref{sec:validation})?
+\end{itemize}
 
 \section{Methods}
 \label{sec:methods}
