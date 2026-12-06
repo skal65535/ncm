@@ -5,7 +5,7 @@ const appState = {
   demoMeta: null,
   tslMeta: null,
   wmtMeta: null,
-  xsumDecodeMode: "tail_greedy",
+  xsumDecodeMode: "greedy",
   tableFilter: "ALL",
   race: {
     variants: [],
@@ -875,14 +875,26 @@ function renderWmtProbe(data, stepIdx) {
     box.hidden = true;
     return;
   }
-  const idx = Math.max(0, Math.min(stepIdx ?? probe.levels.length - 1, probe.levels.length - 1));
-  const maxMse = Math.max(...probe.levels.map((r) => Math.max(r.rel_mse_1nn, r.rel_mse_s4)), 0.5);
-  const barsHtml = probe.levels
+  const pLevels = probe.levels;
+  const K = pLevels.length;
+  const fNn = pLevels.findIndex((r) => r.acc_1nn_pct >= 99.9);
+  const fOmp = pLevels.findIndex((r) => r.acc_s4_pct >= 99.9);
+  const stopNn = fNn >= 0 ? fNn : K - 1;
+  const stopOmp = fOmp >= 0 ? fOmp : K - 1;
+  const visibleLen = Math.max(stopNn, stopOmp) + 1;
+  const activeLevels = pLevels.slice(0, visibleLen);
+  const idx = Math.max(0, Math.min(stepIdx ?? visibleLen - 1, visibleLen - 1));
+  const maxMse = Math.max(...activeLevels.map((r) => Math.max(r.rel_mse_1nn, r.rel_mse_s4)), 0.5);
+  const barsHtml = activeLevels
     .map((r, bi) => {
-      const h1 = Math.max(4, Math.round((r.rel_mse_1nn / maxMse) * 100));
-      const h4 = Math.max(4, Math.round((r.rel_mse_s4 / maxMse) * 100));
+      const showNn = bi <= stopNn;
+      const showOmp = bi <= stopOmp;
+      const h1 = showNn ? Math.max(4, Math.round((r.rel_mse_1nn / maxMse) * 100)) : 0;
+      const h4 = showOmp ? Math.max(4, Math.round((r.rel_mse_s4 / maxMse) * 100)) : 0;
       const op = bi === idx ? "1" : "0.42";
-      return `<div class="ncm-probe__bar-pair" style="opacity:${op};cursor:pointer;" data-wmt-probe-step="${bi}" title="Level ${bi + 1} (${r.level_len} pos): 1-NN MSE ${r.rel_mse_1nn.toFixed(3)} vs OMP s=4 ${r.rel_mse_s4.toFixed(3)}"><div class="ncm-probe__bar is-nn" style="height:${h1}%"></div><div class="ncm-probe__bar is-omp" style="height:${h4}%"></div></div>`;
+      const nnPart = showNn ? `1-NN MSE ${r.rel_mse_1nn.toFixed(3)}` : "1-NN done";
+      const ompPart = showOmp ? `OMP s=4 ${r.rel_mse_s4.toFixed(3)}` : "OMP s=4 saved";
+      return `<div class="ncm-probe__bar-pair" style="opacity:${op};cursor:pointer;" data-wmt-probe-step="${bi}" title="Level ${bi + 1} (${r.level_len} pos): ${nnPart} vs ${ompPart}"><div class="ncm-probe__bar is-nn" style="height:${h1}%;${showNn ? "" : "visibility:hidden;"}"></div><div class="ncm-probe__bar is-omp" style="height:${h4}%;${showOmp ? "" : "visibility:hidden;"}"></div></div>`;
     })
     .join("");
 
@@ -901,7 +913,7 @@ function renderWmtProbe(data, stepIdx) {
     <div class="ncm-probe__card" style="background:#f9fafb;">
       <div class="ncm-probe__text" style="min-height:auto;">${esc(data.translation || "—")}</div>
     </div>
-    <div class="ncm-probe__bars" style="grid-template-columns: repeat(${probe.levels.length}, 1fr);" aria-label="Per-level relative MSE comparison (amber 1-NN vs green OMP s=4)">
+    <div class="ncm-probe__bars" style="grid-template-columns: repeat(${visibleLen}, 1fr);" aria-label="Per-level relative MSE comparison (amber 1-NN vs green OMP s=4)">
       ${barsHtml}
     </div>
   `;
@@ -1201,13 +1213,19 @@ function renderTslStep(step, animate) {
     };
     $("tsl-stage-box").innerHTML = `<div style="display:flex;flex-direction:column;gap:14px;">${buildProbeTrack(false)}${buildProbeTrack(true)}</div>`;
 
-    const maxMse = Math.max(...pLevels.map((r) => Math.max(r.rel_mse_1nn, r.rel_mse_s4)), 0.5);
-    const barsHtml = pLevels
+    const stopNn = first100Nn >= 0 ? first100Nn : K - 1;
+    const stopOmp = first100Omp >= 0 ? first100Omp : K - 1;
+    const visibleLen = Math.max(stopNn, stopOmp) + 1;
+    const activeLevels = pLevels.slice(0, visibleLen);
+    const maxMse = Math.max(...activeLevels.map((r) => Math.max(r.rel_mse_1nn, r.rel_mse_s4)), 0.5);
+    const barsHtml = activeLevels
       .map((r, bi) => {
-        const h1 = Math.max(4, Math.round((r.rel_mse_1nn / maxMse) * 100));
-        const h4 = Math.max(4, Math.round((r.rel_mse_s4 / maxMse) * 100));
-        const op = bi === Math.min(t.step, K - 1) ? "1" : "0.42";
-        return `<div class="ncm-probe__bar-pair" style="opacity:${op};cursor:pointer;" data-tsl-probe-step="${bi}" title="Level ${bi + 1} (${r.level_len} pos): 1-NN MSE ${r.rel_mse_1nn.toFixed(3)} vs OMP s=4 ${r.rel_mse_s4.toFixed(3)}"><div class="ncm-probe__bar is-nn" style="height:${h1}%"></div><div class="ncm-probe__bar is-omp" style="height:${h4}%"></div></div>`;
+        const showNn = bi <= stopNn;
+        const showOmp = bi <= stopOmp;
+        const h1 = showNn ? Math.max(4, Math.round((r.rel_mse_1nn / maxMse) * 100)) : 0;
+        const h4 = showOmp ? Math.max(4, Math.round((r.rel_mse_s4 / maxMse) * 100)) : 0;
+        const op = bi === Math.min(t.step, visibleLen - 1) ? "1" : "0.42";
+        return `<div class="ncm-probe__bar-pair" style="opacity:${op};cursor:pointer;" data-tsl-probe-step="${bi}" title="Level ${bi + 1} (${r.level_len} pos): ${showNn ? `1-NN MSE ${r.rel_mse_1nn.toFixed(3)}` : "1-NN done"} vs ${showOmp ? `OMP s=4 ${r.rel_mse_s4.toFixed(3)}` : "OMP s=4 saved"}"><div class="ncm-probe__bar is-nn" style="height:${h1}%;${showNn ? "" : "visibility:hidden;"}"></div><div class="ncm-probe__bar is-omp" style="height:${h4}%;${showOmp ? "" : "visibility:hidden;"}"></div></div>`;
       })
       .join("");
     const offMs = Math.round(Number(data.official?.elapsed_ms || 0));
@@ -1223,7 +1241,7 @@ function renderTslStep(step, animate) {
       <div class="ncm-probe__card" style="background:#f9fafb;">
         <div class="ncm-probe__text" style="min-height:auto;">${esc(data.official?.text || "—")}</div>
       </div>
-      <div class="ncm-probe__bars" style="grid-template-columns: repeat(${K}, 1fr);">${barsHtml}</div>
+      <div class="ncm-probe__bars" style="grid-template-columns: repeat(${visibleLen}, 1fr);">${barsHtml}</div>
     `;
     pBox.querySelectorAll("[data-tsl-probe-step]").forEach((el) => {
       el.addEventListener("click", () => {
