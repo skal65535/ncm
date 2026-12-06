@@ -103,15 +103,15 @@ Our only prior signed $s=2$ experiment (`track_c1_signed_gen`, `RESULT2.md` §16
 | :--- | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: |
 | `baseline` (9 EMA, Seed 0) | 9 | 51.98M | — | — | 11.79 / **1.80** / 9.80 | 38.7% | 13.74 / 1.14 / 10.72 | 20.6% | 37.86 | 26.58 (`1.00×`) |
 | `hybrid_v4` ($s=1$, Seed 0) | 9 | 51.98M | — | — | 13.37 / 1.34 / 10.95 | 22.9% | 14.17 / **1.25** / **11.15** | 9.7% | 36.26 | 24.95 (`1.07×`) |
-| A1 `a1_chol_s2_indep` ($s=2$, indep heads) | 9 | 54.35M | 37.72% (`43.7 / 20.7%`) | 0.6986 | 14.56 / 1.39 / 12.07 | 13.6% | 14.21 / 0.73 / 10.91 | **5.2%** | 34.72 | 23.97 (`1.11×`) |
-| A1 `a1_chol_s2_coupled` ($s=2$, coupled micro-head) | 9 | 56.06M | 38.73% (`43.5 / 23.9%`) | **0.6808** | 15.48 / 1.34 / 12.50 | 14.4% | **14.58** / 0.73 / 10.90 | 5.9% | 35.80 | 25.17 (`1.06×`) |
+| A1 `a1_chol_s2_indep` ($s=2$, indep heads) | 9 | 54.35M | 37.72% (`43.7 / 20.7%`) | 0.6571 | 14.56 / 1.39 / 12.07 | 13.6% | 14.21 / 0.73 / 10.91 | **5.2%** | 34.72 | 23.97 (`1.11×`) |
+| A1 `a1_chol_s2_coupled` ($s=2$, coupled micro-head) | 9 | 56.06M | 38.73% (`43.5 / 23.9%`) | **0.6298** | 15.48 / 1.34 / 12.50 | 14.4% | **14.58** / 0.73 / 10.90 | 5.9% | 35.80 | 25.17 (`1.06×`) |
 | A2 `a2_k6_ema` (6 EMA control) | 6 | 47.45M | 60.04% (`—`) | 0.7422 | 10.77 / 1.34 / 9.08 | 42.0% | 12.38 / 1.22 / 9.99 | 23.9% | 28.66 | 17.82 (`1.49×`) |
-| **A2 `a2_k6_chol_s2_coupled`** ($s=2$, `K=6`, coupled) | **6** | **51.53M** | **47.00%** (`54.9 / 36.2%`) | 0.7663 | **16.00** / 1.54 / **12.84** | **11.9%** | 14.16 / 0.69 / **11.15** | 5.5% | **26.98 (`1.40×`)** | **16.27 (`1.63×`)** |
+| **A2 `a2_k6_chol_s2_coupled`** ($s=2$, `K=6`, coupled) | **6** | **51.53M** | **47.00%** (`54.9 / 36.2%`) | 0.7137 | **16.00** / 1.54 / **12.84** | **11.9%** | 14.16 / 0.69 / **11.15** | 5.5% | **26.98 (`1.40×`)** | **16.27 (`1.63×`)** |
 
 **Reading (A1 & A2):**
 1. **A1 isolates two additive wins at `K=9`:**
    - Proper Stage 1 $s=2$ conditioning alone (`a1_chol_s2_indep`) already jumps Greedy R1 `+1.19` / RL `+1.12` over $s=1$ and cuts repetition `2.85×` greedy (`38.7% → 13.6%`) and `3.96×` sampled (`20.6% → 5.2%`).
-   - Adding our lightweight intra-level `CoupledMultiAtomHead` (`a1_chol_s2_coupled`, zero extra Transformer passes) lifts slot-1 accuracy `+3.17 pp` (`20.7% → 23.9%`), cuts $\alpha$ MSE `-12.3%` (`0.700 → 0.614`), lowers TF `rel_mse` to `0.6808`, and adds another **`+0.92` Greedy R1 / `+0.43` Greedy RL / `+0.37` Sampled R1** (`15.48 / 1.34 / 12.50`).
+   - Adding our lightweight intra-level `CoupledMultiAtomHead` (`a1_chol_s2_coupled`, zero extra Transformer passes) lifts slot-1 accuracy `+3.17 pp` (`20.7% → 23.9%`), cuts $\alpha$ MSE `-12.3%` (`0.700 → 0.614`), lowers TF `rel_mse` to `0.6298`, and adds another **`+0.92` Greedy R1 / `+0.43` Greedy RL / `+0.37` Sampled R1** (`15.48 / 1.34 / 12.50`).
 2. **A2 (`K=6` $s=2$ coupled) delivers strict Pareto dominance over every `K=9` and `K=6` baseline:**
    - Cutting `K=9 → K=6` **breaks plain EMA** (`a2_k6_ema` falls to `10.77 / 1.34 / 9.08` with `42.0%` word-looping repetition), whereas **`a2_k6_chol_s2_coupled` jumps to the highest quality of any run** (`16.00 / 1.54 / 12.84`, **`11.9%`** greedy rep — **`+5.23` R1 / `+3.76` RL / `3.53×` lower rep** than `K=6` EMA, and **`+4.21` R1 / `+3.04` RL / `3.25×` lower rep** than `K=9` EMA, closing the ROUGE-2 gap to `1.54` vs. EMA's 3-seed `1.60 ± 0.20`).
    - **Speed & size:** Runs **`1.63×` faster** on NCM rollout (`16.27 ms/sum` = `61.5 sum/s` vs. `26.58 ms/sum` for `K=9` EMA; **`1.40×` faster end-to-end** including frozen GPT-2) with **fewer total parameters** (`51.53M` vs. `51.98M`).
@@ -244,11 +244,11 @@ Both variants trained 5,000 Stage 1 steps (`bs=64`) and 3,000 Stage 2 steps (`bs
 | `hybrid_signed` ($s=1$, 8k) | 12 | **99.33%** | — | **0.066** | — | 12.72 (`-2.57`) | — | 46.5% (`+8.2pp`) | — | 0.11 |
 | **New Regime (Track C1, 50k BPE + `Qwen3-0.6B`)** | | | | | | | | | | |
 | `k9_ema` (9 EMA, `33.8M` S1 / `18.2M` S2) | 9 | 80.09% | 0.6358 | 0.1621 | 0.4357 | 13.04 | 14.21 | 32.6% | 19.5% | **0.19** (`0.22` samp) |
-| **`k6_s2` (3 EMA + 3 $s=2$ coupled, `31.7M` / `20.0M`) ★** | **6** | **85.54%** | **0.4822** | **0.1307** | **0.3132** | **13.37 (`+0.33`)** | **14.80 (`+0.59`)** | **9.2% (`3.5×`↓)** | **4.5% (`4.3×`↓)** | 0.15 (`0.16` samp) |
+| **`k6_s2` (3 EMA + 3 $s=2$ coupled, `31.7M` / `20.0M`) ★** | **6** | **85.54%** | **0.4822** | **0.1307** | **0.2890** | **13.37 (`+0.33`)** | **14.80 (`+0.59`)** | **9.2% (`3.5×`↓)** | **4.5% (`4.3×`↓)** | 0.15 (`0.16` samp) |
 
 **C1 Causal Verdict:** **Regime flip confirmed.** Moving WMT14 from the saturated 8k/raw-prefix regime into the unsaturated 50k/pretrained-prefix regime **reverses the outcome on the exact same dataset**:
 - Stage 1 flips from a saturated ceiling (`97.7%` EMA) to a **`+5.45 pp` gain** (`80.09% → 85.54%`, `-24.2%` CE, `0.0%` neg-$\alpha$ across `L3–L5` with `coh=0.60`) using **33% fewer levels** (`K=6` vs. `K=9`).
-- Stage 2 chrF++ flips from `-2.57` loss (`15.29 → 12.72`) to **`+0.33` greedy** (`13.04 → 13.37`) and **`+0.59` sampled** (`14.21 → 14.80`), with **`28.1%` lower TF latent MSE** (`0.4357 → 0.3132`).
+- Stage 2 chrF++ flips from `-2.57` loss (`15.29 → 12.72`) to **`+0.33` greedy** (`13.04 → 13.37`) and **`+0.59` sampled** (`14.21 → 14.80`), with **`33.7%` lower TF latent MSE** (`0.4357 → 0.2890`).
 - Stage 2 repetition flips from `+8.2 pp` worse (`38.3% → 46.5%`) to **3.5× lower greedy** (`32.6% → 9.2%`) and **4.3× lower sampled** (`19.5% → 4.5%`), eliminating EMA's stuttering loops (`"transport transport transport..."`).
 - *Honest ceiling note:* Because the first WMT14 parquet shard is Europarl-heavy while `newstest2014` is news, 3,000 steps of a 19M parallel decoder still operate in the low 4-gram BLEU band (`0.15–0.22`), where EMA's repetitive phrases slightly edge raw BLEU (`0.19` vs. `0.15`) even as `k6_s2` wins chrF++, TF MSE, and repetition cleanly.
 
@@ -261,12 +261,12 @@ Script: [`scripts/train_code_c2.py`](scripts/train_code_c2.py) → [`artifacts/t
 | Variant (CodeSearchNet Python, `L=64`) | $K$ | S1 Acc | S1 Val CE | S1 Rel MSE | S2 TF MSE | Mode | BLEU | R1 / R2 / RL | chrF++ | `def` Rate | `ast.parse` | Word Rep | ms/fn |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `k9_ema` (9 EMA, `33.8M` / `18.2M`) | 9 | 96.55% | 0.2338 | 0.1867 | 0.4320 | greedy | 9.82 | **30.74 / 8.88 / 28.89** | **22.91** | 93.3% | **1.5%** | 18.4% | 16.42 |
-| **`k6_s2` (3 EMA + 3 $s=2$ coupled) ★** | **6** | **97.71%** | **0.1730** | **0.1025** | **0.2302** | **greedy** | **10.84** | 30.52 / 7.39 / 28.41 | 21.86 | **98.5%** | 1.0% | **4.9%** | **13.53** |
+| **`k6_s2` (3 EMA + 3 $s=2$ coupled) ★** | **6** | **97.71%** | **0.1730** | **0.1025** | **0.1979** | **greedy** | **10.84** | 30.52 / 7.39 / 28.41 | 21.86 | **98.5%** | 1.0% | **4.9%** | **13.53** |
 | `k9_ema` (9 EMA) | 9 | 96.55% | 0.2338 | 0.1867 | 0.4320 | `T=0.7` | 9.67 | **29.99 / 7.72 / 27.93** | **23.16** | 92.0% | **0.4%** | 11.3% | 22.03 |
-| **`k6_s2` (3 EMA + 3 $s=2$ coupled) ★** | **6** | **97.71%** | **0.1730** | **0.1025** | **0.2302** | **`T=0.7`** | **9.93** | 29.48 / 6.81 / 27.58 | 21.24 | **98.2%** | 0.2% | **3.0%** | 22.91 |
+| **`k6_s2` (3 EMA + 3 $s=2$ coupled) ★** | **6** | **97.71%** | **0.1730** | **0.1025** | **0.1979** | **`T=0.7`** | **9.93** | 29.48 / 6.81 / 27.58 | 21.24 | **98.2%** | 0.2% | **3.0%** | 22.91 |
 
 **C2 Findings:**
-1. **Cross-domain generalization beyond news:** Even on formal Python code where EMA is already `96.55%` Stage 1 accurate, `K=6 s=2 coupled` cuts Stage 1 token error **33.6%** (`96.55% → 97.71%`, `val_ce 0.2338 → 0.1730`, rel MSE `-45.1%`, `0.0%` neg-$\alpha$ on `L3–L5`), cuts Stage 2 TF latent MSE **46.7%** (`0.4320 → 0.2302`), wins corpus BLEU in both greedy (**`10.84`** vs. `9.82`) and sampled (`9.93` vs. `9.67`), lifts valid `def`-header rate (`93.3% → 98.5%`), decodes **1.21× faster** end-to-end (`13.53` vs. `16.42 ms/fn`), and cuts identifier looping **3.8×** (`18.4% → 4.9%` greedy; `11.3% → 3.0%` sampled — eliminating EMA's `widgetwidgetwidget...` and `looplooploop...` loops).
+1. **Cross-domain generalization beyond news:** Even on formal Python code where EMA is already `96.55%` Stage 1 accurate, `K=6 s=2 coupled` cuts Stage 1 token error **33.6%** (`96.55% → 97.71%`, `val_ce 0.2338 → 0.1730`, rel MSE `-45.1%`, `0.0%` neg-$\alpha$ on `L3–L5`), cuts Stage 2 TF latent MSE **54.2%** (`0.4320 → 0.1979`), wins corpus BLEU in both greedy (**`10.84`** vs. `9.82`) and sampled (`9.93` vs. `9.67`), lifts valid `def`-header rate (`93.3% → 98.5%`), decodes **1.21× faster** end-to-end (`13.53` vs. `16.42 ms/fn`), and cuts identifier looping **3.8×** (`18.4% → 4.9%` greedy; `11.3% → 3.0%` sampled — eliminating EMA's `widgetwidgetwidget...` and `looplooploop...` loops).
 2. **Honest formal-syntax boundary:** Exact `ast.parse` validity remains low (`1.0–1.5%` greedy, `0.2–0.4%` sampled) for both 19M parallel NCM generators, and EMA keeps a modest lead on ROUGE-2 (`8.88` vs. `7.39`) and chrF++ (`22.91` vs. `21.86`). Parallel coarse-to-fine decoding at 19M scale lacks exact left-to-right bracket/colon/indentation balancing, where a single unmatched parenthesis breaks strict Python AST parsing — reinforcing that tokenizer upgrades solve repetition and compression headroom, while strict formal-grammar execution requires either larger Stage 2 capacity or lightweight AR/syntax-guided refinement.
 
 ### Background Data Preparation Checklist
@@ -299,15 +299,15 @@ Script: [`scripts/train_code_c2.py`](scripts/train_code_c2.py) → [`artifacts/t
 | Model (`N=256` test) | $K$ | Total Params | S1 Acc | TF MSE | Greedy R1 / R2 / RL | G-Rep / bgRep | Sampled R1 / R2 / RL | S-Rep / bgRep | GPT2M PPL (G / S) | SemCos (G) | NCM ms/sum (Speedup) | E2E ms/sum |
 |---|---:|---:|---:|---:|---|---:|---|---:|---:|---:|---:|---:|
 | XSum `K=9 EMA` (3s / s0 audit) | 9 | 51.98M | 90.84% | 0.622 | 11.52 / 1.60 / 9.71 | 36.8% / 21.9% | 13.51 / **1.28** / 10.65 | 20.9% / 5.9% | **486.5** / **1250.5** | 0.9881 | 12.21 (`1.00×`) | 17.48 |
-| XSum `K=6 s=2 coupled` (3s / s0) | 6 | 51.53M | 94.53% | 0.766 | 15.90 / 1.48 / 12.77 | 12.7% / **3.1%** | 14.52 / 0.80 / 11.31 | 5.0% / 0.9% | 956.4 / 2014.0 | 0.9920 | 8.40 (`1.45×`) | 13.71 |
-| XSum `K=6 s=4 coupled` (s0) | 6 | 59.82M | 95.33% | 0.818 | 17.20 / 1.26 / 13.67 | 13.6% / 6.3% | 15.13 / 0.68 / 11.81 | 4.7% / 0.8% | 734.9 / 2005.3 | **0.9923** | 8.65 (`1.41×`) | 13.95 |
-| **XSum `K=5 s=4 coupled` (3s) ★** | **5** | 54.19M | **95.31%** | **0.638** | **16.83 / 1.82 / 13.57** | 12.8% / 6.1% | **15.77** / 0.82 / **12.03** | 4.5% / 0.9% | 596.7 / 1805.2 | **0.9923** | 7.21 (`1.69×`) | 12.51 |
-| **XSum `K=5 s=4 shared` (s0) ★** | **5** | **47.78M** | **95.33%** | 0.666 | 16.49 / 1.66 / 13.55 | 13.3% / 7.8% | 15.65 / 0.84 / 12.27 | 3.8% / 1.0% | 559.6 / 1850.2 | 0.9914 | 7.16 (`1.71×`) | 12.43 |
-| XSum `K=4 s=4 coupled` (s0) | **4** | 52.68M | **95.33%** | 0.686 | 17.07 / 1.30 / 13.43 | **9.8%** / 5.6% | 15.54 / 0.65 / 11.95 | **3.8%** / **0.7%** | 733.6 / 1993.6 | 0.9915 | **5.82 (`2.10×`)** | **11.09** |
-| XSum `K=4 s=4 shared` (s0) | **4** | **46.27M** | **95.33%** | 0.708 | 16.85 / 1.37 / 13.60 | 11.4% / 6.2% | 15.21 / 0.68 / 11.45 | 4.3% / 0.9% | 770.8 / 2187.9 | 0.9919 | 5.83 (`2.09×`) | 11.10 |
+| XSum `K=6 s=2 coupled` (3s / s0) | 6 | 51.53M | 94.53% | 0.714 | 15.90 / 1.48 / 12.77 | 12.7% / **3.1%** | 14.52 / 0.80 / 11.31 | 5.0% / 0.9% | 956.4 / 2014.0 | 0.9920 | 8.40 (`1.45×`) | 13.71 |
+| XSum `K=6 s=4 coupled` (s0) | 6 | 59.82M | 95.33% | 0.513 | 17.20 / 1.26 / 13.67 | 13.6% / 6.3% | 15.13 / 0.68 / 11.81 | 4.7% / 0.8% | 734.9 / 2005.3 | **0.9923** | 8.65 (`1.41×`) | 13.95 |
+| **XSum `K=5 s=4 coupled` (3s) ★** | **5** | 54.19M | **95.31%** | **0.499** | **16.83 / 1.82 / 13.57** | 12.8% / 6.1% | **15.77** / 0.82 / **12.03** | 4.5% / 0.9% | 596.7 / 1805.2 | **0.9923** | 7.21 (`1.69×`) | 12.51 |
+| **XSum `K=5 s=4 shared` (s0) ★** | **5** | **47.78M** | **95.33%** | 0.502 | 16.49 / 1.66 / 13.55 | 13.3% / 7.8% | 15.65 / 0.84 / 12.27 | 3.8% / 1.0% | 559.6 / 1850.2 | 0.9914 | 7.16 (`1.71×`) | 12.43 |
+| XSum `K=4 s=4 coupled` (s0) | **4** | 52.68M | **95.33%** | 0.527 | 17.07 / 1.30 / 13.43 | **9.8%** / 5.6% | 15.54 / 0.65 / 11.95 | **3.8%** / **0.7%** | 733.6 / 1993.6 | 0.9915 | **5.82 (`2.10×`)** | **11.09** |
+| XSum `K=4 s=4 shared` (s0) | **4** | **46.27M** | **95.33%** | 0.541 | 16.85 / 1.37 / 13.60 | 11.4% / 6.2% | 15.21 / 0.68 / 11.45 | 4.3% / 0.9% | 770.8 / 2187.9 | 0.9919 | 5.83 (`2.09×`) | 11.10 |
 | CNN/DM `K=9 EMA` | 9 | 51.98M | 92.41% | 0.704 | 8.80 / 0.51 / 6.95 | 39.8% / 28.0% | 12.11 / 0.48 / 8.58 | 20.1% / 5.8% | **268.7** / 1130.7 | 0.9776 | — | — |
-| CNN/DM `K=6 s=2 coupled` | 6 | 51.53M | 96.30% | — | **15.21** / 0.79 / **11.01** | 14.6% / **8.6%** | 14.78 / **0.50** / 10.00 | **4.9%** / **1.2%** | 412.6 / 1300.6 | **0.9893** | — | — |
-| **CNN/DM `K=5 s=4 coupled` ★** | **5** | 54.19M | **97.05%** | 0.779 | 13.35 / **0.83** / 10.51 | **13.7%** / 15.9% | **15.52** / 0.45 / **10.45** | **4.9%** / 1.6% | 348.4 / **953.1** | 0.9892 | — | — |
+| CNN/DM `K=6 s=2 coupled` | 6 | 51.53M | 96.30% | 0.826 | **15.21** / 0.79 / **11.01** | 14.6% / **8.6%** | 14.78 / **0.50** / 10.00 | **4.9%** / **1.2%** | 412.6 / 1300.6 | **0.9893** | — | — |
+| **CNN/DM `K=5 s=4 coupled` ★** | **5** | 54.19M | **97.05%** | **0.562** | 13.35 / **0.83** / 10.51 | **13.7%** / 15.9% | **15.52** / 0.45 / **10.45** | **4.9%** / 1.6% | 348.4 / **953.1** | 0.9892 | — | — |
 
 *Per-seed XSum `K=5, s=4 coupled` greedy R1/R2/RL (rep): s0 `17.22 / 1.96 / 13.85` (`11.0%`), s1 `16.90 / 1.91 / 13.84` (`12.4%`), s2 `16.38 / 1.58 / 13.02` (`15.1%`); sampled R1/R2/RL (rep): s0 `16.31 / 0.82 / 12.58` (`3.7%`), s1 `16.03 / 0.90 / 12.00` (`4.5%`), s2 `14.96 / 0.74 / 11.50` (`5.3%`). Audit metrics (`bgRep`, `GPT2M PPL`, `SemCos`) are seed 0.*
 
@@ -350,35 +350,35 @@ Because OMP slot 1 selects the primary direction while tail slots (`2..s`) act a
 | Benchmark & Variant (`L=64`, 50k + `Qwen3-0.6B`) | $K$ | S1 Acc | S1 Val CE | S1 Rel MSE | S2 TF MSE | Mode | Primary | Secondary | Word Rep |
 |---|---:|---:|---:|---:|---:|---:|---|---|---:|
 | WMT14 C1 `k9_ema` (`N=3,003` G / `512` S) | 9 | 80.09% | 0.6358 | 0.1621 | 0.4357 | greedy / `T=0.7` | chrF++ 13.04 / 14.21 | BLEU **0.19 / 0.22** | 32.6% / 19.5% |
-| WMT14 C1 `k6_s2` (`3E+3O`, $s=2$) | 6 | 85.54% | 0.4822 | 0.1307 | 0.3132 | greedy / `T=0.7` | chrF++ 13.37 / 14.80 | BLEU 0.15 / 0.16 | 9.2% / 4.5% |
-| **WMT14 C1 `k5_s4` (`3E+2O`, $s=4$) ★** | **5** | **86.70%** | **0.4496** | **0.0552** | **0.1977** | **greedy / `T=0.7`** | **chrF++ 14.30 / 15.20** | BLEU 0.15 / 0.15 | **5.9% / 2.4%** |
-| **WMT14 C1 `k5_s4` (`tail=0.0`, `N=512`)** | **5** | **86.70%** | **0.4496** | **0.0552** | **0.1977** | `T=0.7, tail=0` | chrF++ 15.15 | **BLEU 0.19** | 3.4% |
+| WMT14 C1 `k6_s2` (`3E+3O`, $s=2$) | 6 | 85.54% | 0.4822 | 0.1307 | 0.2890 | greedy / `T=0.7` | chrF++ 13.37 / 14.80 | BLEU 0.15 / 0.16 | 9.2% / 4.5% |
+| **WMT14 C1 `k5_s4` (`3E+2O`, $s=4$) ★** | **5** | **86.70%** | **0.4496** | **0.0552** | **0.1627** | **greedy / `T=0.7`** | **chrF++ 14.30 / 15.20** | BLEU 0.15 / 0.15 | **5.9% / 2.4%** |
+| **WMT14 C1 `k5_s4` (`tail=0.0`, `N=512`)** | **5** | **86.70%** | **0.4496** | **0.0552** | **0.1627** | `T=0.7, tail=0` | chrF++ 15.15 | **BLEU 0.19** | 3.4% |
 | Python C2 `k9_ema` (`N=1,000` G / `512` S) | 9 | 96.55% | 0.2338 | 0.1867 | 0.4320 | greedy / `T=0.7` | BLEU 9.82 / 9.67 | R1/L 30.74/28.89 (`def` 93.3%) | 18.4% / 11.3% |
-| **Python C2 `k6_s2` (`3E+3O`, $s=2$) ★** | **6** | 97.71% | 0.1730 | 0.1025 | 0.2302 | **greedy / `T=0.7`** | **BLEU 10.84 / 9.93** | R1/L 30.52/28.41 (`def` **98.5%**) | **4.9% / 3.0%** |
-| Python C2 `k5_s4` (`3E+2O`, $s=4$) | 5 | **97.99%** | **0.1568** | **0.0583** | **0.1536** | greedy / `T=0.7` | BLEU 6.97 / 7.59 | R1/L 28.92/27.65 (`def` 97.8%) | 8.4% / 3.4% |
-| Python C2 `k5_s4` (`tail=0.0`, `N=512`) | 5 | **97.99%** | **0.1568** | **0.0583** | **0.1536** | `T=0.7, tail=0` | BLEU 7.60 | R1/L 28.15/26.82 (`def` 97.3%) | 4.7% |
+| **Python C2 `k6_s2` (`3E+3O`, $s=2$) ★** | **6** | 97.71% | 0.1730 | 0.1025 | 0.1979 | **greedy / `T=0.7`** | **BLEU 10.84 / 9.93** | R1/L 30.52/28.41 (`def` **98.5%**) | **4.9% / 3.0%** |
+| Python C2 `k5_s4` (`3E+2O`, $s=4$) | 5 | **97.99%** | **0.1568** | **0.0583** | **0.1363** | greedy / `T=0.7` | BLEU 6.97 / 7.59 | R1/L 28.92/27.65 (`def` 97.8%) | 8.4% / 3.4% |
+| Python C2 `k5_s4` (`tail=0.0`, `N=512`) | 5 | **97.99%** | **0.1568** | **0.0583** | **0.1363** | `T=0.7, tail=0` | BLEU 7.60 | R1/L 28.15/26.82 (`def` 97.3%) | 4.7% |
 
 *Artifacts:* `artifacts/track_c/wmt14_c1/{stage1,stage2}_k5_s4_results.json`, `artifacts/track_c/code_c2/{stage1,stage2}_k5_s4_results.json`.
 
 **Verdict (Unified Headroom Law for $s$):** Choosing $s=2$ vs. $s=4$ follows the exact same compression-headroom principle as choosing OMP vs. EMA:
-- **Unsaturated WMT14 (`80.1%` EMA, `200k` pairs):** `K=5, s=4` decisively beats `K=6, s=2` on every metric — `+1.16 pp` Stage 1 accuracy (`85.54% → 86.70%`, `+6.61 pp` above EMA; `neg_alpha = 0.49%` on `L3` with `alpha_min = -0.131`, `0.0%` on `L4`), `-36.9%` Stage 2 TF MSE (`0.3132 → 0.1977`), **`+0.93` greedy chrF++** (`13.37 → 14.30`, `+1.26` above EMA), **`+0.40` sampled chrF++** (`14.80 → 15.20`), and **`5.5×` / `8.1×` lower repetition than EMA** (`5.9%` greedy / `2.4%` sampled). Zero-training greedy tail-slot decoding (`tail=0.0`) further lifts sampled BLEU `0.15 → 0.19` (`chrF++ 15.15`, `rep 3.4%`).
-- **Near-saturated Python Code (`96.6%` EMA, `32k` functions):** Although `K=5, s=4` drives Stage 1 to `97.99%` (`0.0%` neg-$\alpha$) and TF MSE down to `0.1536`, it over-compresses Stage 1 on small-data formal code and regresses free-running generation below `K=6, s=2` (`BLEU 6.97` vs. `10.84`, whitespace-padding `char_repeat` jumps to `22.6%`). Tail-greedy decoding still outperforms uniform `T=0.7` (`R1/2/L 26.98/5.08/25.65 → 28.15/5.89/26.82`), confirming `K=6, s=2` as the sweet spot when EMA is already $\ge 96\%$.
+- **Unsaturated WMT14 (`80.1%` EMA, `200k` pairs):** `K=5, s=4` decisively beats `K=6, s=2` on every metric — `+1.16 pp` Stage 1 accuracy (`85.54% → 86.70%`, `+6.61 pp` above EMA; `neg_alpha = 0.49%` on `L3` with `alpha_min = -0.131`, `0.0%` on `L4`), `-43.7%` Stage 2 TF MSE (`0.2890 → 0.1627`, `-62.7%` below EMA), **`+0.93` greedy chrF++** (`13.37 → 14.30`, `+1.26` above EMA), **`+0.40` sampled chrF++** (`14.80 → 15.20`), and **`5.5×` / `8.1×` lower repetition than EMA** (`5.9%` greedy / `2.4%` sampled). Zero-training greedy tail-slot decoding (`tail=0.0`) further lifts sampled BLEU `0.15 → 0.19` (`chrF++ 15.15`, `rep 3.4%`).
+- **Near-saturated Python Code (`96.6%` EMA, `32k` functions):** Although `K=5, s=4` drives Stage 1 to `97.99%` (`0.0%` neg-$\alpha$) and TF MSE down to `0.1363`, it over-compresses Stage 1 on small-data formal code and regresses free-running generation below `K=6, s=2` (`BLEU 6.97` vs. `10.84`, whitespace-padding `char_repeat` jumps to `22.6%`). Tail-greedy decoding still outperforms uniform `T=0.7` (`R1/2/L 26.98/5.08/25.65 → 28.15/5.89/26.82`), confirming `K=6, s=2` as the sweet spot when EMA is already $\ge 96\%$.
 
 ### E2. Sparsity Frontier (`s=4 → s=6 → s=8` on XSum `K=5`, `SharedCoupledMultiAtomHead`) & `L=64` Coarse Scaffolding (`CNN/DM K=6 4+2`)
 
 | Model (`N=256` test, seed 0) | $K$ (E+O) | Params | S1 Acc (CE) | Neg-$\alpha$ | L-last Slot-1 Flip (Overlap) | TF Acc / MSE | Greedy R1/2/L (`bgRep` / PPL) | Sampled R1/2/L (`bgRep` / PPL) | Tail-Greedy R1/2/L (`bgRep` / PPL) |
 |---|---:|---:|---:|---:|---:|---:|---|---|---|
 | XSum `K=9 EMA` (ref) | 9 (9+0) | 51.98M | 90.94% (.425) | — | — | — / 0.622 | 11.79/1.80/9.80 (21.9% / **486.5**) | 13.74/1.14/10.72 (5.9% / 1250.5) | — |
-| XSum `K=5 s=4 coupled` | 5 (3+2) | 54.19M | 95.33% (.255) | **0.0%** | **3.6%** (79.2%) | 40.3% / **0.633** | **17.22/1.96**/13.85 (**6.1%** / 596.7) | **16.31**/0.82/12.58 (**0.9%** / 1805.2) | 17.08/**1.56**/12.92 (**2.3%** / 1038.7) |
-| XSum `K=5 s=4 shared` | 5 (3+2) | **47.78M** | 95.33% (.255) | **0.0%** | **3.6%** (79.2%) | **41.5%** / 0.666 | 16.49/1.66/13.55 (7.8% / **559.6**) | 15.65/0.84/12.27 (1.0% / 1850.2) | 17.01/1.18/13.13 (2.6% / 1028.0) |
-| XSum `K=5 s=6 shared` | 5 (3+2) | 47.98M | 95.67% (.246) | **0.0%** | 11.0% (72.9%) | 30.9% / 0.670 | 15.67/1.19/12.71 (13.6% / 699.0) | 16.21/**0.88**/12.18 (**0.9%** / 1937.3) | 16.32/1.09/12.56 (3.0% / 1314.5) |
-| **XSum `K=5 s=8 shared`** | 5 (3+2) | 48.19M | **95.70% (.242)** | **0.0%** | 14.1% (69.9%) | 23.9% / 0.646 | 17.15/1.64/**14.15** (8.2% / 620.3) | 16.05/0.85/**12.56** (1.3% / **1645.1**) | **17.43**/1.07/**13.82** (3.8% / **996.7**) |
+| XSum `K=5 s=4 coupled` | 5 (3+2) | 54.19M | 95.33% (.255) | **0.0%** | **3.6%** (79.2%) | 40.3% / 0.503 | **17.22/1.96**/13.85 (**6.1%** / 596.7) | **16.31**/0.82/12.58 (**0.9%** / 1805.2) | 17.08/**1.56**/12.92 (**2.3%** / 1038.7) |
+| XSum `K=5 s=4 shared` | 5 (3+2) | **47.78M** | 95.33% (.255) | **0.0%** | **3.6%** (79.2%) | **41.5%** / 0.502 | 16.49/1.66/13.55 (7.8% / **559.6**) | 15.65/0.84/12.27 (1.0% / 1850.2) | 17.01/1.18/13.13 (2.6% / 1028.0) |
+| XSum `K=5 s=6 shared` | 5 (3+2) | 47.98M | 95.67% (.246) | **0.0%** | 11.0% (72.9%) | 30.9% / 0.401 | 15.67/1.19/12.71 (13.6% / 699.0) | 16.21/**0.88**/12.18 (**0.9%** / 1937.3) | 16.32/1.09/12.56 (3.0% / 1314.5) |
+| **XSum `K=5 s=8 shared`** | 5 (3+2) | 48.19M | **95.70% (.242)** | **0.0%** | 14.1% (69.9%) | 23.9% / **0.310** | 17.15/1.64/**14.15** (8.2% / 620.3) | 16.05/0.85/**12.56** (1.3% / **1645.1**) | **17.43**/1.07/**13.82** (3.8% / **996.7**) |
 | CNN/DM `K=9 EMA` (ref) | 9 (9+0) | 51.98M | 92.41% (.399) | — | — | 50.9% / 0.704 | 8.80/0.51/6.95 (28.0% / **268.7**) | 12.11/0.48/8.58 (5.8% / 1130.7) | — |
-| CNN/DM `K=6 s=2 coupled` | 6 (3+3) | **51.53M** | 96.30% (.237) | **0.0%** | 3.2% (—) | 38.4% / — | **15.21**/0.79/11.01 (**8.6%** / 412.6) | 14.78/**0.50**/10.00 (**1.2%** / 1300.6) | 15.13/0.53/10.25 (**1.7%** / 1016.6) |
-| CNN/DM `K=5 s=4 coupled` | 5 (3+2) | 54.19M | **97.05%** (.201) | **0.0%** | **3.6%** (83.2%) | 36.6% / **0.779** | 13.35/**0.83**/10.51 (15.9% / 348.4) | 15.52/0.45/10.45 (1.6% / **953.1**) | **15.96 / 0.80 / 11.13** (3.7% / **665.2**) |
-| **CNN/DM `K=6 4+2 s=4` ★** | 6 (4+2) | 55.70M | 97.04% (**.199**) | **0.0%** | 4.1% (**84.5%**) | 33.9% / 0.790 | 15.19/0.74/**11.25** (9.6% / 422.3) | **15.93**/0.47/**10.88** (1.9% / 992.7) | 15.19/0.50/10.71 (3.8% / 724.0) |
+| CNN/DM `K=6 s=2 coupled` | 6 (3+3) | **51.53M** | 96.30% (.237) | **0.0%** | 3.2% (—) | 38.4% / 0.826 | **15.21**/0.79/11.01 (**8.6%** / 412.6) | 14.78/**0.50**/10.00 (**1.2%** / 1300.6) | 15.13/0.53/10.25 (**1.7%** / 1016.6) |
+| CNN/DM `K=5 s=4 coupled` | 5 (3+2) | 54.19M | **97.05%** (.201) | **0.0%** | **3.6%** (83.2%) | 36.6% / **0.562** | 13.35/**0.83**/10.51 (15.9% / 348.4) | 15.52/0.45/10.45 (1.6% / **953.1**) | **15.96 / 0.80 / 11.13** (3.7% / **665.2**) |
+| **CNN/DM `K=6 4+2 s=4` ★** | 6 (4+2) | 55.70M | 97.04% (**.199**) | **0.0%** | 4.1% (**84.5%**) | 33.9% / 0.599 | 15.19/0.74/**11.25** (9.6% / 422.3) | **15.93**/0.47/**10.88** (1.9% / 992.7) | 15.19/0.50/10.71 (3.8% / 724.0) |
 
-*All audit metrics (`greedy`, `sampled`, `tail_greedy`) come from the single unified deterministic run in `artifacts/track_c/c4_quality_audit.json` (`scripts/audit_generation_quality.py`, `N=256`, per-batch seed `42+start`).*
+*All audit metrics (`greedy`, `sampled`, `tail_greedy`) come from the single unified deterministic run in `artifacts/track_c/c4_quality_audit.json` (`scripts/audit_generation_quality.py`, `N=256`, per-batch seed `42+start`). Multi-atom `TF MSE` values across Sections A–E were recomputed with `reconstruct_teacher_forced_z_hat` (greedy intra-level `sample_level` on teacher-forced hidden states, fixing an earlier evaluator bug that paired unmasked argmax slots with ground-truth-conditioned $\alpha$; free-running metrics are unaffected).*
 
 **Key Findings (E2):**
 1. **$\tau=0.60$ stays well-conditioned all the way to $s=8$, and Stage 2 plateaus rather than collapses:** Even at $s=8$ in $d=256$, Cholesky-OMP maintains exact **`0.0%` negative weights across all 8 slots** (`alpha_min >= 0.058`, Gram `|cos|` p95 $\le 0.167$). Stage 1 accuracy saturates right after $s=4$ (`95.33% → 95.67% → 95.70%`), while final-level slot-1 noise flip rises $3.9\times$ (`3.6% → 14.1%`). Remarkably, `K=5, s=8 shared` (`48.2M` params — adding only `+0.41M` over `s=4 shared`) avoids collapse and reaches new XSum peaks on greedy `ROUGE-L` (**`14.15`**), `tail_greedy` `ROUGE-1` (**`17.43`**), and the first sub-1,000 sampled external GPT-2-Medium PPL (**`996.7`**, `-20.3%` below sampled EMA). Still, **`K=5, s=4` remains the balanced knee of the frontier** — keeping $4\times$ lower Stage 1 flip sensitivity, cleaner greedy repetition (`11.0–13.3%` vs. `16.4–22.5%`), stronger greedy & tail-greedy bigram `ROUGE-2` (`1.82` 3-seed greedy / `1.56` tail-greedy vs. `1.64 / 1.07`), and higher semantic cosine similarity (`0.9923` vs. `0.9902`).

@@ -54,6 +54,7 @@ from train_xsum_omp_s2 import (  # noqa: E402
     get_tokenizer,
     load_stage1_checkpoint,
     pick_device,
+    reconstruct_teacher_forced_z_hat,
     sample_logits,
     sync_device,
     text_health_metrics,
@@ -338,39 +339,39 @@ def evaluate_cnndm_stage2(
         ncm_in = vq_targets_to_ncm_input(frozen_s1.vq, targets)
         x_target = torch.cat([gen.l0_query.expand(d.shape[0], -1, -1), ncm_in], dim=1)
         prefix_ctx, pad_mask = encode_prefix_with_gpt2(gpt2, d, device)
-        outputs = gen(prefix_ctx, x_target, targets, dicts_norm, prefix_pad_mask=pad_mask)
+        outputs, h_levels = gen(
+            prefix_ctx, x_target, targets, dicts_norm,
+            prefix_pad_mask=pad_mask, coherence_thresh=coherence_thresh, return_hidden=True,
+        )
 
-        z_hat_pred = torch.zeros_like(z)
         for li in range(n_levels):
             if gen.level_kinds[li] == "omp":
-                logits_list, alpha_pred = outputs[li]
+                logits_list, _ = outputs[li]
                 tgt_sup, _ = targets[li]
-                pred_slots = []
                 c = 0
                 n = 0
                 for k, lk in enumerate(logits_list):
                     pk = lk.argmax(-1)
-                    pred_slots.append(pk)
                     ck = (pk == tgt_sup[..., k]).sum().item()
                     nk = pk.numel()
                     per_slot_correct[k] += ck
                     per_slot_total[k] += nk
                     c += ck
                     n += nk
-                pred_sup = torch.stack(pred_slots, dim=-1)
-                alp_use = alpha_pred.float().clamp_min(0.0) if clamp_nonneg else alpha_pred.float()
-                z_hat_pred, _ = vq_step_z_hat(frozen_s1.vq, z_hat_pred, li, (pred_sup, alp_use))
             else:
                 logits = outputs[li]
                 tgt_idx = targets[li]
                 pred_idx = logits.argmax(-1)
                 c = (pred_idx == tgt_idx).sum().item()
                 n = pred_idx.numel()
-                z_hat_pred, _ = vq_step_z_hat(frozen_s1.vq, z_hat_pred, li, pred_idx)
             per_lv_correct[li] += c
             per_lv_total[li] += n
             tf_correct += c
             tf_total += n
+        z_hat_pred = reconstruct_teacher_forced_z_hat(
+            gen, frozen_s1.vq, h_levels, outputs, dicts_norm,
+            coherence_thresh=coherence_thresh, clamp_nonneg=clamp_nonneg,
+        )
         tf_rel_mse.append(((z_hat_pred - z).pow(2).mean() / z.pow(2).mean().clamp_min(1e-8)).item())
 
     if benchmark_latency:
@@ -513,7 +514,10 @@ def cmd_stage2(args):
         x_target = torch.cat([gen.l0_query.expand(args.batch_size, -1, -1), ncm_in], dim=1)
         optimizer.zero_grad(set_to_none=True)
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
-            outputs = gen(prefix_ctx, x_target, targets, dicts_norm, prefix_pad_mask=pad_mask)
+            outputs = gen(
+                prefix_ctx, x_target, targets, dicts_norm,
+                prefix_pad_mask=pad_mask, coherence_thresh=coh_thresh,
+            )
             ce_loss = 0.0
             alpha_loss = 0.0
             for li in range(len(levels)):

@@ -374,7 +374,7 @@ def evaluate_stage1(model, val_sums, device, n_eval=1024, batch_size=64, compute
             B = sub_f.shape[0]
             lv = levels[target_li]
             pos_idx = torch.randint(0, lv, (B,), generator=g).to(device)
-            rand_code = torch.randint(0, S1_CODEBOOK_V, (B,), generator=g).to(device)
+            rand_code = torch.randint(0, model.vq.vqvae_vocab_sizes[target_li], (B,), generator=g).to(device)
             z_hat_p = torch.zeros_like(z_f)
             for li in range(len(levels)):
                 t_li = targets_f[li]
@@ -637,14 +637,22 @@ class CoupledMultiAtomHead(nn.Module):
                 pairs.append((atoms_list[a] * atoms_list[b]).sum(dim=-1, keepdim=True))
         return pairs
 
-    def forward_teacher_forced(self, h, tgt_support, D_norm):
+    def forward_teacher_forced(self, h, tgt_support, D_norm, coherence_thresh: float = 1.0):
         """Returns (logits_list[s], alpha_pred (B, L, s)).
 
-        Masks already-selected ground-truth atoms in slots k >= 1 to match inference.
+        Masks already-selected ground-truth atoms (and coherent neighbors when
+        `coherence_thresh < 1.0`) in slots k >= 1 to match inference.
         """
         logits_list = []
         chosen_atoms = []
         B, L, _ = h.shape
+        device = h.device
+        V = self.vocab_size
+        use_coh = coherence_thresh < 1.0
+        if use_coh:
+            chosen_mask = torch.zeros(B, L, V, dtype=torch.bool, device=device)
+            selected_mask = torch.zeros(B, L, V, dtype=torch.bool, device=device)
+            D_fp32 = D_norm.float()
         for k in range(self.sparsity):
             if k == 0:
                 hk = h
@@ -653,12 +661,25 @@ class CoupledMultiAtomHead(nn.Module):
                 hk = h + self.slot_conds[k - 1](cond)
             logits_k = self.code_heads[k](hk)
             if k > 0:
-                # Mask previously chosen atoms so softmax matches distinct-support selection
-                prev_ids = tgt_support[..., :k]  # (B, L, k)
-                logits_k = logits_k.scatter(-1, prev_ids, -1e9)
+                if use_coh:
+                    exhausted = selected_mask.all(dim=-1, keepdim=True)
+                    eff_mask = torch.where(exhausted, chosen_mask, selected_mask)
+                    # Never mask the ground-truth label due to floating-point boundary ties
+                    eff_mask = eff_mask.scatter(-1, tgt_support[..., k:k + 1], False)
+                    logits_k = logits_k.masked_fill(eff_mask, -1e9)
+                else:
+                    prev_ids = tgt_support[..., :k]  # (B, L, k)
+                    logits_k = logits_k.scatter(-1, prev_ids, -1e9)
             logits_list.append(logits_k)
-            d_k = D_norm[tgt_support[..., k]].to(h.dtype)  # (B, L, vq_dim)
+            idx_k = tgt_support[..., k]
+            d_k = D_norm[idx_k].to(h.dtype)  # (B, L, vq_dim)
             chosen_atoms.append(d_k)
+            if use_coh and k + 1 < self.sparsity:
+                with torch.no_grad():
+                    chosen_mask.scatter_(-1, idx_k.unsqueeze(-1), True)
+                    selected_mask.scatter_(-1, idx_k.unsqueeze(-1), True)
+                    sim = torch.matmul(D_fp32[idx_k], D_fp32.t()).abs()
+                    selected_mask |= (sim >= coherence_thresh)
 
         parts = [h] + chosen_atoms + self._pairwise_cos(chosen_atoms)
         alpha_pred = self.alpha_head(torch.cat(parts, dim=-1))  # (B, L, s)
@@ -758,11 +779,17 @@ class SharedCoupledMultiAtomHead(nn.Module):
             nn.Linear(n_embd // 2, self.sparsity),
         )
 
-    def forward_teacher_forced(self, h, tgt_support, D_norm):
+    def forward_teacher_forced(self, h, tgt_support, D_norm, coherence_thresh: float = 1.0):
         logits_list = []
         chosen_atoms = []
         B, L, _ = h.shape
         device = h.device
+        V = self.vocab_size
+        use_coh = coherence_thresh < 1.0
+        if use_coh:
+            chosen_mask = torch.zeros(B, L, V, dtype=torch.bool, device=device)
+            selected_mask = torch.zeros(B, L, V, dtype=torch.bool, device=device)
+            D_fp32 = D_norm.float()
         state = h
         running_sum = None
         for k in range(self.sparsity):
@@ -776,12 +803,25 @@ class SharedCoupledMultiAtomHead(nn.Module):
                 hk = state
             logits_k = self.code_head(hk)
             if k > 0:
-                prev_ids = tgt_support[..., :k]
-                logits_k = logits_k.scatter(-1, prev_ids, -1e9)
+                if use_coh:
+                    exhausted = selected_mask.all(dim=-1, keepdim=True)
+                    eff_mask = torch.where(exhausted, chosen_mask, selected_mask)
+                    eff_mask = eff_mask.scatter(-1, tgt_support[..., k:k + 1], False)
+                    logits_k = logits_k.masked_fill(eff_mask, -1e9)
+                else:
+                    prev_ids = tgt_support[..., :k]
+                    logits_k = logits_k.scatter(-1, prev_ids, -1e9)
             logits_list.append(logits_k)
-            d_k = D_norm[tgt_support[..., k]].to(h.dtype)
+            idx_k = tgt_support[..., k]
+            d_k = D_norm[idx_k].to(h.dtype)
             chosen_atoms.append(d_k)
             running_sum = d_k if running_sum is None else (running_sum + d_k)
+            if use_coh and k + 1 < self.sparsity:
+                with torch.no_grad():
+                    chosen_mask.scatter_(-1, idx_k.unsqueeze(-1), True)
+                    selected_mask.scatter_(-1, idx_k.unsqueeze(-1), True)
+                    sim = torch.matmul(D_fp32[idx_k], D_fp32.t()).abs()
+                    selected_mask |= (sim >= coherence_thresh)
 
         parts = [h] + chosen_atoms + CoupledMultiAtomHead._pairwise_cos(chosen_atoms)
         alpha_pred = self.alpha_head(torch.cat(parts, dim=-1))
@@ -857,8 +897,8 @@ class IndependentMultiAtomHead(nn.Module):
         ])
         self.alpha_head = nn.Linear(n_embd, self.sparsity)
 
-    def forward_teacher_forced(self, h, tgt_support, D_norm):
-        del tgt_support, D_norm
+    def forward_teacher_forced(self, h, tgt_support, D_norm, coherence_thresh: float = 1.0):
+        del tgt_support, D_norm, coherence_thresh
         logits_list = [head(h) for head in self.code_heads]
         alpha_pred = self.alpha_head(h)
         return logits_list, alpha_pred
@@ -1008,7 +1048,10 @@ class MultiAtomXSumGenerator(nn.Module):
         )
         return bias
 
-    def forward(self, prefix_ctx, x_target, targets, dicts_norm, prefix_pad_mask=None):
+    def forward(
+        self, prefix_ctx, x_target, targets, dicts_norm, prefix_pad_mask=None,
+        coherence_thresh: float = 1.0, return_hidden: bool = False,
+    ):
         """Teacher-forced forward across all K levels in parallel."""
         h_prefix = self.ctx_ln(self.ctx_proj(prefix_ctx))
         h_target = self.wte(x_target) + self.wle(self.level_id_target)
@@ -1024,16 +1067,23 @@ class MultiAtomXSumGenerator(nn.Module):
         h = self.ln_f(h)[:, self.prefix_len:, :]
 
         outputs = []
+        h_levels = []
         pos = 0
         for i, lv in enumerate(self.levels):
             hi = h[:, pos:pos + lv, :]
+            if return_hidden:
+                h_levels.append(hi)
             if self.level_kinds[i] == "omp":
                 tgt_sup, _ = targets[i]
-                logits_list, alpha_pred = self.level_heads[i].forward_teacher_forced(hi, tgt_sup, dicts_norm[i])
+                logits_list, alpha_pred = self.level_heads[i].forward_teacher_forced(
+                    hi, tgt_sup, dicts_norm[i], coherence_thresh=coherence_thresh
+                )
                 outputs.append((logits_list, alpha_pred))
             else:
                 outputs.append(self.level_heads[i](hi))
             pos += lv
+        if return_hidden:
+            return outputs, h_levels
         return outputs
 
     @torch.no_grad()
@@ -1174,6 +1224,32 @@ def text_health_metrics(texts):
 
 
 @torch.no_grad()
+def reconstruct_teacher_forced_z_hat(
+    gen, vq, h_levels, outputs, dicts_norm, coherence_thresh: float = 1.0, clamp_nonneg: bool = True
+):
+    """Reconstruct z_hat from teacher-forced per-level hidden states cleanly.
+
+    For OMP levels, runs greedy `sample_level` on `h_levels[li]` so every slot is
+    distinct, coherence-masked, and paired with `alpha_pred` conditioned on the actual
+    predicted atoms (never mixing argmax support with GT-conditioned alpha).
+    """
+    B = h_levels[0].shape[0]
+    L_out = vq.levels[-1]
+    z_hat_pred = torch.zeros(B, L_out, vq.embed_dim, device=h_levels[0].device, dtype=torch.float32)
+    for li in range(len(gen.levels)):
+        if gen.level_kinds[li] == "omp":
+            sup_g, alp_g = gen.level_heads[li].sample_level(
+                h_levels[li], dicts_norm[li],
+                temperature=0.0, coherence_thresh=coherence_thresh, clamp_nonneg=clamp_nonneg,
+            )
+            z_hat_pred, _ = vq_step_z_hat(vq, z_hat_pred, li, (sup_g, alp_g))
+        else:
+            pred_idx = outputs[li].argmax(-1)
+            z_hat_pred, _ = vq_step_z_hat(vq, z_hat_pred, li, pred_idx)
+    return z_hat_pred
+
+
+@torch.no_grad()
 def evaluate_stage2(
     gen, frozen_s1, gpt2, tok, eval_docs, eval_sums, eval_refs, device, dicts_norm,
     n_eval=256, batch_size=32, temperature=0.0, coherence_thresh=1.0, clamp_nonneg=True,
@@ -1198,39 +1274,39 @@ def evaluate_stage2(
         ncm_in = vq_targets_to_ncm_input(frozen_s1.vq, targets)
         x_target = torch.cat([gen.l0_query.expand(d.shape[0], -1, -1), ncm_in], dim=1)
         prefix_ctx, pad_mask = encode_prefix_with_gpt2(gpt2, d, device)
-        outputs = gen(prefix_ctx, x_target, targets, dicts_norm, prefix_pad_mask=pad_mask)
+        outputs, h_levels = gen(
+            prefix_ctx, x_target, targets, dicts_norm,
+            prefix_pad_mask=pad_mask, coherence_thresh=coherence_thresh, return_hidden=True,
+        )
 
-        z_hat_pred = torch.zeros_like(z)
         for li in range(n_levels):
             if gen.level_kinds[li] == "omp":
-                logits_list, alpha_pred = outputs[li]
+                logits_list, _ = outputs[li]
                 tgt_sup, _ = targets[li]
-                pred_slots = []
                 c = 0
                 n = 0
                 for k, lk in enumerate(logits_list):
                     pk = lk.argmax(-1)
-                    pred_slots.append(pk)
                     ck = (pk == tgt_sup[..., k]).sum().item()
                     nk = pk.numel()
                     per_slot_correct[k] += ck
                     per_slot_total[k] += nk
                     c += ck
                     n += nk
-                pred_sup = torch.stack(pred_slots, dim=-1)
-                alp_use = alpha_pred.float().clamp_min(0.0) if clamp_nonneg else alpha_pred.float()
-                z_hat_pred, _ = vq_step_z_hat(frozen_s1.vq, z_hat_pred, li, (pred_sup, alp_use))
             else:
                 logits = outputs[li]
                 tgt_idx = targets[li]
                 pred_idx = logits.argmax(-1)
                 c = (pred_idx == tgt_idx).sum().item()
                 n = pred_idx.numel()
-                z_hat_pred, _ = vq_step_z_hat(frozen_s1.vq, z_hat_pred, li, pred_idx)
             per_lv_correct[li] += c
             per_lv_total[li] += n
             tf_correct += c
             tf_total += n
+        z_hat_pred = reconstruct_teacher_forced_z_hat(
+            gen, frozen_s1.vq, h_levels, outputs, dicts_norm,
+            coherence_thresh=coherence_thresh, clamp_nonneg=clamp_nonneg,
+        )
         tf_rel_mse.append(((z_hat_pred - z).pow(2).mean() / z.pow(2).mean().clamp_min(1e-8)).item())
 
     # Free-running generation + optional latency timing
@@ -1385,7 +1461,10 @@ def cmd_stage2(args):
 
         optimizer.zero_grad(set_to_none=True)
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
-            outputs = gen(prefix_ctx, x_target, targets, dicts_norm, prefix_pad_mask=pad_mask)
+            outputs = gen(
+                prefix_ctx, x_target, targets, dicts_norm,
+                prefix_pad_mask=pad_mask, coherence_thresh=coh_thresh,
+            )
             ce_loss = 0.0
             alpha_loss = 0.0
             for li in range(len(levels)):

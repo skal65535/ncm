@@ -70,6 +70,7 @@ from train_xsum_omp_s2 import (  # noqa: E402
     get_tokenizer as get_gpt2_tokenizer,
     load_stage1_checkpoint,
     pick_device,
+    reconstruct_teacher_forced_z_hat,
     sync_device,
     text_health_metrics,
     vq_encode_targets,
@@ -339,26 +340,26 @@ def evaluate_code_stage2(
         ncm_in = vq_targets_to_ncm_input(frozen_s1.vq, targets)
         x_target = torch.cat([gen.l0_query.expand(src.shape[0], -1, -1), ncm_in], dim=1)
         prefix_ctx, pad_mask = encode_prefix_with_qwen(qwen, src, qwen_pad_id, qwen_eos_id, device)
-        outputs = gen(prefix_ctx, x_target, targets, dicts_norm, prefix_pad_mask=pad_mask)
-        z_hat_pred = torch.zeros_like(z)
+        outputs, h_levels = gen(
+            prefix_ctx, x_target, targets, dicts_norm,
+            prefix_pad_mask=pad_mask, coherence_thresh=coherence_thresh, return_hidden=True,
+        )
         for li in range(n_levels):
             if gen.level_kinds[li] == "omp":
-                logits_list, alpha_pred = outputs[li]
+                logits_list, _ = outputs[li]
                 tgt_sup, _ = targets[li]
-                pred_slots = []
                 for k, lk in enumerate(logits_list):
                     pk = lk.argmax(-1)
-                    pred_slots.append(pk)
                     tf_correct += (pk == tgt_sup[..., k]).sum().item()
                     tf_total += pk.numel()
-                pred_sup = torch.stack(pred_slots, dim=-1)
-                alp_use = alpha_pred.float().clamp_min(0.0) if clamp_nonneg else alpha_pred.float()
-                z_hat_pred, _ = vq_step_z_hat(frozen_s1.vq, z_hat_pred, li, (pred_sup, alp_use))
             else:
                 pred_idx = outputs[li].argmax(-1)
                 tf_correct += (pred_idx == targets[li]).sum().item()
                 tf_total += pred_idx.numel()
-                z_hat_pred, _ = vq_step_z_hat(frozen_s1.vq, z_hat_pred, li, pred_idx)
+        z_hat_pred = reconstruct_teacher_forced_z_hat(
+            gen, frozen_s1.vq, h_levels, outputs, dicts_norm,
+            coherence_thresh=coherence_thresh, clamp_nonneg=clamp_nonneg,
+        )
         tf_rel_mse.append(((z_hat_pred - z).pow(2).mean() / z.pow(2).mean().clamp_min(1e-8)).item())
 
     preds = []
@@ -496,7 +497,10 @@ def cmd_stage2(args):
         x_target = torch.cat([gen.l0_query.expand(args.batch_size, -1, -1), ncm_in], dim=1)
         optimizer.zero_grad(set_to_none=True)
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
-            outputs = gen(prefix_ctx, x_target, targets, dicts_norm, prefix_pad_mask=pad_mask)
+            outputs = gen(
+                prefix_ctx, x_target, targets, dicts_norm,
+                prefix_pad_mask=pad_mask, coherence_thresh=coh_thresh,
+            )
             ce_loss = 0.0
             alpha_loss = 0.0
             for li in range(len(levels)):

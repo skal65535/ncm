@@ -225,3 +225,169 @@ def test_asymmetric_tail_temperature_greedy_refinement():
         same0 = sup_a[..., 0] == sup_greedy[..., 0]
         if same0.any():
             assert torch.equal(sup_a[same0], sup_greedy[same0])
+
+
+def test_vqvae_reconstruct_unpacks_five_tuple():
+    from omegaconf import OmegaConf
+    from models.vqvae import VQVAE
+
+    torch.manual_seed(0)
+    for vq_cfg in (
+        {
+            "clss": "multiscale_residual_vector_quantizer",
+            "decay": 0.99,
+            "commitment_cost": 0.25,
+            "levels": {"use_manual_levels": True, "manual_levels": [2, 4]},
+        },
+        {
+            "clss": "hybrid_multiscale_quantizer",
+            "kinds": ["ema", "omp"],
+            "sparsity": 2,
+            "signed": True,
+            "coherence_thresh": 0.60,
+            "clean_ste": True,
+            "levels": {"use_manual_levels": True, "manual_levels": [2, 4]},
+        },
+    ):
+        model = VQVAE(
+            in_vocab_size=32,
+            context_length=4,
+            compression_factor=1,
+            embed_dim=16,
+            vqvae_vocab_size=[16, 16],
+            n_layers=2,
+            dec_layers=1,
+            dropout=0.0,
+            vector_quantizer_config=OmegaConf.create(vq_cfg),
+        ).eval()
+        x = torch.randint(0, 32, (2, 4))
+        logits = model.reconstruct(x)
+        assert logits.shape == (2, 4, 32)
+        assert torch.isfinite(logits).all()
+
+
+def test_forward_teacher_forced_coherence_mask_matches_inference():
+    torch.manual_seed(3)
+    B, L, n_embd, vq_dim, V, s = 2, 6, 32, 16, 20, 2
+    D_norm = F.normalize(torch.randn(V, vq_dim), p=2, dim=-1)
+    # Make atom 1 highly coherent with atom 0 (|cos| > 0.95 >= 0.60), and atom 2 nearly orthogonal
+    D_norm[1] = F.normalize(0.96 * D_norm[0] + 0.28 * D_norm[1], p=2, dim=-1)
+    v_orth = D_norm[2] - (D_norm[2] @ D_norm[0]) * D_norm[0]
+    D_norm[2] = F.normalize(v_orth, p=2, dim=-1)
+    assert abs(float((D_norm[0] @ D_norm[1]).item())) >= 0.60
+    assert abs(float((D_norm[0] @ D_norm[2]).item())) < 0.1
+
+    h = torch.randn(B, L, n_embd)
+    # Slot 0 = atom 0, slot 1 = orthogonal atom 2
+    tgt_sup = torch.stack([torch.zeros(B, L, dtype=torch.long), torch.full((B, L), 2, dtype=torch.long)], dim=-1)
+
+    for head in (
+        CoupledMultiAtomHead(n_embd, vq_dim, V, s),
+        SharedCoupledMultiAtomHead(n_embd, vq_dim, V, s),
+    ):
+        logits_list, _ = head.forward_teacher_forced(h, tgt_sup, D_norm, coherence_thresh=0.60)
+        # Slot 1 must mask BOTH atom 0 (chosen) AND atom 1 (coherent neighbor |cos| >= 0.60)
+        assert (logits_list[1][..., 0] <= -1e8).all()
+        assert (logits_list[1][..., 1] <= -1e8).all()
+        # Ground-truth atom 2 must stay unmasked
+        assert (logits_list[1][..., 2] > -1e5).all()
+
+        # Defensive boundary check: even if tgt_sup[..., 1] itself is coherent with slot 0,
+        # never mask the target label (cross_entropy must remain finite).
+        tgt_boundary = torch.stack([torch.zeros(B, L, dtype=torch.long), torch.ones(B, L, dtype=torch.long)], dim=-1)
+        logits_b, _ = head.forward_teacher_forced(h, tgt_boundary, D_norm, coherence_thresh=0.60)
+        ce = F.cross_entropy(logits_b[1].reshape(-1, V), tgt_boundary[..., 1].reshape(-1))
+        assert torch.isfinite(ce) and ce.item() < 1e4
+
+
+def test_clean_teacher_forced_rel_mse_matches_greedy_sample_level():
+    from omegaconf import OmegaConf
+    from models.quant import HybridMultiscaleQuantizer
+    from scripts.train_xsum_omp_s2 import reconstruct_teacher_forced_z_hat, vq_step_z_hat
+
+    torch.manual_seed(5)
+    B, P, ctx_dim, vq_dim, V, s = 2, 6, 24, 16, 24, 3
+    levels = [2, 4]
+    kinds = ["ema", "omp"]
+    vq = HybridMultiscaleQuantizer(
+        vqvae_vocab_size=[V, V],
+        embed_dim=vq_dim,
+        levels=OmegaConf.create({"use_manual_levels": True, "manual_levels": levels}),
+        kinds=kinds,
+        sparsity=s,
+        signed=True,
+        coherence_thresh=0.60,
+        clean_ste=True,
+    ).eval()
+    gen = MultiAtomXSumGenerator(
+        vqvae_embed_dim=vq_dim,
+        levels=levels,
+        level_kinds=kinds,
+        codebook_v=V,
+        sparsity=s,
+        head_mode="coupled",
+        prefix_len=P,
+        n_embd=32,
+        n_layer=2,
+        n_head=4,
+        dropout=0.0,
+        ctx_dim=ctx_dim,
+    ).eval()
+
+    prefix_ctx = torch.randn(B, P, ctx_dim)
+    x_target = torch.randn(B, sum(levels), vq_dim)
+    D_norm = F.normalize(vq.units[1].dictionary.detach().float(), p=2, dim=-1)
+    dicts = [None, D_norm]
+    sup_a = torch.stack([(torch.arange(4) + k) % V for k in range(s)], -1).unsqueeze(0).expand(B, -1, -1)
+    sup_b = torch.stack([(torch.arange(4) + k + 5) % V for k in range(s)], -1).unsqueeze(0).expand(B, -1, -1)
+    targets_a = [torch.randint(0, V, (B, 2)), (sup_a, torch.rand(B, 4, s))]
+    targets_b = [targets_a[0], (sup_b, torch.rand(B, 4, s))]
+
+    with torch.no_grad():
+        outs_a, h_a = gen(prefix_ctx, x_target, targets_a, dicts, return_hidden=True, coherence_thresh=0.60)
+        outs_b, h_b = gen(prefix_ctx, x_target, targets_b, dicts, return_hidden=True, coherence_thresh=0.60)
+        # Clean TF z_hat_pred must use greedy sample_level(h_levels[li]) and MUST NOT
+        # leak ground-truth tgt_support from targets into alpha_pred or duplicate slots.
+        z_a = reconstruct_teacher_forced_z_hat(gen, vq, h_a, outs_a, dicts, coherence_thresh=0.60, clamp_nonneg=False)
+        z_b = reconstruct_teacher_forced_z_hat(gen, vq, h_b, outs_b, dicts, coherence_thresh=0.60, clamp_nonneg=False)
+        assert torch.allclose(z_a, z_b, atol=1e-6)
+
+        # Reference manual rollout from h_a
+        z_ref = torch.zeros(B, 4, vq_dim)
+        z_ref, _ = vq_step_z_hat(vq, z_ref, 0, outs_a[0].argmax(-1))
+        sup_g, alp_g = gen.level_heads[1].sample_level(
+            h_a[1], D_norm, temperature=0.0, coherence_thresh=0.60, clamp_nonneg=False
+        )
+        z_ref, _ = vq_step_z_hat(vq, z_ref, 1, (sup_g, alp_g))
+        assert torch.allclose(z_a, z_ref, atol=1e-6)
+
+
+def test_evaluate_stage1_flip_rate_handles_small_or_tapered_vocab_sizes():
+    from omegaconf import OmegaConf
+    from models.vqvae import VQVAE
+    from scripts.train_xsum_omp_s2 import IN_VOCAB_SIZE, evaluate_stage1
+
+    torch.manual_seed(9)
+    vq_cfg = {
+        "clss": "hybrid_multiscale_quantizer",
+        "kinds": ["ema", "omp"],
+        "sparsity": 2,
+        "signed": True,
+        "coherence_thresh": 0.60,
+        "clean_ste": True,
+        "levels": {"use_manual_levels": True, "manual_levels": [2, 4]},
+    }
+    model = VQVAE(
+        in_vocab_size=IN_VOCAB_SIZE,
+        context_length=4,
+        compression_factor=1,
+        embed_dim=16,
+        vqvae_vocab_size=[12, 20],  # strictly smaller than S1_CODEBOOK_V=2048
+        n_layers=2,
+        dec_layers=1,
+        dropout=0.0,
+        vector_quantizer_config=OmegaConf.create(vq_cfg),
+    )
+    val_sums = torch.randint(0, 100, (8, 4))
+    res = evaluate_stage1(model, val_sums, torch.device("cpu"), n_eval=8, batch_size=4, compute_diagnostics=True)
+    assert len(res["single_code_flip_rate_per_level"]) == 2
