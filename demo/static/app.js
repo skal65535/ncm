@@ -205,6 +205,10 @@ function initXSumTab(meta) {
     sel.appendChild(opt);
   });
 
+  if ((meta.presets || []).length > 14) {
+    sel.value = "14";
+  }
+
   const syncPreset = () => {
     const idx = Number(sel.value) || 0;
     const p = (meta.presets || [])[idx];
