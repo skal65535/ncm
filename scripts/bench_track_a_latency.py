@@ -210,6 +210,10 @@ def main():
         ("K=4 s=4 shared", "track_a", os.path.join(ROOT, "artifacts", "track_a_omp_s2", "stage2_s4_k4_shared_s0.pt")),
     ]
 
+    # Warm up MPS clocks/shaders before timing the first model
+    if os.path.exists(models[0][2]):
+        _ = bench_xsum_s1_or_ema(models[0][2], test_docs, gpt2, device)
+
     results = {}
     for name, kind, path in models:
         if not os.path.exists(path):
