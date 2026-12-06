@@ -11,13 +11,14 @@ const state = {
   playing: false,
   timer: null,
   customMode: false,
+  controller: null,
+  reqSeq: 0,
 };
 
 const $ = (id) => document.getElementById(id);
 
 function setBusy(busy) {
   $("status-dot").classList.toggle("busy", busy);
-  $("run-btn").disabled = busy;
   $("run-btn").textContent = busy ? "Tracing..." : "Run X-Ray";
 }
 
@@ -103,6 +104,7 @@ function bindEvents() {
     runXray();
   });
   $("variant-select").addEventListener("change", () => runXray());
+  $("seed-input").addEventListener("change", () => runXray());
   $("run-btn").addEventListener("click", () => runXray());
 
   $("decode-seg").querySelectorAll("button").forEach((btn) => {
@@ -157,6 +159,13 @@ function bindEvents() {
 async function runXray() {
   if (!state.meta || !state.meta.available) return;
   stopPlayback();
+  if (state.controller) {
+    state.controller.abort();
+  }
+  const controller = new AbortController();
+  state.controller = controller;
+  state.reqSeq += 1;
+  const seq = state.reqSeq;
   setBusy(true);
   try {
     let article = "";
@@ -185,9 +194,11 @@ async function runXray() {
     const res = await fetch("/api/xsum/xray", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
       body: JSON.stringify(payload),
     });
     const data = await res.json();
+    if (state.reqSeq !== seq) return;
     if (!res.ok) throw new Error(data.error || "X-Ray request failed");
 
     state.xray = data;
@@ -204,9 +215,13 @@ async function runXray() {
     setStep(0);
     startPlayback(false);
   } catch (err) {
+    if (err?.name === "AbortError" || state.reqSeq !== seq) return;
     $("token-ribbon").textContent = `Error: ${err.message}`;
   } finally {
-    setBusy(false);
+    if (state.reqSeq === seq) {
+      state.controller = null;
+      setBusy(false);
+    }
   }
 }
 

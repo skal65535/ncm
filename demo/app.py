@@ -72,13 +72,16 @@ def make_handler(
             status: int = HTTPStatus.OK,
             no_store: bool = False,
         ) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(raw)))
-            if no_store:
-                self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(raw)))
+                if no_store:
+                    self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
         def _send_json(self, obj: Any, status: int = HTTPStatus.OK) -> None:
             raw = json.dumps(obj).encode("utf-8")

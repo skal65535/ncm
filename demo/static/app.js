@@ -34,6 +34,34 @@ const appState = {
   },
 };
 
+const tabRequests = {
+  xsum: { controller: null, seq: 0 },
+  wmt: { controller: null, seq: 0 },
+  tsl: { controller: null, seq: 0 },
+  flip: { controller: null, seq: 0 },
+};
+
+function beginTabRequest(key) {
+  const slot = tabRequests[key];
+  if (slot.controller) {
+    slot.controller.abort();
+  }
+  const controller = new AbortController();
+  slot.controller = controller;
+  slot.seq += 1;
+  return { signal: controller.signal, seq: slot.seq };
+}
+
+function isCurrentTabRequest(key, seq) {
+  return tabRequests[key].seq === seq;
+}
+
+function clearTabController(key, seq) {
+  if (tabRequests[key].seq === seq) {
+    tabRequests[key].controller = null;
+  }
+}
+
 const $ = (id) => document.getElementById(id);
 
 function esc(s) {
@@ -47,14 +75,28 @@ function esc(s) {
 function setupTabs() {
   $("main-tabs").querySelectorAll(".tab").forEach((btn) => {
     btn.addEventListener("click", () => {
+      const targetTab = btn.dataset.tab;
       $("main-tabs").querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
       document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
       btn.classList.add("active");
-      $(`tab-${btn.dataset.tab}`).classList.add("active");
-      if (btn.dataset.tab === "wmt14" && !appState.wmt.data && appState.wmtMeta?.official_available) {
+      $(`tab-${targetTab}`).classList.add("active");
+      if (targetTab !== "xsum") setRacePlaying(false);
+      if (targetTab !== "wmt14") setWmtPlaying(false);
+      if (targetTab !== "tsl") setTslPlaying(false);
+      if (
+        targetTab === "wmt14" &&
+        !appState.wmt.data &&
+        !tabRequests.wmt.controller &&
+        appState.wmtMeta?.official_available
+      ) {
         runWmtTranslate();
       }
-      if (btn.dataset.tab === "tsl" && !appState.tsl.data && appState.tslMeta?.available) {
+      if (
+        targetTab === "tsl" &&
+        !appState.tsl.data &&
+        !tabRequests.tsl.controller &&
+        appState.tslMeta?.available
+      ) {
         runTsLarge();
       }
     });
@@ -150,6 +192,15 @@ function initXSumTab(meta) {
     });
   });
 
+  $("xsum-seed").addEventListener("change", () => {
+    if (meta.available) runXSum();
+  });
+  $("xsum-article").addEventListener("change", () => {
+    if (meta.available) runXSum();
+  });
+  $("xsum-ref").addEventListener("change", () => {
+    if (meta.available) runXSum();
+  });
   $("xsum-run-btn").addEventListener("click", () => runXSum());
   if (meta.available) {
     runXSum();
@@ -159,47 +210,70 @@ function initXSumTab(meta) {
 }
 
 async function runXSum() {
-  const btn = $("xsum-run-btn");
-  btn.disabled = true;
-  $("xsum-status").textContent = "Running 5 live XSum models on MPS...";
+  if (!appState.xsumMeta?.available) return;
+  setRacePlaying(false);
+  const { signal, seq } = beginTabRequest("xsum");
+  const article = $("xsum-article").value;
+  const reference = $("xsum-ref").value;
+  const seed = Number($("xsum-seed").value) || 42;
+  const decodeMode = appState.xsumDecodeMode;
+
+  const trimmedArticle = article.trim();
+  const trimmedRef = reference.trim();
+  const artSnippet = trimmedArticle.length > 260 ? `${trimmedArticle.slice(0, 260)}…` : trimmedArticle;
+  const refLine = trimmedRef ? `<div><strong>BBC Reference:</strong> ${esc(trimmedRef)}</div>` : "";
+  $("race-context").innerHTML = `<div><strong>Article:</strong> ${esc(artSnippet)}</div>${refLine}`;
+  $("ncm-race-widget").hidden = false;
+  $("race-track-ema").innerHTML = `<div class="ncm-race__muted" style="font-size:13px;padding:8px 0;">Running live BBC summarization race…</div>`;
+  $("race-track-omp").innerHTML = "";
+  $("race-variants").innerHTML = "";
+  $("race-play").disabled = true;
+  $("race-prev").disabled = true;
+  $("race-next").disabled = true;
+  $("xsum-status").textContent = "Running live XSum models...";
+
   try {
     let temperature = 0.7;
     let tail_temperature = 0.0;
-    if (appState.xsumDecodeMode === "greedy") {
+    if (decodeMode === "greedy") {
       temperature = 0.0;
       tail_temperature = null;
-    } else if (appState.xsumDecodeMode === "sampled") {
+    } else if (decodeMode === "sampled") {
       temperature = 0.7;
       tail_temperature = null;
     }
     const res = await fetch("/api/xsum/summarize", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal,
       body: JSON.stringify({
-        article: $("xsum-article").value,
-        reference: $("xsum-ref").value,
+        article,
+        reference,
         temperature,
         tail_temperature,
         top_p: 0.9,
-        seed: Number($("xsum-seed").value) || 42,
+        seed,
       }),
     });
     const data = await res.json();
+    if (!isCurrentTabRequest("xsum", seq)) return;
     if (!res.ok) throw new Error(data.error || "XSum request failed");
 
     const modeTag =
-      appState.xsumDecodeMode === "tail_greedy"
+      decodeMode === "tail_greedy"
         ? "Tail-Greedy (T=0.7 / tail=0.0)"
-        : appState.xsumDecodeMode === "greedy"
+        : decodeMode === "greedy"
         ? "Greedy (T=0.0)"
         : "Uniform Sampled (T=0.7)";
     $("xsum-status").textContent = `${data.n_doc_tokens} BBC tokens • ${modeTag} • ${data.elapsed_ms} ms total on ${data.device.toUpperCase()}`;
 
-    updateRaceWidget(data.variants || [], $("xsum-article").value, $("xsum-ref").value);
+    updateRaceWidget(data.variants || [], article, reference);
   } catch (err) {
+    if (err?.name === "AbortError" || !isCurrentTabRequest("xsum", seq)) return;
     $("xsum-status").textContent = `Error: ${err.message}`;
+    $("race-track-ema").innerHTML = `<div class="ncm-race__muted" style="color:#be123c;padding:8px 0;">Error: ${esc(err.message)}</div>`;
   } finally {
-    btn.disabled = false;
+    clearTabController("xsum", seq);
   }
 }
 
@@ -286,6 +360,7 @@ function updateRaceWidget(variants, article, reference) {
   $("race-context").innerHTML = `<div><strong>Article:</strong> ${esc(artSnippet)}</div>${refLine}`;
 
   widget.hidden = false;
+  $("race-play").disabled = false;
   renderRaceVariants();
   const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   if (reducedMotion) {
@@ -588,24 +663,36 @@ function initFlipTab(meta) {
   $("flip-eps").addEventListener("input", () => {
     $("flip-eps-val").textContent = Number($("flip-eps").value).toFixed(2);
   });
+  $("flip-eps").addEventListener("change", () => {
+    if (meta.available) runFlip();
+  });
+  $("flip-mode").addEventListener("change", () => {
+    if (meta.available) runFlip();
+  });
+  $("flip-text").addEventListener("change", () => {
+    if (meta.available) runFlip();
+  });
   $("flip-run-btn").addEventListener("click", () => runFlip());
   if (meta.available) runFlip();
   else $("flip-status").textContent = "Compact TinyStories checkpoints not loaded.";
 }
 
 async function runFlip() {
-  const btn = $("flip-run-btn");
-  btn.disabled = true;
+  if (!appState.demoMeta?.available) return;
+  const { signal, seq } = beginTabRequest("flip");
   $("flip-status").textContent = "Injecting latent noise across 12 levels...";
   try {
     const eps = Number($("flip-eps").value) || 0.05;
     const mode = $("flip-mode").value;
+    const text = $("flip-text").value;
     const res = await fetch("/api/perturb", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: $("flip-text").value, eps, seed: 0, mode }),
+      signal,
+      body: JSON.stringify({ text, eps, seed: 0, mode }),
     });
     const data = await res.json();
+    if (!isCurrentTabRequest("flip", seq)) return;
     if (!res.ok) throw new Error(data.error || "Perturbation failed");
     $("flip-status").textContent = `ε=${eps.toFixed(2)} (${mode}) • ${data.elapsed_ms} ms`;
 
@@ -640,9 +727,10 @@ async function runFlip() {
       grid.appendChild(card);
     });
   } catch (err) {
+    if (err?.name === "AbortError" || !isCurrentTabRequest("flip", seq)) return;
     $("flip-status").textContent = `Error: ${err.message}`;
   } finally {
-    btn.disabled = false;
+    clearTabController("flip", seq);
   }
 }
 
@@ -674,8 +762,26 @@ function initWmtTab(wmtMeta) {
   });
   syncWmt();
 
-  $("wmt-soft").addEventListener("change", syncWmtSoftControls);
+  $("wmt-soft").addEventListener("change", () => {
+    syncWmtSoftControls();
+    if (wmtMeta.official_available) runWmtTranslate();
+  });
   syncWmtSoftControls();
+  $("wmt-probe").addEventListener("change", () => {
+    if (wmtMeta.official_available) runWmtTranslate();
+  });
+  $("wmt-temp").addEventListener("change", () => {
+    if (wmtMeta.official_available) runWmtTranslate();
+  });
+  $("wmt-topk").addEventListener("change", () => {
+    if (wmtMeta.official_available) runWmtTranslate();
+  });
+  $("wmt-german").addEventListener("change", () => {
+    if (wmtMeta.official_available) runWmtTranslate();
+  });
+  $("wmt-ref").addEventListener("change", () => {
+    if (wmtMeta.official_available) runWmtTranslate();
+  });
   $("wmt-run-btn").addEventListener("click", () => runWmtTranslate());
 
   if (!appState.wmt.initialized) {
@@ -927,9 +1033,11 @@ function renderWmtProbe(data, stepIdx) {
 }
 
 async function runWmtTranslate() {
-  const btn = $("wmt-run-btn");
-  btn.disabled = true;
+  if (!appState.wmtMeta?.official_available) return;
   setWmtPlaying(false);
+  const { signal, seq } = beginTabRequest("wmt");
+  $("wmt-controls").hidden = true;
+  $("wmt-probe-box").hidden = true;
   $("wmt-status").textContent = "Running official 264M NCM translator + frozen OMP probe...";
   $("wmt-stage-box").innerHTML = `<div class="ncm-race__muted" style="font-size:13px;padding:10px 0;">Translating with official 264M NCM (first run loads weights)...</div>`;
   try {
@@ -942,6 +1050,7 @@ async function runWmtTranslate() {
     const res = await fetch("/api/wmt14/translate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal,
       body: JSON.stringify({
         german: de,
         reference: ref,
@@ -953,6 +1062,7 @@ async function runWmtTranslate() {
       }),
     });
     const data = await res.json();
+    if (!isCurrentTabRequest("wmt", seq)) return;
     if (!res.ok) throw new Error(data.error || "Translation failed");
     appState.wmt.data = data;
     const devLabel = (data.device || "cpu").toUpperCase();
@@ -964,16 +1074,17 @@ async function runWmtTranslate() {
     }
     const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (reducedMotion) {
-      renderWmtStep(data.level_texts.length - 1, false);
+      renderWmtStep(wmtEffectiveMaxSteps(data) - 1, false);
     } else {
       renderWmtStep(0, true);
       setWmtPlaying(true);
     }
   } catch (err) {
+    if (err?.name === "AbortError" || !isCurrentTabRequest("wmt", seq)) return;
     $("wmt-status").textContent = `Error: ${err.message}`;
     $("wmt-stage-box").innerHTML = `<div class="ncm-race__muted" style="color:#be123c;padding:10px 0;">Error: ${esc(err.message)}</div>`;
   } finally {
-    btn.disabled = false;
+    clearTabController("wmt", seq);
   }
 }
 
@@ -998,6 +1109,12 @@ function initTslTab(tslMeta) {
   });
   syncSeed();
 
+  $("tsl-temp").addEventListener("change", () => {
+    if (tslMeta.available) runTsLarge();
+  });
+  $("tsl-seed").addEventListener("change", () => {
+    if (tslMeta.available) runTsLarge();
+  });
   $("tsl-run-btn").addEventListener("click", () => runTsLarge());
   if (!appState.tsl.initialized) {
     appState.tsl.initialized = true;
@@ -1266,20 +1383,25 @@ function renderTslStep(step, animate) {
 }
 
 async function runTsLarge() {
-  const btn = $("tsl-run-btn");
-  btn.disabled = true;
+  if (!appState.tslMeta?.available) return;
   setTslPlaying(false);
+  const { signal, seq } = beginTabRequest("tsl");
   const seed = Number($("tsl-seed").value) || 42;
   const temp = Number($("tsl-temp").value) || 0.85;
+  $("tsl-controls").hidden = true;
+  $("tsl-probe-box").hidden = true;
+  $("tsl-context").innerHTML = `<div><strong>Unconditional TinyStories (Seed #${seed}, T=${temp.toFixed(2)}):</strong> Generating 12L trajectory…</div>`;
   $("tsl-status").textContent = "Generating TinyStories 12L dual-track race...";
   $("tsl-stage-box").innerHTML = `<div class="ncm-race__muted" style="font-size:13px;padding:10px 0;">Generating fluent 12L TinyStories trajectory (first run loads weights)...</div>`;
   try {
     const res = await fetch("/api/ts_large/generate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal,
       body: JSON.stringify({ temperature: temp, top_p: 0.9, seed }),
     });
     const data = await res.json();
+    if (!isCurrentTabRequest("tsl", seq)) return;
     if (!res.ok) throw new Error(data.error || "Generation failed");
     appState.tsl.data = data;
     const devLabel = (data.device || "cpu").toUpperCase();
@@ -1298,10 +1420,11 @@ async function runTsLarge() {
       setTslPlaying(true);
     }
   } catch (err) {
+    if (err?.name === "AbortError" || !isCurrentTabRequest("tsl", seq)) return;
     $("tsl-status").textContent = `Error: ${err.message}`;
     $("tsl-stage-box").innerHTML = `<div class="ncm-race__muted" style="color:#be123c;padding:10px 0;">Error: ${esc(err.message)}</div>`;
   } finally {
-    btn.disabled = false;
+    clearTabController("tsl", seq);
   }
 }
 
