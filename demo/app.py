@@ -158,6 +158,17 @@ def make_handler(
                             seed=int(body.get("seed", 42)),
                         )
                     )
+                elif path == "/api/xsum/official":
+                    self._send_json(
+                        xsum_runtime.summarize_official(
+                            str(body.get("article", "")),
+                            reference=str(body.get("reference", "")),
+                            temperature=float(body.get("temperature", 1.0)),
+                            soft_decisions=bool(body.get("soft_decisions", True)),
+                            seed=int(body.get("seed", 42)),
+                            run_omp_probe=bool(body.get("run_omp_probe", True)),
+                        )
+                    )
                 elif path == "/api/xsum/xray":
                     raw_tail = body.get("tail_temperature", 0.0)
                     tail_temp = None if raw_tail is None else float(raw_tail)
@@ -246,6 +257,7 @@ def main() -> None:
         f"Ready in {time.perf_counter() - t0:.2f}s "
         f"(TS-Toy={'ON (' + str(len(runtime.active_specs)) + ' models)' if runtime.available else 'OFF'}, "
         f"XSum={'ON on ' + xsum_runtime.device_name if xsum_runtime.available else 'OFF'}, "
+        f"XSum-Official={'LAZY on ' + xsum_runtime.official_device_name if xsum_runtime.official_available else 'OFF'}, "
         f"TS-Large={'ON (' + str(len(ts_large_runtime.active_specs)) + ' models on ' + ts_large_runtime.device_name + ')' if ts_large_runtime.available else 'OFF'}, "
         f"WMT14-Domain={'ON (' + str(len(wmt14_runtime.active_domain_specs)) + ' models)' if wmt14_runtime.domain_available else 'OFF'}, "
         f"WMT14-Official={'LAZY on ' + wmt14_runtime.official_device_name if wmt14_runtime.official_available else 'OFF'}). "

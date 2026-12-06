@@ -205,6 +205,10 @@ def test_http_handler_security_validation_and_static_allowlist(tmp_path: Path):
         st, _, _ = _req("/api/wmt14/translate", raw_body=json.dumps({"german": "   "}).encode())
         assert st == 400
 
+        # Empty official XSum article -> 400
+        st, _, _ = _req("/api/xsum/official", raw_body=json.dumps({"article": "   "}).encode())
+        assert st == 400
+
         # Oversized Content-Length -> 413 (rejected before reading body)
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         conn.putrequest("POST", "/api/reconstruct")
@@ -335,5 +339,22 @@ def test_multiscale_rvq_distances_and_wmt14_omp_probe(tmp_path: Path):
     assert q.shape == (1, 4, 8)
     assert len(codes) == 1
     assert lvl_kind == "ema"
+
+    # Exercise XSumRuntime official path & frozen-codebook OMP probe
+    xsum_rt = XSumRuntime(tmp_path / "m")
+    assert xsum_rt.official_available is False
+    assert xsum_rt.metadata()["official_available"] is False
+    with pytest.raises(ValueError, match="must not be empty"):
+        xsum_rt.summarize_official("   ")
+
+    xsum_rt._official_codec = _StubCodec(vq)
+    xsum_rt._official_pre = _StubPre()
+    xsum_rt._official_cfg = OmegaConf.create({"tokenizer": {"vqvae": {"context_length": 4}}})
+    xsum_rt._official_device = torch.device("cpu")
+    xsum_probe = xsum_rt._run_official_omp_probe("hello world")
+    assert len(xsum_probe["levels"]) == 2
+    assert xsum_probe["elapsed_1nn_ms"] >= 0.0
+    assert xsum_probe["elapsed_s4_ms"] >= 0.0
+
 
 

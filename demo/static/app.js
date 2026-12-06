@@ -5,9 +5,12 @@ const appState = {
   demoMeta: null,
   tslMeta: null,
   wmtMeta: null,
+  xsumMode: "official",
   xsumDecodeMode: "greedy",
   tableFilter: "ALL",
   race: {
+    mode: "e2e",
+    officialData: null,
     variants: [],
     challengerId: "showcase12l_omp_s4_k5_shared",
     step: 0,
@@ -154,7 +157,43 @@ async function init() {
 }
 
 /* ==================== TAB 1: BBC NEWS (XSUM) ==================== */
+function canRunCurrentXSumMode() {
+  const m = appState.xsumMeta;
+  if (!m) return false;
+  return appState.xsumMode === "official" ? Boolean(m.official_available) : Boolean(m.available);
+}
+
+function syncXSumModeUi() {
+  const isOfficial = appState.xsumMode === "official";
+  const seg = $("xsum-mode-seg");
+  if (seg) {
+    seg.querySelectorAll("button").forEach((b) => {
+      b.classList.toggle("active", b.dataset.xmode === appState.xsumMode);
+    });
+  }
+  const decodeField = $("xsum-decode-field");
+  if (decodeField) decodeField.hidden = isOfficial;
+  const offOpts = $("xsum-official-opts");
+  if (offOpts) offOpts.hidden = !isOfficial;
+}
+
 function initXSumTab(meta) {
+  appState.xsumMode = meta.official_available ? "official" : "e2e";
+  const modeSeg = $("xsum-mode-seg");
+  if (modeSeg) {
+    modeSeg.hidden = !(meta.official_available && meta.available);
+    modeSeg.querySelectorAll("button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextMode = btn.dataset.xmode;
+        if (nextMode === appState.xsumMode) return;
+        appState.xsumMode = nextMode;
+        syncXSumModeUi();
+        if (canRunCurrentXSumMode()) runXSum();
+      });
+    });
+  }
+  syncXSumModeUi();
+
   const sel = $("xsum-preset");
   sel.innerHTML = "";
   (meta.presets || []).forEach((p, idx) => {
@@ -179,7 +218,7 @@ function initXSumTab(meta) {
   };
   sel.addEventListener("change", () => {
     syncPreset();
-    if (meta.available) runXSum();
+    if (canRunCurrentXSumMode()) runXSum();
   });
   syncPreset();
 
@@ -188,21 +227,20 @@ function initXSumTab(meta) {
       $("xsum-decode-seg").querySelectorAll("button").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       appState.xsumDecodeMode = btn.dataset.mode;
-      if (meta.available) runXSum();
+      if (canRunCurrentXSumMode()) runXSum();
     });
   });
 
-  $("xsum-seed").addEventListener("change", () => {
-    if (meta.available) runXSum();
-  });
-  $("xsum-article").addEventListener("change", () => {
-    if (meta.available) runXSum();
-  });
-  $("xsum-ref").addEventListener("change", () => {
-    if (meta.available) runXSum();
+  ["xsum-seed", "xsum-article", "xsum-ref", "xsum-official-temp", "xsum-official-soft", "xsum-official-probe"].forEach((id) => {
+    const el = $(id);
+    if (el) {
+      el.addEventListener("change", () => {
+        if (canRunCurrentXSumMode()) runXSum();
+      });
+    }
   });
   $("xsum-run-btn").addEventListener("click", () => runXSum());
-  if (meta.available) {
+  if (canRunCurrentXSumMode()) {
     runXSum();
   } else {
     $("xsum-status").textContent = "XSum checkpoints not loaded on this server.";
@@ -210,9 +248,10 @@ function initXSumTab(meta) {
 }
 
 async function runXSum() {
-  if (!appState.xsumMeta?.available) return;
+  if (!canRunCurrentXSumMode()) return;
   setRacePlaying(false);
   const { signal, seq } = beginTabRequest("xsum");
+  const mode = appState.xsumMode;
   const article = $("xsum-article").value;
   const reference = $("xsum-ref").value;
   const seed = Number($("xsum-seed").value) || 42;
@@ -224,15 +263,52 @@ async function runXSum() {
   const refLine = trimmedRef ? `<div><strong>BBC Reference:</strong> ${esc(trimmedRef)}</div>` : "";
   $("race-context").innerHTML = `<div><strong>Article:</strong> ${esc(artSnippet)}</div>${refLine}`;
   $("ncm-race-widget").hidden = false;
-  $("race-track-ema").innerHTML = `<div class="ncm-race__muted" style="font-size:13px;padding:8px 0;">Running live BBC summarization race…</div>`;
+  $("race-probe-box").hidden = true;
+  $("race-track-ema").innerHTML =
+    mode === "official"
+      ? `<div class="ncm-race__muted" style="font-size:13px;padding:8px 0;">Running Official 149M NCM summarizer + 4-Atom OMP probe (first run loads weights)…</div>`
+      : `<div class="ncm-race__muted" style="font-size:13px;padding:8px 0;">Running live 12L end-to-end BBC summarization race…</div>`;
   $("race-track-omp").innerHTML = "";
   $("race-variants").innerHTML = "";
   $("race-play").disabled = true;
   $("race-prev").disabled = true;
   $("race-next").disabled = true;
-  $("xsum-status").textContent = "Running live XSum models...";
+  $("xsum-status").textContent =
+    mode === "official" ? "Running Official 149M XSum + 4-Atom OMP probe..." : "Running live 12L XSum models...";
 
   try {
+    if (mode === "official") {
+      const temp = Number($("xsum-official-temp")?.value) || 1.0;
+      const soft = $("xsum-official-soft") ? $("xsum-official-soft").checked : true;
+      const runProbe = $("xsum-official-probe") ? $("xsum-official-probe").checked : true;
+      const res = await fetch("/api/xsum/official", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal,
+        body: JSON.stringify({
+          article,
+          reference,
+          temperature: temp,
+          soft_decisions: soft,
+          run_omp_probe: runProbe,
+          seed,
+        }),
+      });
+      const data = await res.json();
+      if (!isCurrentTabRequest("xsum", seq)) return;
+      if (!res.ok) throw new Error(data.error || "Official XSum request failed");
+
+      const devLabel = (data.device || "cpu").toUpperCase();
+      const p = data.omp_probe;
+      if (p && p.elapsed_1nn_ms !== undefined && p.elapsed_s4_ms !== undefined) {
+        $("xsum-status").textContent = `${data.n_doc_tokens} BBC tokens · 149M gen ${data.elapsed_ms} ms · 1-NN encode ${p.elapsed_1nn_ms} ms · OMP encode ${p.elapsed_s4_ms} ms (${devLabel})`;
+      } else {
+        $("xsum-status").textContent = `${data.n_doc_tokens} BBC tokens · Official 149M gen ${data.elapsed_ms} ms (${devLabel})`;
+      }
+      updateOfficialXSumWidget(data, article, reference);
+      return;
+    }
+
     let temperature = 0.7;
     let tail_temperature = 0.0;
     if (decodeMode === "greedy") {
@@ -327,10 +403,53 @@ function findRaceBaseline(variants) {
   );
 }
 
+function officialXSumEffectiveMaxSteps(data) {
+  const pLevels = data?.omp_probe?.levels || [];
+  if (!pLevels.length) return data?.level_texts?.length || 1;
+  const K = pLevels.length;
+  const fNn = pLevels.findIndex((r) => r.acc_1nn_pct >= 99.9);
+  const fOmp = pLevels.findIndex((r) => r.acc_s4_pct >= 99.9);
+  const endNn = fNn >= 0 ? fNn : K - 1;
+  const endOmp = fOmp >= 0 ? fOmp : K - 1;
+  return Math.max(endNn, endOmp) + 1;
+}
+
+function updateOfficialXSumWidget(data, article, reference) {
+  initRaceControlsOnce();
+  const r = appState.race;
+  setRacePlaying(false);
+
+  r.mode = "official";
+  r.officialData = data;
+  r.article = article.trim();
+  r.reference = reference.trim();
+  r.maxSteps = officialXSumEffectiveMaxSteps(data);
+
+  const artSnippet = r.article.length > 260 ? `${r.article.slice(0, 260)}…` : r.article;
+  const refLine = r.reference ? `<div><strong>BBC Reference:</strong> ${esc(r.reference)}</div>` : "";
+  $("race-context").innerHTML = `<div><strong>Article:</strong> ${esc(artSnippet)}</div>${refLine}`;
+  $("race-variants").innerHTML = "";
+
+  $("ncm-race-widget").hidden = false;
+  $("race-play").disabled = false;
+  const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (reducedMotion) {
+    renderRaceStep(r.maxSteps - 1, false);
+  } else {
+    renderRaceStep(0, true);
+    setRacePlaying(true);
+  }
+}
+
 function updateRaceWidget(variants, article, reference) {
   initRaceControlsOnce();
   const r = appState.race;
   setRacePlaying(false);
+
+  r.mode = "e2e";
+  r.officialData = null;
+  $("race-probe-box").hidden = true;
+  $("race-track-omp").hidden = false;
 
   const widget = $("ncm-race-widget");
   const ema = findRaceBaseline(variants);
@@ -535,8 +654,208 @@ function renderRaceTrack(container, variant, globalStep, maxSteps, animate, isOm
   });
 }
 
+function renderOfficialXSumStep(step, animate) {
+  const r = appState.race;
+  const data = r.officialData;
+  if (!data) return;
+  const probe = data.omp_probe;
+  const pLevels = probe?.levels || [];
+  const hasProbe = pLevels.length > 0;
+  const texts = data.level_texts || [];
+  const rouges = data.level_rouges || [];
+  const levels = data.levels || [];
+  const K = hasProbe ? pLevels.length : texts.length;
+  const maxStep = hasProbe ? officialXSumEffectiveMaxSteps(data) : K;
+  r.maxSteps = maxStep;
+  r.step = Math.max(0, Math.min(step, maxStep - 1));
+
+  if (hasProbe) {
+    const first100Nn = pLevels.findIndex((row) => row.acc_1nn_pct >= 99.9);
+    const first100Omp = pLevels.findIndex((row) => row.acc_s4_pct >= 99.9);
+
+    const renderOfficialTrack = (container, isOmp) => {
+      const stopIdx = isOmp
+        ? (first100Omp >= 0 ? first100Omp : K - 1)
+        : (first100Nn >= 0 ? first100Nn : K - 1);
+      const localIdx = Math.min(r.step, stopIdx);
+      const isDoneLocked = (isOmp ? first100Omp >= 0 : first100Nn >= 0) && r.step >= stopIdx;
+      const isWaitingAfterDone = r.step > stopIdx;
+      const row = pLevels[localIdx];
+      const prevRow = localIdx > 0 ? pLevels[localIdx - 1] : null;
+      const text = isOmp ? row.text_s4 || "" : row.text_1nn || "";
+      const prevText = prevRow ? (isOmp ? prevRow.text_s4 || "" : prevRow.text_1nn || "") : "";
+      const prevWords = prevText.trim() ? prevText.trim().split(/\s+/).map(normWord) : [];
+      const words = text.trim() ? text.trim().split(/\s+/) : [];
+      const acc = Number(isOmp ? row.acc_s4_pct : row.acc_1nn_pct);
+      const mse = Number(isOmp ? row.rel_mse_s4 : row.rel_mse_1nn);
+      const kindCls = isOmp ? "kind-omp" : "kind-ema";
+
+      const activeSegs = stopIdx + 1;
+      let segsHtml = "";
+      for (let i = 0; i < activeSegs; i++) {
+        const complete = i <= localIdx ? "is-complete" : "";
+        const cur = i === localIdx ? "is-current" : "";
+        segsHtml += `<button type="button" class="ncm-race__seg ${kindCls} ${complete} ${cur}" data-race-step="${i}" title="Level ${i + 1}/${K} (${pLevels[i].level_len} pos)"></button>`;
+      }
+      if (activeSegs < maxStep) {
+        const saved = maxStep - activeSegs;
+        segsHtml += `<div class="ncm-race__saved" style="grid-column: span ${saved};">−${saved} ${saved === 1 ? "level" : "levels"} saved</div>`;
+      }
+
+      const wordsHtml = words.length
+        ? words
+            .map((wd, wi) => {
+              const nw = normWord(wd);
+              const changed = animate && !isWaitingAfterDone && prevWords[wi] !== nw;
+              const isRep = wi > 0 && nw.length > 0 && normWord(words[wi - 1]) === nw;
+              return `<span class="ncm-race__word${changed ? " is-changed" : ""}${isRep ? " is-repeat" : ""}">${esc(wd)}</span>`;
+            })
+            .join("")
+        : `<span class="ncm-race__muted">—</span>`;
+
+      let doneBadge = "";
+      if (isOmp && first100Omp >= 0) {
+        const otherEnd = first100Nn >= 0 ? first100Nn : K - 1;
+        const diff = otherEnd - first100Omp;
+        const extra = diff > 0 ? ` (−${diff} ${diff === 1 ? "lvl" : "lvls"})` : "";
+        const vis = isDoneLocked ? "" : " is-hidden";
+        doneBadge = `<span class="ncm-race__done-pill${vis}">✓ 100% @ L${first100Omp + 1}${extra}</span>`;
+      } else if (!isOmp && first100Nn >= 0) {
+        const vis = isDoneLocked ? "" : " is-hidden";
+        doneBadge = `<span class="ncm-race__done-pill${vis}" style="background:#fef3c7;color:#92400e;">✓ 100% @ L${first100Nn + 1}</span>`;
+      }
+
+      const curMs = Number(isOmp ? row.cum_ms_s4 : row.cum_ms_1nn);
+      const totalTrackMs = Number(isOmp ? pLevels[stopIdx].cum_ms_s4 : pLevels[stopIdx].cum_ms_1nn);
+      const speedPill = Number.isFinite(curMs)
+        ? `<span class="ncm-race__speed" title="${
+            isOmp
+              ? "Stage 1 Cholesky-OMP encode time on this device (4 sequential codebook scans + Cholesky solves; Stage 2 generation skips OMP)"
+              : "Stage 1 1-NN encode time on this device (1 codebook scan)"
+          }">${curMs.toFixed(1)} / ${totalTrackMs.toFixed(1)} ms</span>`
+        : "";
+
+      container.innerHTML = `
+        <div class="ncm-race__levels" style="grid-template-columns: repeat(${maxStep}, 1fr);">${segsHtml}</div>
+        <div class="ncm-race__status">
+          <div>
+            <strong>${isOmp ? "4-Atom OMP" : "Default 1-NN"}</strong>
+            <span class="ncm-race__muted"> · L${localIdx + 1}/${activeSegs} (${row.level_len} pos)</span>
+            ${doneBadge}
+          </div>
+          <div class="ncm-race__metrics">
+            ${speedPill}
+            <span class="ncm-race__slot-acc"><span class="ncm-race__muted">Acc </span><span class="ncm-race__score">${acc.toFixed(1)}%</span></span>
+            <span class="ncm-race__slot-mse ncm-race__muted">MSE ${mse.toFixed(3)}</span>
+          </div>
+        </div>
+        <div class="ncm-race__meter"><div class="ncm-race__meter-fill" style="width:${Math.min(100, Math.max(0, acc)).toFixed(1)}%;"></div></div>
+        <div class="ncm-race__output" aria-live="polite">${wordsHtml}</div>
+      `;
+      container.querySelectorAll("[data-race-step]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          setRacePlaying(false);
+          renderRaceStep(Number(btn.dataset.raceStep), true);
+        });
+      });
+    };
+
+    $("race-track-omp").hidden = false;
+    renderOfficialTrack($("race-track-ema"), false);
+    renderOfficialTrack($("race-track-omp"), true);
+
+    const stopNn = first100Nn >= 0 ? first100Nn : K - 1;
+    const stopOmp = first100Omp >= 0 ? first100Omp : K - 1;
+    const visibleLen = Math.max(stopNn, stopOmp) + 1;
+    const activeLevels = pLevels.slice(0, visibleLen);
+    const maxMse = Math.max(...activeLevels.map((row) => Math.max(row.rel_mse_1nn, row.rel_mse_s4)), 0.5);
+    const barsHtml = activeLevels
+      .map((row, bi) => {
+        const showNn = bi <= stopNn;
+        const showOmp = bi <= stopOmp;
+        const h1 = showNn ? Math.max(4, Math.round((row.rel_mse_1nn / maxMse) * 100)) : 0;
+        const h4 = showOmp ? Math.max(4, Math.round((row.rel_mse_s4 / maxMse) * 100)) : 0;
+        const op = bi === Math.min(r.step, visibleLen - 1) ? "1" : "0.42";
+        const nnPart = showNn ? `1-NN MSE ${row.rel_mse_1nn.toFixed(3)}` : "1-NN done";
+        const ompPart = showOmp ? `OMP s=4 ${row.rel_mse_s4.toFixed(3)}` : "OMP s=4 saved";
+        return `<div class="ncm-probe__bar-pair" style="opacity:${op};cursor:pointer;" data-xsum-probe-step="${bi}" title="Level ${bi + 1} (${row.level_len} pos): ${nnPart} vs ${ompPart}"><div class="ncm-probe__bar is-nn" style="height:${h1}%;${showNn ? "" : "visibility:hidden;"}"></div><div class="ncm-probe__bar is-omp" style="height:${h4}%;${showOmp ? "" : "visibility:hidden;"}"></div></div>`;
+      })
+      .join("");
+
+    const devLabel = (data.device || "cpu").toUpperCase();
+    const rougePill = data.rouge
+      ? `<span class="ncm-race__score">ROUGE-1 ${Number(data.rouge.rouge1).toFixed(1)}</span>`
+      : "";
+    const genTimePill = `<span class="ncm-race__speed" title="Official 149M NCM 9-level free-running generation latency">149M gen ${Math.round(Number(data.elapsed_ms || 0))} ms (${esc(devLabel)})</span>`;
+    const box = $("race-probe-box");
+    box.innerHTML = `
+      <div class="ncm-probe__head">
+        <span class="ncm-probe__title">Official 149M NCM Free-Running BBC Headline &amp; Per-Level MSE (amber 1-NN vs. green OMP s=4)</span>
+        <span class="ncm-race__metrics">${genTimePill}${rougePill}<span class="ncm-race__done-pill">−${Number(probe.mse_drop_pct).toFixed(1)}% mean MSE</span></span>
+      </div>
+      <div class="ncm-probe__card" style="background:#f9fafb;">
+        <div class="ncm-probe__text" style="min-height:auto;">${esc(data.summary || "—")}</div>
+      </div>
+      <div class="ncm-probe__bars" style="grid-template-columns: repeat(${visibleLen}, 1fr);" aria-label="Per-level relative MSE comparison (amber 1-NN vs green OMP s=4)">
+        ${barsHtml}
+      </div>
+    `;
+    box.querySelectorAll("[data-xsum-probe-step]").forEach((el) => {
+      el.addEventListener("click", () => {
+        setRacePlaying(false);
+        renderRaceStep(Number(el.dataset.xsumProbeStep), true);
+      });
+    });
+    box.hidden = false;
+  } else {
+    const text = texts[r.step] || "";
+    const prevText = r.step > 0 ? texts[r.step - 1] || "" : "";
+    const prevWords = prevText.trim() ? prevText.trim().split(/\s+/).map(normWord) : [];
+    const words = text.trim() ? text.trim().split(/\s+/) : [];
+    const r1 = rouges[r.step];
+    let segsHtml = "";
+    for (let i = 0; i < K; i++) {
+      segsHtml += `<button type="button" class="ncm-race__seg kind-ema ${i <= r.step ? "is-complete" : ""} ${i === r.step ? "is-current" : ""}" data-race-step="${i}"></button>`;
+    }
+    const wordsHtml = words.length
+      ? words.map((wd, wi) => `<span class="ncm-race__word${animate && prevWords[wi] !== normWord(wd) ? " is-changed" : ""}">${esc(wd)}</span>`).join("")
+      : `<span class="ncm-race__muted">—</span>`;
+    const scoreHtml = r1 !== null && r1 !== undefined ? `<span><span class="ncm-race__muted">ROUGE-1 </span><span class="ncm-race__score">${Number(r1).toFixed(1)}</span></span>` : "";
+    const devLabel = (data.device || "cpu").toUpperCase();
+    const totalGenMs = Math.round(Number(data.elapsed_ms || 0));
+    const curGenMs = Math.round(totalGenMs * ((r.step + 1) / K));
+    const genPill = `<span class="ncm-race__speed">${curGenMs} / ${totalGenMs} ms (${esc(devLabel)})</span>`;
+    const meterPct = r1 !== null && r1 !== undefined ? Math.min(100, Math.max(0, Number(r1) * 2.2)) : Math.round(((r.step + 1) / K) * 100);
+    $("race-track-ema").innerHTML = `
+      <div class="ncm-race__levels" style="grid-template-columns: repeat(${K}, 1fr);">${segsHtml}</div>
+      <div class="ncm-race__status">
+        <div><strong>Official 149M NCM</strong> <span class="ncm-race__muted">· Level ${r.step + 1} of ${K} (${levels[r.step]} pos)</span></div>
+        <div class="ncm-race__metrics">${genPill}${scoreHtml}</div>
+      </div>
+      <div class="ncm-race__meter"><div class="ncm-race__meter-fill" style="width:${meterPct.toFixed(1)}%;"></div></div>
+      <div class="ncm-race__output" aria-live="polite">${wordsHtml}</div>
+    `;
+    $("race-track-ema").querySelectorAll("[data-race-step]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        setRacePlaying(false);
+        renderRaceStep(Number(btn.dataset.raceStep), true);
+      });
+    });
+    $("race-track-omp").hidden = true;
+    $("race-probe-box").hidden = true;
+  }
+
+  $("race-step-label").textContent = `Level ${r.step + 1} of ${maxStep}`;
+  $("race-prev").disabled = r.step === 0;
+  $("race-next").disabled = r.step >= maxStep - 1;
+}
+
 function renderRaceStep(step, animate) {
   const r = appState.race;
+  if (r.mode === "official" && r.officialData) {
+    renderOfficialXSumStep(step, animate);
+    return;
+  }
   const ema = findRaceBaseline(r.variants);
   const omp = r.variants.find((v) => v.id === r.challengerId) || r.variants[1];
   if (!ema || !omp) return;

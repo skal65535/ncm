@@ -140,6 +140,7 @@ try:
     from models.next_concept import NextConceptTransformer
     from tokenization.cholesky_omp import BatchedCholeskyOMP
     from tokenization.vqvae_tokenizer import VQVAETokenizer
+    from utils.generation import make_token_picker
     _WMT14_OFFICIAL_DEPS_OK = True
 except Exception:
     _WMT14_OFFICIAL_DEPS_OK = False
@@ -1117,16 +1118,54 @@ class XSumRuntime:
     multi-atom s=2 coupled checkpoints (`artifacts/track_a_omp_s2/`).
     """
 
-    def __init__(self, xsum_dir: Path, track_a_dir: Path | None = None, showcase_12l_dir: Path | None = None):
+    def __init__(
+        self,
+        xsum_dir: Path,
+        track_a_dir: Path | None = None,
+        showcase_12l_dir: Path | None = None,
+        official_dir: Path | None = None,
+    ):
         self.xsum_dir = xsum_dir
         self.track_a_dir = track_a_dir if track_a_dir is not None else (xsum_dir.parent / "track_a_omp_s2")
         self.showcase_12l_dir = showcase_12l_dir if showcase_12l_dir is not None else (xsum_dir.parent / "showcase_12l")
+        self.official_dir = official_dir if official_dir is not None else (xsum_dir.parent / "xsum")
         self.available = False
         self.device_name = "cpu"
         self.variants: dict[str, dict[str, Any]] = {}
         self.presets: list[dict[str, Any]] = []
         self.benchmarks: dict[str, Any] = {}
         self.active_specs: list[dict[str, Any]] = []
+        self.scorer = rouge_scorer.RougeScorer(["rouge1", "rouge2", "rougeL"], use_stemmer=True) if _XSUM_DEPS_OK else None
+
+        self.official_available = (
+            _WMT14_OFFICIAL_DEPS_OK
+            and (self.official_dir / "generator.pt").exists()
+            and (self.official_dir / "tokenizer.pt").exists()
+            and (ROOT / "config" / "eval" / "xsum.yaml").exists()
+        )
+        self.official_loaded = False
+        self.official_device_name = "mps" if torch.backends.mps.is_available() else "cpu"
+        self._official_cfg: Any = None
+        self._official_codec: Any = None
+        self._official_model: Any = None
+        self._official_pre: Any = None
+        self._official_device: Any = None
+        self._official_picker: Any = None
+        self._official_omp_cache: dict[tuple[int, int], Any] = {}
+
+        samples_path = xsum_dir / "test_samples_500.json"
+        if samples_path.exists():
+            raw = json.loads(samples_path.read_text())
+            for i, row in enumerate(raw[:24]):
+                summ = row["summary"].strip()
+                title = f"BBC Test #{i}: {summ[:68]}{'...' if len(summ) > 68 else ''}"
+                self.presets.append({
+                    "idx": i,
+                    "id": row.get("id", str(i)),
+                    "title": title,
+                    "document": row["document"].strip(),
+                    "summary": summ,
+                })
 
         if not _XSUM_DEPS_OK:
             return
@@ -1156,7 +1195,6 @@ class XSumRuntime:
         self.device = pick_xsum_device()
         self.device_name = str(self.device)
         self.tok = get_xsum_tokenizer()
-        self.scorer = rouge_scorer.RougeScorer(["rouge1", "rouge2", "rougeL"], use_stemmer=True)
         self.gpt2 = GPT2Model.from_pretrained("gpt2", local_files_only=True).to(self.device).eval()
         for p in self.gpt2.parameters():
             p.requires_grad_(False)
@@ -1226,25 +1264,14 @@ class XSumRuntime:
                 "sampled": s2_r.get("final_sampled", {}),
             }
 
-        samples_path = xsum_dir / "test_samples_500.json"
-        if samples_path.exists():
-            raw = json.loads(samples_path.read_text())
-            for i, row in enumerate(raw[:24]):
-                summ = row["summary"].strip()
-                title = f"BBC Test #{i}: {summ[:68]}{'...' if len(summ) > 68 else ''}"
-                self.presets.append({
-                    "idx": i,
-                    "id": row.get("id", str(i)),
-                    "title": title,
-                    "document": row["document"].strip(),
-                    "summary": summ,
-                })
-
         self.available = True
 
     def metadata(self) -> dict[str, Any]:
         return {
             "available": self.available,
+            "official_available": self.official_available,
+            "official_loaded": self.official_loaded,
+            "official_device": self.official_device_name,
             "device": self.device_name,
             "levels": list(XSUM_LEVELS) if _XSUM_DEPS_OK else [],
             "variants": self.active_specs if self.active_specs else XSUM_VARIANT_SPECS,
@@ -1253,6 +1280,287 @@ class XSumRuntime:
             "pareto_points": PARETO_FRONTIER_POINTS,
             "presets": self.presets,
         }
+
+    @staticmethod
+    def _sync_device(dev: torch.device) -> None:
+        if dev.type == "mps":
+            torch.mps.synchronize()
+        elif dev.type == "cuda":
+            torch.cuda.synchronize()
+
+    def _ensure_official_loaded(self) -> float:
+        if self.official_loaded:
+            return 0.0
+        if not self.official_available:
+            raise RuntimeError("Official Stanford XSum checkpoints are not available in artifacts/xsum/.")
+        t0 = time.perf_counter()
+        cfg = OmegaConf.load(ROOT / "config" / "eval" / "xsum.yaml")
+        cfg.tokenizer.vqvae.checkpoint_path = str(self.official_dir / "tokenizer.pt")
+        dev = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+        tok = VQVAETokenizer.from_config(cfg.tokenizer)
+        codec = tok.vqvae.to(dev).eval()
+        for p in codec.parameters():
+            p.requires_grad_(False)
+        model = NextConceptTransformer(vqvae_local=codec, config=cfg.model).to(dev).eval()
+        ckpt = torch.load(self.official_dir / "generator.pt", map_location="cpu", weights_only=True)
+        model.load_state_dict(ckpt["model"], strict=True)
+        for p in model.parameters():
+            p.requires_grad_(False)
+
+        gen_cfg = cfg.generation
+        allowance = ckpt.get("inference", {}).get("token_unigram")
+        allowance = allowance.double() if allowance is not None else None
+        freq = float(gen_cfg.get("frequency_penalty", 2.0))
+        deficit = float(gen_cfg.get("frequency_deficit", 1.0))
+        adj_raw = gen_cfg.get("adjacency_penalty", "5,4,0.5")
+        adj = [float(v) for v in str(adj_raw).split(",")] if adj_raw else None
+
+        self._official_cfg = cfg
+        self._official_codec = codec
+        self._official_model = model
+        self._official_pre = tok.pre_tokenizer
+        self._official_device = dev
+        self._official_picker = make_token_picker(freq, deficit, adj, allowance)
+        self.official_device_name = str(dev)
+        self.official_loaded = True
+        return round((time.perf_counter() - t0) * 1000.0, 1)
+
+    @torch.no_grad()
+    def _run_official_omp_probe(self, target_text: str) -> dict[str, Any]:
+        """Compare frozen 1-NN vs. drop-in 4-Atom Cholesky-OMP on Stanford's official 60.6M XSum VQ-VAE."""
+        codec = self._official_codec
+        vq = codec.vq
+        pre = self._official_pre
+        dev = self._official_device
+        eos_id = pre.eos_token_id
+        pad_id = pre.pad_token_id
+        ctx_len = int(self._official_cfg.tokenizer.vqvae.context_length)
+        levels = [int(lv) for lv in vq.levels]
+        num_levels = len(levels)
+        L = levels[-1]
+
+        raw_ids = pre.encode(target_text.strip())[:ctx_len]
+        real_len = len(raw_ids)
+        if real_len == 0:
+            return {"levels": [], "mean_rel_mse_1nn": 0.0, "mean_rel_mse_s4": 0.0, "mse_drop_pct": 0.0}
+        padded = raw_ids + [pad_id] * (ctx_len - real_len)
+        x_tok = torch.tensor([padded], dtype=torch.long, device=dev)
+        z = codec.encode_z(x_tok).float()
+
+        for i in range(num_levels):
+            emb_w = vq.embeddings[i].weight.float()
+            V_i, C = emb_w.shape
+            if (i, 4) not in self._official_omp_cache:
+                D_norm = F.normalize(emb_w, p=2, dim=-1)
+                omp = BatchedCholeskyOMP(num_atoms=V_i, dim=C, sparsity=4, eps=1e-4, signed=False).to(dev)
+                omp.dictionary.data.copy_(D_norm)
+                omp.eval()
+                self._official_omp_cache[(i, 4)] = omp
+
+        def _dec(ids_list: list[int]) -> str:
+            return pre.decode([t for t in ids_list if t not in (eos_id, pad_id)], skip_special_tokens=True)
+
+        z_rest = z.clone()
+        z_hat_1nn = torch.zeros_like(z)
+        z_rest_s4 = z.clone()
+        z_hat_s4 = torch.zeros_like(z)
+        per_level = []
+        cum_ms_1nn = 0.0
+        cum_ms_s4 = 0.0
+        cum_positions = 0
+
+        for i, level in enumerate(levels):
+            emb_w = vq.embeddings[i].weight.float()
+            _, C = emb_w.shape
+            cum_positions += level
+
+            self._sync_device(dev)
+            t_nn = time.perf_counter()
+            flat_in = vq._down_for_quant(z_rest, i, level) if i != num_levels - 1 else z_rest
+            cond = vq._align_cond(z_hat_1nn, i, level)
+            flat_in_itad = vq._itad_forward(flat_in, cond, i)
+            u_flat = flat_in_itad.reshape(-1, C)
+            dists = vq._distances(u_flat, emb_w, i)
+            idx_1nn = torch.argmin(dists, dim=1)
+            q_1nn = emb_w[idx_1nn]
+            q_blc = vq._itad_inverse(q_1nn.view(1, level, C), cond, i)
+            quant_1nn = vq._up_to_full(q_blc, i, L) if i != num_levels - 1 else q_blc
+            quant_1nn = vq._apply_quant_resi(quant_1nn, i)
+            z_hat_1nn = z_hat_1nn + quant_1nn
+            z_rest = z_rest - quant_1nn
+            self._sync_device(dev)
+            ms_1nn = (time.perf_counter() - t_nn) * 1000.0
+            cum_ms_1nn += ms_1nn
+
+            self._sync_device(dev)
+            t_s4 = time.perf_counter()
+            flat_s4 = vq._down_for_quant(z_rest_s4, i, level) if i != num_levels - 1 else z_rest_s4
+            cond_s4 = vq._align_cond(z_hat_s4, i, level)
+            flat_s4_itad = vq._itad_forward(flat_s4, cond_s4, i)
+            u_hat_s4_casc, _, _ = self._official_omp_cache[(i, 4)](flat_s4_itad)
+            q_s4_blc = vq._itad_inverse(u_hat_s4_casc, cond_s4, i)
+            quant_s4 = vq._up_to_full(q_s4_blc, i, L) if i != num_levels - 1 else q_s4_blc
+            quant_s4 = vq._apply_quant_resi(quant_s4, i)
+            z_hat_s4 = z_hat_s4 + quant_s4
+            z_rest_s4 = z_rest_s4 - quant_s4
+            self._sync_device(dev)
+            ms_s4 = (time.perf_counter() - t_s4) * 1000.0
+            cum_ms_s4 += ms_s4
+
+            u_norm_sq = (u_flat ** 2).mean().clamp(min=1e-12)
+            rel_1nn = float(((u_flat - q_1nn) ** 2).mean() / u_norm_sq)
+            u_hat_s4_shared, _, _ = self._official_omp_cache[(i, 4)](flat_in_itad)
+            rel_s4 = float(((u_flat - u_hat_s4_shared.reshape(-1, C)) ** 2).mean() / u_norm_sq)
+
+            pred_1nn_lvl = codec.decoder(z_hat_1nn).argmax(-1)[0, :real_len].tolist()
+            pred_s4_lvl = codec.decoder(z_hat_s4).argmax(-1)[0, :real_len].tolist()
+            acc_1nn_lvl = sum(a == b for a, b in zip(raw_ids, pred_1nn_lvl)) / max(real_len, 1)
+            acc_s4_lvl = sum(a == b for a, b in zip(raw_ids, pred_s4_lvl)) / max(real_len, 1)
+
+            per_level.append({
+                "level_idx": i,
+                "level_len": int(level),
+                "cum_positions": int(cum_positions),
+                "rel_mse_1nn": round(rel_1nn, 4),
+                "rel_mse_s4": round(rel_s4, 4),
+                "drop_s4_pct": round((1.0 - rel_s4 / max(rel_1nn, 1e-8)) * 100.0, 1),
+                "acc_1nn_pct": round(acc_1nn_lvl * 100.0, 1),
+                "acc_s4_pct": round(acc_s4_lvl * 100.0, 1),
+                "ms_1nn": round(ms_1nn, 2),
+                "ms_s4": round(ms_s4, 2),
+                "cum_ms_1nn": round(cum_ms_1nn, 1),
+                "cum_ms_s4": round(cum_ms_s4, 1),
+                "text_1nn": _dec(pred_1nn_lvl),
+                "text_s4": _dec(pred_s4_lvl),
+            })
+
+        mean_1nn = sum(r["rel_mse_1nn"] for r in per_level) / len(per_level)
+        mean_s4 = sum(r["rel_mse_s4"] for r in per_level) / len(per_level)
+        idx_100_1nn = next((i for i, r in enumerate(per_level) if r["acc_1nn_pct"] >= 99.9), num_levels - 1)
+        idx_100_s4 = next((i for i, r in enumerate(per_level) if r["acc_s4_pct"] >= 99.9), num_levels - 1)
+        return {
+            "target_text": _dec(raw_ids),
+            "n_tokens": real_len,
+            "levels": per_level,
+            "mean_rel_mse_1nn": round(mean_1nn, 4),
+            "mean_rel_mse_s4": round(mean_s4, 4),
+            "mse_drop_pct": round((1.0 - mean_s4 / max(mean_1nn, 1e-8)) * 100.0, 1),
+            "acc_1nn_pct": per_level[-1]["acc_1nn_pct"],
+            "acc_s4_pct": per_level[-1]["acc_s4_pct"],
+            "text_1nn": per_level[-1]["text_1nn"],
+            "text_s4": per_level[-1]["text_s4"],
+            "first_100_1nn": idx_100_1nn,
+            "first_100_s4": idx_100_s4,
+            "elapsed_1nn_ms": per_level[idx_100_1nn]["cum_ms_1nn"],
+            "elapsed_s4_ms": per_level[idx_100_s4]["cum_ms_s4"],
+            "total_1nn_ms": per_level[-1]["cum_ms_1nn"],
+            "total_s4_ms": per_level[-1]["cum_ms_s4"],
+            "positions_1nn": per_level[idx_100_1nn]["cum_positions"],
+            "positions_s4": per_level[idx_100_s4]["cum_positions"],
+            "total_positions": int(cum_positions),
+        }
+
+    @torch.inference_mode()
+    def summarize_official(
+        self,
+        article: str,
+        reference: str = "",
+        temperature: float = 1.0,
+        soft_decisions: bool = True,
+        seed: int = 42,
+        run_omp_probe: bool = True,
+    ) -> dict[str, Any]:
+        if not article.strip():
+            raise ValueError("Article text must not be empty.")
+        with _MPS_LOCK:
+            first_load_ms = self._ensure_official_loaded()
+            pre = self._official_pre
+            codec = self._official_codec
+            model = self._official_model
+            dev = self._official_device
+            self._sync_device(dev)
+            t0 = time.perf_counter()
+
+            pad_id = pre.pad_token_id
+            eos_id = pre.eos_token_id
+            prefix_len = int(self._official_cfg.model.prefix_len)
+            levels = [int(lv) for lv in codec.vq.levels]
+
+            src_ids = pre.encode(article.strip())[:prefix_len]
+            n_doc_tokens = len(src_ids)
+            if n_doc_tokens == 0:
+                raise ValueError("Article encoded to zero tokens.")
+            padded = src_ids + [pad_id] * (prefix_len - n_doc_tokens)
+            prefix = torch.tensor([padded], dtype=torch.long, device=dev)
+
+            torch.manual_seed(int(seed))
+            temperature = float(max(0.05, min(temperature, 1.5)))
+            soft = bool(soft_decisions)
+            _, latents = model.generate(
+                None,
+                prefix,
+                temperature=temperature,
+                top_k=1,
+                top_p=0.0,
+                cfg_scale=0.0,
+                cfg_null_eos=eos_id,
+                soft_decisions=soft,
+                soft_temperature=temperature if soft else 1.0,
+                use_kv_cache=True,
+                return_latent=True,
+                return_trajectory=True,
+            )
+
+            level_texts: list[str] = []
+            for lvl_i in range(len(levels)):
+                logits = codec.decoder(latents[:, lvl_i])
+                if lvl_i == len(levels) - 1 and self._official_picker is not None:
+                    out_ids = self._official_picker(logits.cpu())[0].tolist()
+                else:
+                    out_ids = logits.argmax(-1)[0].tolist()
+                if eos_id in out_ids:
+                    out_ids = out_ids[: out_ids.index(eos_id)]
+                txt = pre.decode([t for t in out_ids if t not in (eos_id, pad_id)], skip_special_tokens=True)
+                level_texts.append(txt)
+
+            final_text = level_texts[-1]
+            ref_clean = reference.strip()
+            rouge = None
+            level_rouges: list[float | None] = [None] * len(level_texts)
+            if ref_clean and self.scorer is not None:
+                sc_final = self.scorer.score(ref_clean, final_text)
+                rouge = {
+                    "rouge1": round(sc_final["rouge1"].fmeasure * 100.0, 2),
+                    "rouge2": round(sc_final["rouge2"].fmeasure * 100.0, 2),
+                    "rougeL": round(sc_final["rougeL"].fmeasure * 100.0, 2),
+                }
+                level_rouges = [
+                    round(self.scorer.score(ref_clean, lt)["rouge1"].fmeasure * 100.0, 1)
+                    for lt in level_texts
+                ]
+
+            self._sync_device(dev)
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+            probe = None
+            if run_omp_probe:
+                probe_target = ref_clean or final_text
+                probe = self._run_official_omp_probe(probe_target)
+
+            return {
+                "elapsed_ms": elapsed_ms,
+                "first_load_ms": first_load_ms,
+                "device": self.official_device_name,
+                "n_doc_tokens": n_doc_tokens,
+                "levels": levels,
+                "level_texts": level_texts,
+                "level_rouges": level_rouges,
+                "summary": final_text,
+                "rouge": rouge,
+                "soft_decisions": soft,
+                "temperature": temperature,
+                "omp_probe": probe,
+            }
 
     def _encode_article(self, article: str) -> tuple[torch.Tensor, int]:
         ids = self.tok.encode(article.strip(), add_special_tokens=False)[:XSUM_PREFIX_LEN]

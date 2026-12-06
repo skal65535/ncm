@@ -40,17 +40,29 @@
       <div class="toolbar-wrap">
         <div class="toolbar">
           <select id="xsum-preset" class="toolbar-select" aria-label="BBC Test Article"></select>
+          <div class="seg" id="xsum-mode-seg" hidden aria-label="BBC Summarization Mode">
+            <button type="button" data-xmode="official" class="active">Official 149M + OMP</button>
+            <button type="button" data-xmode="e2e">Trained 12L Race</button>
+          </div>
           <button type="button" class="btn-ghost" id="xsum-opts-btn" aria-expanded="false" aria-controls="xsum-opts-panel">Settings</button>
         </div>
         <div class="adv-panel" id="xsum-opts-panel" hidden>
           <div class="controls-row">
-            <div class="field">
+            <div class="field" id="xsum-decode-field">
               <label>Decoding</label>
               <div class="seg" id="xsum-decode-seg">
                 <button data-mode="greedy" class="active">Greedy ★</button>
                 <button data-mode="tail_greedy">Tail-Greedy</button>
                 <button data-mode="sampled">Uniform T=0.7</button>
               </div>
+            </div>
+            <div class="controls-row compact-row" id="xsum-official-opts" hidden>
+              <div class="field narrow">
+                <label for="xsum-official-temp">Temp</label>
+                <input id="xsum-official-temp" type="number" value="1.0" min="0.1" max="1.5" step="0.1" />
+              </div>
+              <label class="chk"><input type="checkbox" id="xsum-official-soft" checked /> Soft decisions (official NCM)</label>
+              <label class="chk"><input type="checkbox" id="xsum-official-probe" checked /> Compare 1-NN vs. 4-Atom OMP</label>
             </div>
             <div class="field narrow">
               <label for="xsum-seed">Seed</label>
@@ -92,6 +104,7 @@
           </span>
         </div>
 
+        <div class="ncm-probe" id="race-probe-box" hidden></div>
         <div class="ncm-race__variants" id="race-variants"></div>
       </div>
     </section>
