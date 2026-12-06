@@ -1,5 +1,6 @@
 import torch
-from tokenization.cholesky_omp import BatchedCholeskyOMP
+from tokenization.cholesky_omp import BatchedCholeskyOMP, revive_dead_codes_
+import tokenization.cholesky_omp as cholesky_omp_module
 
 
 def test_omp_orthogonality_and_exact_recovery():
@@ -258,3 +259,41 @@ def test_project_given_support_rejects_mismatched_leading_shape():
     support = torch.zeros(2, 4, 2, dtype=torch.long)
     with pytest.raises((AssertionError, ValueError)):
         omp.project_given_support(u, support)
+
+
+def test_revive_dead_codes_distributed_empty_rank0_batch_does_not_fake_revival(monkeypatch):
+    # Regression lock: broadcast always pulls from rank 0, so if rank 0's local batch is
+    # empty this step, no atom is actually reseeded anywhere -- usage_buffer must NOT be
+    # bumped to `grace`, or a still-dead atom would look freshly revived and dodge revival
+    # on the next call without ever having been reseeded. `dist.broadcast` is mocked as a
+    # no-op, simulating this process already holding rank 0's (unchanged) values.
+    monkeypatch.setattr(cholesky_omp_module.dist, "is_available", lambda: True)
+    monkeypatch.setattr(cholesky_omp_module.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(cholesky_omp_module.dist, "broadcast", lambda tensor, src=0: None)
+
+    weight = torch.randn(4, 3)
+    usage = torch.tensor([0.0, 5.0, 0.0, 5.0])
+    dead = usage < 1.0
+    empty_input = torch.empty(0, 3)
+
+    revive_dead_codes_(dead, empty_input, weight, usage, grace=2.0)
+
+    assert torch.equal(usage, torch.tensor([0.0, 5.0, 0.0, 5.0]))
+
+
+def test_revive_dead_codes_distributed_nonempty_rank0_batch_does_revive(monkeypatch):
+    # Sanity counterpart: when rank 0's batch IS non-empty, revival must still go through
+    # under the distributed path (broadcast mocked as a no-op, as if already synchronized).
+    monkeypatch.setattr(cholesky_omp_module.dist, "is_available", lambda: True)
+    monkeypatch.setattr(cholesky_omp_module.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(cholesky_omp_module.dist, "broadcast", lambda tensor, src=0: None)
+
+    torch.manual_seed(3)
+    weight = torch.randn(4, 3)
+    usage = torch.tensor([0.0, 5.0, 0.0, 5.0])
+    dead = usage < 1.0
+    real_input = torch.randn(8, 3)
+
+    revive_dead_codes_(dead, real_input, weight, usage, grace=2.0)
+
+    assert torch.equal(usage, torch.tensor([2.0, 5.0, 2.0, 5.0]))

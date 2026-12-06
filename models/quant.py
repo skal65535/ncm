@@ -5,7 +5,7 @@ import torch.nn as nn
 import torch.distributed as dist
 from torch.nn import functional as F
 from utils.registry import level_schedulers
-from tokenization.cholesky_omp import BatchedCholeskyOMP
+from tokenization.cholesky_omp import BatchedCholeskyOMP, revive_dead_codes_
 
 
 _MPS_AREA_MAT_CACHE = {}
@@ -644,24 +644,8 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
     def _restart_dead_codes(self, flat_input, ema_cs, ema_w, emb_i, threshold=None):
         threshold = self.restart_threshold if threshold is None else threshold
         dead = ema_cs < threshold
-        n_dead = int(dead.sum().item())
-        if n_dead == 0:
-            return
         grace = max(1.0, 2.0 * threshold)
-        if flat_input.shape[0] > 0:
-            if n_dead <= flat_input.shape[0]:
-                src = torch.randperm(flat_input.shape[0], device=flat_input.device)[:n_dead]
-            else:
-                src = torch.randint(0, flat_input.shape[0], (n_dead,), device=flat_input.device)
-            new_vecs = flat_input[src].to(emb_i.weight.dtype)
-            emb_i.weight.data[dead] = new_vecs
-            ema_w[dead] = new_vecs * grace
-        if dist.is_available() and dist.is_initialized():
-            dist.broadcast(emb_i.weight.data, src=0)
-            dist.broadcast(ema_w, src=0)
-        elif flat_input.shape[0] == 0:
-            return
-        ema_cs[dead] = grace
+        revive_dead_codes_(dead, flat_input, emb_i.weight.data, ema_cs, grace, scale_buffer=ema_w)
 
     def forward(self, z):
         z = z.float()
@@ -1152,26 +1136,11 @@ class _EmaCodebookLevel(nn.Module):
     @torch.no_grad()
     def _restart_dead_codes(self, flat_input):
         dead = self.ema_cluster_size < self.restart_threshold
-        n_dead = int(dead.sum().item())
-        if n_dead == 0:
-            return
         # Scale ema_w by the exact same grace factor as ema_cluster_size so
         # ema_w / ema_cluster_size preserves new_vecs' scale on subsequent steps.
         grace = max(1.0, 2.0 * self.restart_threshold)
-        if flat_input.shape[0] > 0:
-            if n_dead <= flat_input.shape[0]:
-                src = torch.randperm(flat_input.shape[0], device=flat_input.device)[:n_dead]
-            else:
-                src = torch.randint(0, flat_input.shape[0], (n_dead,), device=flat_input.device)
-            new_vecs = flat_input[src].to(self.embedding.weight.dtype)
-            self.embedding.weight.data[dead] = new_vecs
-            self.ema_w[dead] = new_vecs * grace
-        if dist.is_available() and dist.is_initialized():
-            dist.broadcast(self.embedding.weight.data, src=0)
-            dist.broadcast(self.ema_w, src=0)
-        elif flat_input.shape[0] == 0:
-            return
-        self.ema_cluster_size[dead] = grace
+        revive_dead_codes_(dead, flat_input, self.embedding.weight.data, self.ema_cluster_size,
+                            grace, scale_buffer=self.ema_w)
 
     def forward(self, flat_input_BLC, training):
         B, level, C = flat_input_BLC.shape
@@ -1231,24 +1200,9 @@ class _EmaGainCodebookLevel(nn.Module):
     @torch.no_grad()
     def _restart_dead_codes(self, flat_input):
         dead = self.ema_cluster_size < self.restart_threshold
-        n_dead = int(dead.sum().item())
-        if n_dead == 0:
-            return
         grace = max(1.0, 2.0 * self.restart_threshold)
-        if flat_input.shape[0] > 0:
-            if n_dead <= flat_input.shape[0]:
-                src = torch.randperm(flat_input.shape[0], device=flat_input.device)[:n_dead]
-            else:
-                src = torch.randint(0, flat_input.shape[0], (n_dead,), device=flat_input.device)
-            new_vecs = flat_input[src].to(self.embedding.weight.dtype)
-            self.embedding.weight.data[dead] = new_vecs
-            self.ema_w[dead] = new_vecs * grace
-        if dist.is_available() and dist.is_initialized():
-            dist.broadcast(self.embedding.weight.data, src=0)
-            dist.broadcast(self.ema_w, src=0)
-        elif flat_input.shape[0] == 0:
-            return
-        self.ema_cluster_size[dead] = grace
+        revive_dead_codes_(dead, flat_input, self.embedding.weight.data, self.ema_cluster_size,
+                            grace, scale_buffer=self.ema_w)
 
     def forward(self, flat_input_BLC):
         B, level, C = flat_input_BLC.shape

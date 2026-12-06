@@ -4,6 +4,48 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+@torch.no_grad()
+def revive_dead_codes_(dead, flat_input, weight_data, usage_buffer, grace, scale_buffer=None, normalize=False):
+    """In-place dead-code/dead-atom revival shared by every EMA- and OMP-style codebook in
+    this project: reseeds `weight_data[dead]` (and, if given, `scale_buffer[dead]`) from
+    random real vectors drawn from `flat_input`, keeps every DDP rank in sync by
+    broadcasting from rank 0, and only then marks `usage_buffer[dead] = grace`. That marking
+    is gated on whether revival actually happened: broadcast always pulls from rank 0, so if
+    rank 0's local batch is empty this step, no atom is reseeded anywhere even on a rank
+    whose own batch is non-empty (its locally-computed `new_vecs` gets clobbered by the
+    broadcast). Marking `dead` atoms as freshly revived in that case would let them dodge
+    revival again on the next call without ever having been reseeded.
+    """
+    n_dead = int(dead.sum().item())
+    if n_dead == 0:
+        return
+    has_input = flat_input.shape[0] > 0
+    if has_input:
+        if n_dead <= flat_input.shape[0]:
+            src = torch.randperm(flat_input.shape[0], device=flat_input.device)[:n_dead]
+        else:
+            src = torch.randint(0, flat_input.shape[0], (n_dead,), device=flat_input.device)
+        new_vecs = flat_input[src]
+        if normalize:
+            new_vecs = F.normalize(new_vecs, p=2, dim=-1)
+        new_vecs = new_vecs.to(weight_data.dtype)
+        weight_data[dead] = new_vecs
+        if scale_buffer is not None:
+            scale_buffer[dead] = new_vecs * grace
+    distributed = dist.is_available() and dist.is_initialized()
+    if distributed:
+        revived_flag = torch.tensor([1.0 if has_input else 0.0], device=flat_input.device)
+        dist.broadcast(revived_flag, src=0)
+        dist.broadcast(weight_data, src=0)
+        if scale_buffer is not None:
+            dist.broadcast(scale_buffer, src=0)
+        revived = bool(revived_flag.item())
+    else:
+        revived = has_input
+    if revived:
+        usage_buffer[dead] = grace
+
+
 class BatchedCholeskyOMP(nn.Module):
     """
     Differentiable Batched Orthogonal Matching Pursuit (OMP) with Cholesky updates.
@@ -213,20 +255,6 @@ class BatchedCholeskyOMP(nn.Module):
         self.ema_usage.mul_(self.restart_decay).add_(counts, alpha=1 - self.restart_decay)
 
         dead = self.ema_usage < self.restart_threshold
-        n_dead = int(dead.sum().item())
-        if n_dead == 0:
-            return
-        if flat_input.shape[0] > 0:
-            if n_dead <= flat_input.shape[0]:
-                src = torch.randperm(flat_input.shape[0], device=flat_input.device)[:n_dead]
-            else:
-                src = torch.randint(0, flat_input.shape[0], (n_dead,), device=flat_input.device)
-            new_atoms = F.normalize(flat_input[src].detach(), p=2, dim=-1).to(self.dictionary.dtype)
-            self.dictionary.data[dead] = new_atoms
-        if dist.is_available() and dist.is_initialized():
-            dist.broadcast(self.dictionary.data, src=0)
-        elif flat_input.shape[0] == 0:
-            return
         # Grace value must scale with restart_threshold itself, not a fixed constant: a
         # caller that scales restart_threshold by level size (MultiscaleCholeskyOMPQuantizer,
         # HybridMultiscaleQuantizer) can push the effective threshold for deep/large levels
@@ -236,7 +264,8 @@ class BatchedCholeskyOMP(nn.Module):
         # keeps the revived atom above threshold for ~70 steps at the default decay=0.99
         # (solve threshold = 2*threshold*decay**k for k); `max(..., 1.0)` keeps the original
         # "count as one fresh real selection" floor when restart_threshold is itself tiny.
-        self.ema_usage[dead] = max(1.0, 2.0 * self.restart_threshold)
+        grace = max(1.0, 2.0 * self.restart_threshold)
+        revive_dead_codes_(dead, flat_input.detach(), self.dictionary.data, self.ema_usage, grace, normalize=True)
 
     def forward(self, u: torch.Tensor):
         orig_shape = u.shape
