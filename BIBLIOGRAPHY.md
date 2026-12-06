@@ -126,3 +126,83 @@ item before writing that sentence is pinning down a verified WMT14 De→En BLEU 
 5. **Add an explicit scope/limitations sentence stating the absolute-scale gap to published benchmark SOTA** (thread 6): every dataset used here (XSum, CNN/DailyMail, WMT14) has published results several-fold above this paper's own numbers, which is expected given the from-scratch, 13-52M-scale, controlled-ablation design, but should be said plainly rather than left for a reader to wonder about. One number is still unverified (WMT14 De→En BLEU) and needs a primary-source check before any specific figure goes into the paper.
 
 *Caveat: this was a quick scan (one round of standard web searches per thread, no full paper reads beyond abstracts/excerpts returned by search). Treat every claim above as a lead to verify against the actual paper text before it goes into `main.tex`'s citations.*
+
+---
+
+## 7. Second pass (December 2026): does anything confirm or beat this paper's results?
+
+This pass is scoped tighter than threads 1-6: not "what's adjacent" but specifically (a) has anyone
+already found OMP's abs-value/signed-correlation selection-flip issue, (b) has anyone already beaten
+this paper's multi-atom depth-cut / Pareto-dominance result for coarse-to-fine *text* generation, and
+(c) has the base NCM paper (`kumbong2026ncm`, arXiv:2610.14162, posted 2026-10-09) picked up any citing
+follow-up work yet.
+
+**(c) No citations found yet.** Still only one version (v1) on arXiv as of late November 2026, and no
+citing paper surfaced in search (Semantic Scholar/Google Scholar would be the authoritative check, but
+neither is reachable via plain web search). Unsurprising given the paper is ~2 months old — but it also
+means no one has yet built on NCM with sparse coding, multi-atom prediction, or otherwise. The novelty
+claim from thread 6's summary (point 4) still holds.
+
+**(a) No direct hit on the signed-vs-abs-value OMP selection-flip mechanism.** Searches for "signed
+correlation selection instability," "codebook flip under noise," and "dictionary coherence threshold
+neural codebook" return only classical sparse-recovery theory (coherence/RIP bounds for OMP recovery
+guarantees, e.g. Tropp's coherence critique, cumulative-coherence bounds) predating any neural
+application, plus unrelated speech-codec patents. Nobody appears to have diagnosed this exact failure
+mode (an atom and its negation tying under `abs()` correlation, causing selection to flip under tiny
+input noise) in a *learned, gradient-trained* dictionary before. This paper's $\tau{=}0.60$
+coherence-capping trick for stabilizing multi-atom OMP also appears to be a first application of the
+classical coherence bound to a gradient-trained neural dictionary, not previously published, though the
+bound itself is decades old (worth citing Tropp/Mallat as the origin of the coherence concept itself,
+distinct from claiming novelty on the bound).
+
+However, two 2026 papers independently confirm the *broader* theme that entangled/leaked gradient
+signals destabilize VQ training, via different mechanisms than this paper's decoupled STE:
+- **StableVQ** (Tang et al., NeurIPS 2026, [arXiv:2609.26774](https://arxiv.org/pdf/2609.26774)) argues
+  VQ training instability comes from *entanglement* between encoder-decoder and codebook optimization,
+  and fixes it with a "Dynamic STE," a "Region VQ Loss," and a **decoupled learning-rate schedule**
+  for encoder-decoder vs. codebook. The framing ("decoupling the two optimization paths fixes
+  instability") is a close conceptual parallel to this paper's own diagnosis (Section 4.4: an
+  undetached `z_rest` let the codebook-MSE loss leak an unintended gradient into the encoder) --
+  independent confirmation from a different modality (ImageNet reconstruction, not text generation)
+  that "decoupling" is the right class of fix for this family of bug, via a different decoupling axis
+  (learning-rate schedules, not gradient-detachment points).
+- **VP-VAE** (Zhai et al., Feb 2026, [arXiv:2602.17133](https://arxiv.org/html/2602.17133v1)) sidesteps
+  the issue differently: no codebook exists during training at all (quantization is modeled as a
+  learned perturbation the decoder is trained to tolerate, codebook built post-hoc). Not directly
+  comparable, but further evidence 2026's VQ-stability literature is converging on "don't let codebook
+  and encoder gradients fight," independent of this paper's own route to the same conclusion.
+
+**(b) Nothing found that beats or replicates the multi-atom depth-cut result.** Two 2026 papers attack a
+similar-sounding problem (fewer sequential decoding steps over a residual-quantized hierarchy) via
+unrelated mechanisms:
+- **RQ-MoE** (ICML 2026, [arXiv:2605.14359](https://arxiv.org/pdf/2605.14359)) reports 6-14x faster
+  decoding over prior RVQ methods by making codebooks *input-dependent* via a mixture-of-experts layer,
+  not by reducing hierarchy depth through sparse multi-atom coding. Applied to general vector
+  compression/retrieval, not autoregressive text generation -- an orthogonal lever (dynamic codebook
+  selection vs. this paper's static coherence-bounded multi-atom dictionary) worth a sentence in Future
+  Work as a combinable idea (could RQ-MoE's input-dependent codebooks compound with multi-atom OMP's
+  depth cut?), not a competing result.
+- Searches for OMP or general sparse-code ablations inside the VAR (Visual Autoregressive, next-scale
+  prediction) family -- including its 2026 derivatives FVAR and SparVAR -- again found nothing (same gap
+  flagged in thread 3): FVAR's "sparse" codebook is just a smaller auxiliary codebook, not an OMP-style
+  multi-atom combination, and SparVAR's sparsity is in attention patterns, not latent codes.
+- No 2026 non-autoregressive/parallel-decoding paper was found reporting XSum *and* CNN/DailyMail ROUGE
+  at a scale comparable to this paper's 19-54M-parameter models with a discrete coarse-to-fine tokenizer
+  (Set Diffusion, arXiv:2607.01775, is the closest 2026 hit but evaluates CNN/DailyMail only, with no
+  XSum numbers surfaced, and uses a diffusion-style ordering rather than NCM's residual-quantized
+  hierarchy).
+
+**Bottom line for this pass:** the paper's two most distinctive claims -- the signed-selection
+flip diagnosis for learned multi-atom OMP dictionaries, and the Pareto-dominant depth cut from
+coherence-bounded multi-atom coding in a coarse-to-fine *text* generator -- still appear to be
+unconfirmed and unbeaten in the published literature as of this scan. The closest material is
+StableVQ's independent, differently-mechanized confirmation that decoupling entangled gradient paths
+fixes VQ training instability generally, which is worth a citation in Related Work as outside support
+for the paper's own diagnosis, framed as independent convergence rather than prior art the paper
+failed to credit.
+
+*Caveat: same quick-scan standard as threads 1-6 above -- one or two search rounds per question, no
+full paper reads, no Semantic Scholar/Google Scholar citation-graph access (not reachable via plain web
+search). A literature claim this specific ("nobody has found X") is inherently hard to fully confirm by
+search alone; treat the "nothing found" results as leads that stayed cold under this search budget, not
+as a proof of absence.*
