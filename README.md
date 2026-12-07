@@ -2,7 +2,7 @@
 
 > **Branch `sncm`** — Sparse Next-Concept Modeling extension of [Next-Concept Modeling (NCM)](#next-concept-modeling) using coherence-bounded dictionaries and batched Cholesky Orthogonal Matching Pursuit (OMP).
 
-- **Paper (PDF):** [paper.pdf](https://huggingface.co/skal65535/ncm-omp-xsum/resolve/main/paper.pdf) (source: [`main.tex`](main.tex) / [`main.pdf`](main.pdf))
+- **Paper (PDF):** [sncm.pdf](https://huggingface.co/skal65535/ncm-omp-xsum/resolve/main/sncm.pdf) (source: [`main.tex`](main.tex) / [`sncm.pdf`](sncm.pdf))
 - **Live Interactive Demo:** [huggingface.co/spaces/skal65535/sncm-demo](https://huggingface.co/spaces/skal65535/sncm-demo)
 - **Checkpoints:** [huggingface.co/skal65535/ncm-omp-xsum](https://huggingface.co/skal65535/ncm-omp-xsum)
 
