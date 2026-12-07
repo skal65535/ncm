@@ -19,7 +19,7 @@
 }
 
 \title{\textbf{SNCM: Sparse Next-Concept Modeling with\\
-Coherence-Bounded Dictionaries and Orthogonal Matching Pursuit}}
+Coherence-Bounded Dictionaries for Fewer Generation Passes}}
 
 \author{
     Pascal Massimino\\
@@ -35,11 +35,11 @@ Coherence-Bounded Dictionaries and Orthogonal Matching Pursuit}}
 \maketitle
 
 \begin{abstract}
-Next-Concept Modeling (NCM) generates text in a few coarse-to-fine parallel passes. A multiscale residual quantizer compresses text into latent span vectors (\emph{concepts}) across levels, snapping each to a single discrete codebook entry, and a Transformer predicts those levels from coarsest to finest. We test whether two classical sparse-coding techniques -- context-aligned dictionaries (ITAD) and sparse Orthogonal Matching Pursuit (OMP) -- improve this tokenizer, and whether better reconstruction carries over to free-running generation.
+Next-Concept Modeling (NCM) generates text in $K$ coarse-to-fine parallel passes by compressing a sequence into multiscale latent span vectors (\emph{concepts}) and snapping each residual to a single nearest codebook entry. Because each 1-NN concept carries limited detail, large-vocabulary NCM requires deep hierarchies ($K{=}9$--$12$ sequential Transformer passes). We introduce \textbf{Sparse Next-Concept Modeling (SNCM)}, which pushes NCM further by learning richer, compositional concepts from domain-adapted, coherence-bounded sparse dictionaries decoded via Orthogonal Matching Pursuit (OMP). Representing each fine-level concept as an $s$-sparse linear combination of dictionary atoms ($s \ll V$) packs more semantic detail into every pass, allowing us to cut hierarchy depth nearly in half and accelerate generation.
 
-Both techniques improve tokenizer reconstruction, but naive OMP hurts free-running fluency. Its standard absolute-value matching rule treats an atom and its negation equally, so small prediction errors flip the selected codes. Switching to signed correlation on fine levels and detaching encoder gradients stabilizes generation and shows a clear regime boundary. On large-vocabulary summarization with a pretrained encoder (XSum, CNN/DailyMail), sparse coding improves summary quality and more than halves word repetition. On small, near-saturated vocabularies without a pretrained encoder, NCM's default EMA codebook stays ahead. Five controlled ablations confirm the gain comes from sparse projection itself.
+Dropping classical sparse coding into NCM fails during free-running generation: standard unsigned OMP matching flips signs under small prediction errors, encoder--quantizer gradient leakage shrinks latent norms, and unconstrained dictionaries produce negative least-squares weights. We resolve these failures with a six-part recipe -- signed correlation matching, coarse EMA anchors paired with fine OMP levels, decoupled straight-through gradients, a pairwise dictionary coherence cap ($\tau \le 0.60$), a lightweight coupled micro-head that emits all $s$ slots in one Transformer pass, and zero-training greedy tail-slot decoding. Controlled ablations confirm the gain comes from sparse subspace projection itself, while ruling out context-aligned dictionary rotations (ITAD) and pure-EMA shortcuts as neutral or weaker.
 
-Capping dictionary coherence and adding a small coupled multi-atom head makes 4-atom OMP work on just two fine levels (and stay stable up to 8 atoms). Each pass carries more information, letting us cut the hierarchy from 9 levels to 5 or 4 ($44$--$56\%$ shallower). With a shared slot head, this runs $1.7$--$2.1\times$ faster on rollout (6--8 atoms add under $0.3$~ms), cuts NCM weight-and-buffer memory by $13$--$17\%$ and Stage~2 training memory by $21$--$27\%$, and beats every baseline on XSum, while greedy tail slots lower sampled perplexity below EMA. Translation and Python-code checks point to one rule: it pays off to match fine-level sparsity to remaining tokenizer compression headroom.
+Packing $s{=}4$ atoms per fine concept (and remaining stable up to $s{=}8$) on just two fine levels lets us cut XSum and CNN/DailyMail depth from $K{=}9$ down to $K{=}5$ or $4$ passes ($44$--$56\%$ shallower). With a shared slot head, SNCM runs $1.7$--$2.1\times$ faster on rollout (each two extra slots add under $0.3$~ms vs.\ $1.2$--$1.4$~ms saved per removed pass), cuts NCM weight-and-buffer memory by $13$--$17\%$ and Stage~2 training memory by $21$--$27\%$, halves word repetition, beats deeper EMA baselines on XSum, and lowers sampled perplexity below EMA. Cross-domain checks on 50k WMT14 translation, Python code, and 8k TinyStories establish a clear regime boundary: domain-adapted sparse concepts pay off whenever tokenizer compression headroom remains and a pretrained prefix anchors generation, whereas plain 1-NN EMA concepts stay ahead on small, near-saturated vocabularies.
 \end{abstract}
 
 \section{Introduction}
@@ -49,35 +49,29 @@ Standard language models generate text one token at a time from left to right. N
 \paragraph{Context: alternatives to EMA 1-NN quantization.}
 Several lines of work try to improve discrete tokenizers and their generators. One family drops the learned lookup table altogether: Finite Scalar Quantization (FSQ)~\cite{mentzer2024fsq} and Lookup-Free Quantization (LFQ)~\cite{yu2024lfq} round bounded latent coordinates onto fixed grids, so dead codes cannot occur. A second family keeps a learned dictionary and tries to stabilize single-code training. Examples include reviving unused codes from encoder features (CVQ-VAE~\cite{zheng2023cvq}), updating all codes together through a shared linear layer (SimVQ~\cite{zhu2025simvq}), aligning straight-through gradients with quantization angles (the rotation trick~\cite{fifty2025rotation}), and separating encoder and codebook learning-rate schedules (StableVQ~\cite{tang2026stablevq}). A third family uses classical gain-shape quantization~\cite{sabin1984gainshape}, splitting each vector into a scalar magnitude and a unit-norm direction to prevent centroid shrinkage in audio codecs and KV-cache compression (The Equalizer~\cite{sadok2026equalizer}, GSRQ~\cite{kim2026gsrq}). Finally, recent visual next-scale work (SAR~\cite{zhou2025sar}, reAR~\cite{he2025rear}) shows that better tokenizer reconstruction does not stop errors from compounding during free-running generation (\emph{exposure bias}). These methods address the gap by feeding noisy or self-generated prefixes during Stage~2 training.
 
-\paragraph{Our exploration and hypothesis.}
-Those methods replace the codebook, stabilize single-code lookup, or change Stage~2 training. Here we test a different idea \emph{inside} the residual quantizer itself. Snapping each residual to one unscaled nearest entry is a classic baseline in image and video compression, where two sparse-coding techniques have long outperformed it:
-\begin{enumerate}
-    \item \textbf{Context-Aligned Dictionaries (ITAD)~\cite{zepeda2010itd,zepeda2011itad}:} This rotates each level's dictionary (or equivalently the residual before lookup) using an orthogonal transform conditioned on the coarser levels already decoded.
-    \item \textbf{Sparse Orthogonal Matching Pursuit (OMP)~\cite{pati1993omp,rubinstein2008batchomp}:} This represents each residual as a weighted blend of $s > 1$ greedily chosen dictionary entries (``atoms''), rather than a single unscaled nearest neighbor. Classical coherence bounds~\cite{tropp2004greed} govern its recovery stability.
-\end{enumerate}
+\paragraph{Our approach: richer concepts to cut generation passes.}
+Those methods replace the codebook, stabilize single-code lookup, or change Stage~2 training. Here we ask a different question \emph{inside} NCM's residual quantizer: can we accelerate NCM by learning \emph{better concepts} -- packing more information into each concept position so generation requires fewer sequential Transformer passes $K$? In standard NCM, snapping each residual to one unscaled nearest entry ($1$-sparse lookup) forces deep $K{=}9$--$12$ hierarchies to recover large-vocabulary text. We replace single-code lookup on fine levels with \textbf{domain-adapted, coherence-bounded sparse dictionaries} decoded via \textbf{Orthogonal Matching Pursuit (OMP)}~\cite{pati1993omp,rubinstein2008batchomp}, governed by classical coherence bounds~\cite{tropp2004greed}. Each fine concept is represented as an $s$-sparse weighted blend of $s \ll V$ dictionary atoms rather than a single Voronoi centroid, spanning a $\binom{V}{s}$ union of $s$-dimensional subspaces while remaining discrete-indexable for a Transformer head. For comparison, we also evaluate a single-code dictionary-alignment baseline from image compression, \textbf{Context-Aligned Dictionaries (ITAD)}~\cite{zepeda2010itd,zepeda2011itad}, which rotates each level's codebook conditioned on coarser levels without increasing sparsity.
 
-The intuition for NCM is simple: if each level carries more information, the tokenizer should reconstruct text more accurately -- and might even need fewer sequential passes $K$, making parallel text generation faster.
+\paragraph{Why richer concepts are hard to generate, and overview.} Learning higher-capacity sparse concepts reliably improves Stage~1 reconstruction, but turning that capacity into fewer passes during \emph{free-running} Stage~2 generation (where the generator feeds on its own earlier predictions rather than ground-truth codes) is not automatic. NCM's own ablations (Appendix~F.1.1 of~\cite{kumbong2026ncm}) show that simply reducing depth $K$ barely affects Stage~1 reconstruction ($\ge 99.95\%$) while steadily hurting generation quality, much like the generator--tokenizer gap in visual next-scale models~\cite{zhou2025sar,he2025rear}, and naive OMP collapses under exposure bias.
 
-\paragraph{The question and overview.} Do ITAD and OMP improve NCM's tokenizer, and do those gains survive into \emph{free-running} Stage~2 generation (where the generator feeds on its own earlier predictions rather than ground-truth codes)? Transfer is not automatic. NCM's own ablations (Appendix~F.1.1 of~\cite{kumbong2026ncm}) show that reducing depth $K$ barely affects reconstruction ($\ge 99.95\%$) while steadily hurting generation quality, much like the generator--tokenizer gap in visual next-scale models~\cite{zhou2025sar,he2025rear}.
-
-Our main finding is simple. Once we stabilize OMP with signed selection, decoupled gradients, and bounded dictionary coherence, using $s{=}4$ atoms (and up to $s{=}8$ at little extra cost) on just two fine levels makes each pass more expressive. We can then cut decoding depth by $44$--$56\%$ ($K{=}9 \to 5$ or $4$). On large-vocabulary conditional tasks, a shared slot head makes NCM rollout $1.7$--$2.1\times$ faster while cutting NCM weight-and-buffer memory by $13$--$17\%$ and Stage~2 training memory by $21$--$27\%$, beating deeper EMA baselines in quality. By contrast, ITAD is neutral, and plain EMA stays ahead on small, near-saturated vocabularies.
+Our main finding is direct. Once we make sparse concepts predictable via signed selection, decoupled gradients, bounded dictionary coherence ($\tau \le 0.60$), and a coupled micro-head, $s{=}4$ atoms (and up to $s{=}8$ at little extra cost) on just two fine levels carry enough detail to cut decoding passes by $44$--$56\%$ ($K{=}9 \to 5$ or $4$). Each extra pair of atoms costs under $0.3$~ms inside a single Transformer pass, whereas each removed pass saves $1.2$--$1.4$~ms. On large-vocabulary conditional tasks, a shared slot head makes NCM rollout $1.7$--$2.1\times$ faster while cutting NCM weight-and-buffer memory by $13$--$17\%$ and Stage~2 training memory by $21$--$27\%$, beating deeper EMA baselines in quality and cutting repetition in half. By contrast, ITAD is neutral, and plain 1-NN EMA concepts remain ahead on small, near-saturated vocabularies.
 
 The rest of the paper answers three questions:
 \begin{itemize}
-    \item Do ITAD and OMP improve Stage~1 tokenization, and why does naive OMP fail in Stage~2 (Sections~\ref{sec:stage1}--\ref{sec:fix})?
-    \item Once stabilized, in which regimes does sparse coding beat EMA, and can simpler EMA tweaks -- including gain-shape quantization and revival -- match it (Sections~\ref{sec:regime}--\ref{sec:ema-ablations})?
-    \item Can multi-atom ($s{=}2$--$8$) OMP cut decoding depth while improving quality and speed, and does that pattern hold outside news (Sections~\ref{sec:multi}--\ref{sec:validation})?
+    \item How much extra detail do sparse dictionaries pack into Stage~1 concepts, and why do naive sparse concepts collapse in free-running Stage~2 generation (Sections~\ref{sec:stage1}--\ref{sec:fix})?
+    \item Once stabilized, in which domains do domain-adapted sparse concepts beat plain EMA concepts, and can simpler EMA tweaks or ITAD match them (Sections~\ref{sec:regime}--\ref{sec:ema-ablations})?
+    \item How far can multi-atom ($s{=}2$--$8$) sparse concepts cut generation passes $K$ while improving speed, memory, and quality across news, translation, and code (Sections~\ref{sec:multi}--\ref{sec:validation})?
 \end{itemize}
 
 \section{Methods}
 \label{sec:methods}
 
-We test three modular extensions to NCM's residual quantizer and generator:
+We extend NCM's residual quantizer and generator with two core SNCM mechanisms, plus a single-code dictionary-alignment baseline (ITAD):
 
 \begin{itemize}
-    \item \textbf{Context-Aligned Dictionaries (ITAD):} Before level-$k$ nearest-neighbor lookup, we rotate the residual $u_k$ with a learned orthogonal transform $Q_k(\hat{z}^{(k-1)})$ conditioned on the coarser levels decoded so far. We build $Q_k$ as a product of simple mirror-like rotations (Householder reflections) with a fixed nonzero offset so gradients stay well-behaved at initialization. Because alignment only changes \emph{which} single code is chosen, Stage~2's one-index-per-position interface stays unchanged.
-    \item \textbf{Multi-Atom Sparse Coding ($s$-Sparse OMP):} We replace 1-NN lookup with batched greedy OMP, representing each concept residual as an $s$-sparse linear combination ($s \ll V$) of dictionary atoms rather than a single unscaled entry. At each step, the algorithm picks the dictionary atom most correlated with the leftover residual and solves for the optimal linear weights $\alpha_S = G_S^{-1} D_S^\top u_k$. It does this with fast incremental Cholesky updates on the small $s \times s$ table of pairwise atom dot products (the \emph{Gram matrix} $G_S = D_S^\top D_S + \epsilon I$, costing $O(s^2 d)$ per position). During backpropagation, the chosen atom indices $S$ stay fixed while gradients flow through the closed-form projection into the encoder and the dictionary.
-    \item \textbf{Multi-Atom Stage~2 Prediction:} When $s > 1$, the Stage~2 Transformer predicts $s$ ordered atom indices per position (matching OMP's greedy order) and their continuous weights $\hat{\alpha}_S \in \mathbb{R}^s$. We compare independent parallel heads against a small \textbf{coupled micro-head}. The coupled head predicts slots $1 \dots s$ one after another from the same Transformer hidden state, feeding earlier atom vectors into each next slot and then predicting $\hat{\alpha}_S$, with zero extra Transformer passes. To avoid extra parameters at $s \ge 4$, we also test a \textbf{shared-classifier} variant that reuses one vocabulary projection across all $s$ slots.
+    \item \textbf{Multi-Atom Sparse Concepts ($s$-Sparse OMP):} We replace 1-NN lookup on fine levels with batched greedy OMP over a domain-adapted, coherence-bounded dictionary, representing each concept residual as an $s$-sparse linear combination ($s \ll V$) of dictionary atoms rather than a single unscaled entry. At each step, the algorithm picks the atom most correlated with the leftover residual and solves for the optimal linear weights $\alpha_S = G_S^{-1} D_S^\top u_k$ via fast incremental Cholesky updates on the small $s \times s$ Gram matrix ($G_S = D_S^\top D_S + \epsilon I$, costing $O(s^2 d)$ per position). During backpropagation, the chosen atom indices $S$ stay fixed while gradients flow through the closed-form projection into the encoder and the dictionary.
+    \item \textbf{Single-Pass Multi-Atom Prediction (Coupled Micro-Head):} When $s > 1$, the Stage~2 Transformer predicts $s$ ordered atom indices per concept position (matching OMP's greedy order) and their continuous weights $\hat{\alpha}_S \in \mathbb{R}^s$. We compare independent parallel heads against a small \textbf{coupled micro-head}, which predicts slots $1 \dots s$ sequentially from the same Transformer hidden state -- feeding earlier atom vectors into each next slot and then predicting $\hat{\alpha}_S$ -- with zero extra Transformer passes. To avoid extra parameters at $s \ge 4$, we also test a \textbf{shared-classifier} variant that reuses one vocabulary projection across all $s$ slots.
+    \item \textbf{Baseline -- Context-Aligned Dictionaries (ITAD):} To test whether rotating a single-code dictionary suffices without multi-atom sparsity, we rotate the residual $u_k$ before level-$k$ 1-NN lookup with a learned orthogonal transform $Q_k(\hat{z}^{(k-1)})$ conditioned on the coarser levels already decoded. We parameterize $Q_k$ as a product of Householder reflections with a fixed nonzero offset for stable gradients; Stage~2's one-index-per-position interface stays unchanged.
 \end{itemize}
 
 \paragraph{Why $s$-atom OMP is not equivalent to adding $s{-}1$ extra levels.}
@@ -132,7 +126,7 @@ Because the official NCM release provides pretrained tokenizers and evaluation s
 
 \section{Results}
 
-\subsection{Stage 1 Tokenization: ITAD and OMP Improve Reconstruction}
+\subsection{Stage 1 Tokenization: Sparse Dictionaries Pack More Detail Per Level}
 \label{sec:stage1}
 
 On frozen pretrained NCM codebooks (Table~\ref{tab:frozen}), $4$-sparse OMP lowers reconstruction error and activates far more dictionary entries on both datasets. Relative MSE drops by more than half on TinyStories. Codebook utilization more than doubles on WMT14, where 1-NN leaves over three-quarters of codes unused.
@@ -175,7 +169,7 @@ OMP ($s{=}4$)       & OMP, grad-trained dict &  6 & 4 & \textbf{96.3\%} & \textb
 \end{tabular}
 \end{table}
 
-\subsection{Stage 2 Generation: Better Reconstruction Does Not Automatically Transfer}
+\subsection{Stage 2 Generation: Richer Concepts Do Not Automatically Transfer}
 \label{sec:stage2}
 
 When we pair these tokenizers with Stage~2 generators (Table~\ref{tab:stage2} and Figure~\ref{fig:ppl-vs-mse}), teacher-forced reconstruction looks better: both ITAD and full-depth OMP beat the EMA baseline on teacher-forced MSE. In \textbf{free-running generation}, however, the ranking reverses:
@@ -219,10 +213,10 @@ OMP (coupled) + corr.  & Grad-dict OMP          & 12 & 2 & Yes & 0.681 & \emph{4
 \footnotesize Fig.~2 plot IDs: \texttt{baseline\_gen} (EMA), \texttt{track\_a\_gen} (ITAD), \texttt{track\_d0} / \texttt{track\_c} / \texttt{track\_c1} / \texttt{track\_c3} (OMP $s{=}1,K{=}12$ / $s{=}2,K{=}6$ / $s{=}2,K{=}12$ / coupled); \texttt{\_corr} denotes conditioning corruption.
 \end{table}
 
-\subsection{Groundwork: Why Naive OMP Fails and How to Stabilize It}
+\subsection{Stabilizing Sparse Concepts for Free-Running Generation}
 \label{sec:fix}
 
-This section is groundwork. Fixing a bug in OMP can at best bring it back to parity with the EMA baseline. Sections~\ref{sec:regime}--\ref{sec:validation} then test whether stabilized sparse coding actually beats EMA end-to-end.
+Before using multi-atom sparse concepts to cut generation passes, we first isolate and fix why naive OMP collapses in Stage~2. Fixing a selection bug can at best bring single-atom OMP to parity with EMA; Sections~\ref{sec:regime}--\ref{sec:validation} then test where stabilized sparse concepts outperform EMA and how many passes they save.
 
 \paragraph{Perturbation diagnosis.} We add small Gaussian noise to the pre-quantization latent $z$ to simulate small prediction errors from earlier levels. Across all noise scales on both TinyStories and WMT14, OMP code assignments \emph{flip} (jump to a different dictionary atom ID) $2$--$6\times$ more often than EMA assignments. Small early errors then cascade into unfamiliar codes.
 
@@ -260,7 +254,7 @@ A simpler structural change works well. Keeping the $8$ coarsest levels on EMA a
 
 \paragraph{Unconditional WMT14 boundary.} When retrained on \emph{unconditional} WMT14, this parity disappears. Signed Hybrid scores $8{,}281$ Gen.\ PPL, versus $7{,}758$ for unsigned Hybrid and $4{,}951$ for EMA, though the coarse EMA levels still prevent character-level collapse. Without prefix grounding, OMP's flatter code distribution is harder to predict on higher-entropy text.
 
-\subsection{Where Stabilized Sparse Coding Wins: Mapping the Regime Boundary}
+\subsection{Where Domain-Adapted Sparse Concepts Win: Mapping the Regime Boundary}
 \label{sec:regime}
 
 With parity secured on small TinyStories, we test whether stabilized sparse coding actually \emph{outperforms} EMA at larger scale ($23$--$52$M parameters, $d{=}256$, $V{=}2048$, $\sim\!200$k documents) across four benchmarks designed to separate vocabulary saturation from prefix conditioning:
@@ -335,7 +329,7 @@ An XSum rollout-drift probe ($N{=}512$) explains why. Collapsed codebooks look s
 
 \paragraph{One pure-EMA improvement.} We can also apply our TinyStories lesson selectively: \textbf{tapered codebook sizing} ($V{=}512$ on L0--L1, $1024$ on L2--L3, $2048$ on L4--L5, $4096$ on L6--L8) with \textbf{root-sparing revival} (reviving dead codes on L2--L8 only, exempting root levels L0--L1). This halves Stage~1 MSE ($0.213$) and is the only pure-EMA variant to beat the baseline under both greedy and sampled decoding, with the highest sampled ROUGE-2 ($1.41$). Pairing it with $s{=}1$ OMP helps under greedy decoding ($9.0\%$ repeat) but trails under $T{=}0.7$ sampling.
 
-\subsection{Multi-Atom OMP ($s{=}2$--$8$): Cutting Depth and Closing the Fluency Gap}
+\subsection{Multi-Atom Sparse Concepts ($s{=}2$--$8$): Cutting Passes and Accelerating Generation}
 \label{sec:multi}
 
 With simpler EMA tweaks ruled out, we test whether multi-atom ($s{=}2$--$8$) OMP can carry enough information per level to cut the number of sequential passes $K$ while improving quality and fluency (Table~\ref{tab:phase3}, middle and bottom; Figure~\ref{fig:pareto}).
@@ -473,9 +467,9 @@ Python (50k)& OMP ($s{=}4, K{=}5$)       & \textbf{97.99\%} & \textbf{0.136} & B
 
 \section{Conclusion and Future Work}
 
-Better tokenizer reconstruction does not automatically produce better NCM text generation. Classical sparse coding reliably improves Stage~1, but naive OMP hurts free-running rollouts until we remove selection instability and gradient interference. Once stabilized, one simple rule governs both quantizer choice and sparsity $s$: sparse coding wins when Stage~1 still has compression headroom (large vocabularies) and a pretrained prefix anchors generation, while plain EMA stays ahead on small, near-saturated vocabularies without a pretrained encoder. Low flip rate is a necessary guardrail, not a sufficient proxy for fluency.
+Pushing Next-Concept Modeling (NCM) toward fewer sequential passes hinges on learning richer concepts that remain predictable during free-running generation. Replacing single-code 1-NN lookups with domain-adapted, coherence-bounded sparse dictionaries (OMP) packs more semantic detail into each fine concept position -- but only after removing sign-flip instability, encoder gradient leakage, negative least-squares weights, and tail-slot sampling noise. Once stabilized, one simple rule governs both concept representation and sparsity $s$: domain-adapted sparse concepts win whenever Stage~1 retains compression headroom (large vocabularies) and a pretrained prefix anchors generation, while plain 1-NN EMA concepts stay ahead on small, near-saturated vocabularies without a pretrained encoder. Low flip rate is a necessary guardrail, not a sufficient proxy for fluency.
 
-In that winning regime, capping dictionary coherence and coupling multi-atom slots improves speed, memory, and quality together. Cutting hierarchy depth by $44$--$56\%$ ($K{=}9 \to 5$ or $4$, $s{=}4$) makes NCM rollout $1.7$--$2.1\times$ faster while cutting NCM weight-and-buffer memory by $13$--$17\%$ and Stage~2 training memory by $21$--$27\%$ with a shared slot head, beating $K{=}9$ EMA on XSum ROUGE and repetition (with $K{=}4$ trading a modest amount of greedy ROUGE-2 for the $2.1\times$ speedup). Keeping tail slots greedy during sampling also beats EMA on external perplexity. Because NCM uses fast sampling for Minimum Bayes Risk (MBR) test-time scaling~\cite{kumbong2026ncm}, faster and more fluent rollouts let a fixed latency budget draw roughly twice as many candidates. Our causal check on WMT14 (changing only vocabulary size and prefix encoding on the same corpus) and our test on Python code confirm that this boundary is not specific to news, and that the same headroom rule ($s{=}2$ near saturation, $s{=}4$ with more headroom) chooses sparsity across domains.
+In that winning regime, trading expensive sequential Transformer passes ($K$) for cheap intra-level sparse slots ($s$) via a coherence-bounded dictionary and coupled micro-head improves speed, memory, and quality together. Cutting hierarchy depth by $44$--$56\%$ ($K{=}9 \to 5$ or $4$, $s{=}4$) makes NCM rollout $1.7$--$2.1\times$ faster while cutting NCM weight-and-buffer memory by $13$--$17\%$ and Stage~2 training memory by $21$--$27\%$ with a shared slot head, beating $K{=}9$ EMA on XSum ROUGE and repetition (with $K{=}4$ trading a modest amount of greedy ROUGE-2 for the $2.1\times$ speedup). Keeping tail slots greedy during sampling also beats EMA on external perplexity. Because NCM uses fast sampling for Minimum Bayes Risk (MBR) test-time scaling~\cite{kumbong2026ncm}, faster and more fluent rollouts let a fixed latency budget draw roughly twice as many candidates. Our causal check on WMT14 (changing only vocabulary size and prefix encoding on the same corpus) and our test on Python code confirm that this boundary is not specific to news, and that the same headroom rule ($s{=}2$ near saturation, $s{=}4$ with more headroom) chooses sparsity across domains.
 
 \paragraph{Practical rule of thumb.}
 \begin{itemize}
