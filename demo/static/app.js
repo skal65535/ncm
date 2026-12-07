@@ -1069,6 +1069,10 @@ function initWmtTab(wmtMeta) {
     opt.textContent = p.title;
     wSel.appendChild(opt);
   });
+  const defaultWmtIdx = wPresets.findIndex((p) => p.idx === 180);
+  if (defaultWmtIdx >= 0) {
+    wSel.value = String(defaultWmtIdx);
+  }
   const syncWmt = () => {
     const p = wPresets[Number(wSel.value) || 0];
     if (p) {
