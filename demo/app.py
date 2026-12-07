@@ -25,6 +25,7 @@ from demo.runtimes import (  # noqa: E402, F401
     DemoRuntime,
     LargeTSRuntime,
     SmallCodecLabRuntime,
+    SudokuRuntime,
     WMT14Runtime,
     XSumRuntime,
     _sentence_bleu4,
@@ -60,6 +61,7 @@ def make_handler(
     xsum_runtime: XSumRuntime,
     ts_large_runtime: LargeTSRuntime,
     wmt14_runtime: WMT14Runtime,
+    sudoku_runtime: SudokuRuntime | None = None,
 ):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -120,6 +122,10 @@ def make_handler(
                 self._send_json(ts_large_runtime.metadata())
             elif path == "/api/wmt14/meta":
                 self._send_json(wmt14_runtime.metadata())
+            elif path == "/api/sudoku/meta":
+                self._send_json(
+                    sudoku_runtime.metadata() if sudoku_runtime is not None else {"available": False, "presets": []}
+                )
             else:
                 self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
@@ -222,6 +228,19 @@ def make_handler(
                             float(body.get("temperature", 1.0)),
                         )
                     )
+                elif path == "/api/sudoku/solve":
+                    if sudoku_runtime is None:
+                        self._send_json({"error": "Sudoku runtime not configured"}, HTTPStatus.NOT_FOUND)
+                        return
+                    self._send_json(
+                        sudoku_runtime.solve(
+                            str(body.get("puzzle", "")),
+                            solution=str(body.get("solution", "")),
+                            soft_temperature=float(body.get("soft_temperature", 3.75)),
+                            soft_decisions=bool(body.get("soft_decisions", True)),
+                            run_omp_probe=bool(body.get("run_omp_probe", True)),
+                        )
+                    )
                 else:
                     self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
             except PayloadTooLargeError as exc:
@@ -241,6 +260,7 @@ def main() -> None:
     parser.add_argument("--ts-large-dir", type=Path, default=ROOT / "artifacts" / "ts_large")
     parser.add_argument("--wmt14-dir", type=Path, default=ROOT / "artifacts" / "wmt14")
     parser.add_argument("--wmt14-data-dir", type=Path, default=ROOT / "data" / "wmt14")
+    parser.add_argument("--sudoku-dir", type=Path, default=ROOT / "artifacts" / "sudoku" / "hard")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
@@ -254,6 +274,7 @@ def main() -> None:
     ts_large_runtime = LargeTSRuntime(args.ts_large_dir)
     print(f"Loading WMT14 Domain Lab + configuring Official 264M Translator from {args.wmt14_dir}...", flush=True)
     wmt14_runtime = WMT14Runtime(args.ckpt_dir, args.wmt14_dir, args.wmt14_data_dir)
+    sudoku_runtime = SudokuRuntime(args.sudoku_dir)
     print(
         f"Ready in {time.perf_counter() - t0:.2f}s "
         f"(TS-Toy={'ON (' + str(len(runtime.active_specs)) + ' models)' if runtime.available else 'OFF'}, "
@@ -261,14 +282,15 @@ def main() -> None:
         f"XSum-Official={'LAZY on ' + xsum_runtime.official_device_name if xsum_runtime.official_available else 'OFF'}, "
         f"TS-Large={'ON (' + str(len(ts_large_runtime.active_specs)) + ' models on ' + ts_large_runtime.device_name + ')' if ts_large_runtime.available else 'OFF'}, "
         f"WMT14-Domain={'ON (' + str(len(wmt14_runtime.active_domain_specs)) + ' models)' if wmt14_runtime.domain_available else 'OFF'}, "
-        f"WMT14-Official={'LAZY on ' + wmt14_runtime.official_device_name if wmt14_runtime.official_available else 'OFF'}). "
+        f"WMT14-Official={'LAZY on ' + wmt14_runtime.official_device_name if wmt14_runtime.official_available else 'OFF'}, "
+        f"Sudoku={'LAZY on ' + sudoku_runtime.device_name if sudoku_runtime.available else 'OFF'}). "
         f"Open http://{args.host}:{args.port}",
         flush=True,
     )
 
     server = _ReusableThreadingHTTPServer(
         (args.host, args.port),
-        make_handler(runtime, xsum_runtime, ts_large_runtime, wmt14_runtime),
+        make_handler(runtime, xsum_runtime, ts_large_runtime, wmt14_runtime, sudoku_runtime),
     )
     try:
         server.serve_forever()

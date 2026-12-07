@@ -29,6 +29,7 @@
       <button class="tab active" data-tab="xsum">BBC Summarization</button>
       <button class="tab" data-tab="wmt14">WMT14 De→En (264M)</button>
       <button class="tab" data-tab="tsl">TinyStories (12L)</button>
+      <button class="tab" data-tab="sudoku">Sudoku (40M)</button>
       <button class="tab" data-tab="pareto">Benchmarks</button>
       <button class="tab" data-tab="flip">Why Naive OMP Fails</button>
     </div>
@@ -354,6 +355,59 @@
         </div>
 
         <div class="ncm-probe" id="tsl-probe-box" hidden></div>
+      </div>
+    </section>
+
+    <!-- TAB 6: SUDOKU (OFFICIAL 40M SOLVER + 1-NN VS 4-ATOM OMP DUAL 9x9 BOARDS) -->
+    <section class="tab-panel" id="tab-sudoku">
+      <div class="toolbar-wrap">
+        <div class="toolbar">
+          <select id="sudoku-preset" class="toolbar-select" aria-label="Sudoku Puzzle"></select>
+          <div class="seg" id="sudoku-mode-seg" aria-label="Sudoku View Mode">
+            <button type="button" data-smode="probe" class="active">1-NN vs. 4-Atom OMP</button>
+            <button type="button" data-smode="solver">40M Parallel Solver</button>
+          </div>
+          <button type="button" class="btn-ghost" id="sudoku-opts-btn" aria-expanded="false" aria-controls="sudoku-opts-panel">Settings</button>
+        </div>
+        <div class="adv-panel" id="sudoku-opts-panel" hidden>
+          <div class="controls-row compact-row">
+            <div class="field narrow">
+              <label for="sudoku-soft-temp">Soft Temp</label>
+              <input id="sudoku-soft-temp" type="number" value="3.75" min="0.25" max="8.0" step="0.25" />
+            </div>
+            <label class="chk"><input type="checkbox" id="sudoku-soft" checked /> Soft decisions (official NCM)</label>
+            <button class="btn-primary" id="sudoku-run-btn">Re-run</button>
+          </div>
+          <div class="field">
+            <label for="sudoku-custom">Custom 81-Cell Puzzle (digits 1–9, 0 or . for blanks)</label>
+            <input id="sudoku-custom" type="text" class="compact-inp" placeholder="81 characters: 530070000600195000..." />
+          </div>
+          <div class="status-line" id="sudoku-status">Ready.</div>
+        </div>
+      </div>
+
+      <div class="ncm-race" id="sudoku-race-widget">
+        <div class="ncm-race__head">
+          <div class="ncm-race__context" id="sudoku-context"></div>
+        </div>
+
+        <div id="sudoku-stage-box">
+          <div class="ncm-race__muted" style="font-size:13px;padding:10px 0;">Loading Official 40M Sudoku solver + 4-Atom OMP race...</div>
+        </div>
+
+        <div class="ncm-race__controls" id="sudoku-controls" hidden>
+          <button class="ncm-race__btn" type="button" id="sudoku-play">Play</button>
+          <button class="ncm-race__btn" type="button" id="sudoku-prev">‹ Prev</button>
+          <button class="ncm-race__btn" type="button" id="sudoku-next">Next ›</button>
+          <span class="ncm-race__step-label" id="sudoku-step-label">Level 1 of 12</span>
+          <span class="ncm-race__legend">
+            <span class="lg-chip"><i class="lg-dot sudoku-clue"></i>Clue</span>
+            <span class="lg-chip"><i class="lg-dot omp"></i>Solved</span>
+            <span class="lg-chip"><i class="lg-dot rep"></i>Wrong cell</span>
+          </span>
+        </div>
+
+        <div class="ncm-probe" id="sudoku-probe-box" hidden></div>
       </div>
     </section>
   </main>

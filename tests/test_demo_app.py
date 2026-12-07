@@ -17,6 +17,7 @@ from demo.runtimes import (
     COLLAPSE_CHAR_REP_MAX,
     DemoRuntime,
     LargeTSRuntime,
+    SudokuRuntime,
     WMT14Runtime,
     XSumRuntime,
     _sentence_bleu4,
@@ -355,6 +356,25 @@ def test_multiscale_rvq_distances_and_wmt14_omp_probe(tmp_path: Path):
     assert len(xsum_probe["levels"]) == 2
     assert xsum_probe["elapsed_1nn_ms"] >= 0.0
     assert xsum_probe["elapsed_s4_ms"] >= 0.0
+
+
+def test_sudoku_runtime_validation_and_degradation(tmp_path: Path):
+    rt = SudokuRuntime(tmp_path / "missing_sudoku")
+    assert rt.available is False
+    assert rt.metadata()["available"] is False
+    assert len(rt.metadata()["presets"]) >= 10
+
+    # Grid normalization & Sudoku validity check
+    p0 = rt.presets[0]["puzzle"]
+    s0 = rt.presets[0]["solution"]
+    assert SudokuRuntime._normalize_grid81(p0.replace("0", ".")) == p0
+    assert SudokuRuntime._is_valid_sudoku(s0) is True
+    assert SudokuRuntime._is_valid_sudoku(p0) is False
+    assert SudokuRuntime._is_valid_sudoku("1" * 81) is False
+
+    with pytest.raises(ValueError, match="exactly 81 cells"):
+        rt.solve("12345")
+
 
 
 
