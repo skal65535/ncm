@@ -312,9 +312,10 @@ async function runXSum() {
   $("race-context").innerHTML = `<div><strong>Article:</strong> ${esc(artSnippet)}</div>${refLine}`;
   $("ncm-race-widget").hidden = false;
   $("race-probe-box").hidden = true;
+  const xsumFirstNote = !(appState.race.officialData || appState.xsumMeta?.official_loaded) ? " (first run loads weights)" : "";
   $("race-track-ema").innerHTML =
     mode === "official"
-      ? `<div class="ncm-race__muted" style="font-size:13px;padding:8px 0;">Running Official 149M NCM summarizer + 4-Atom OMP probe (first run loads weights)…</div>`
+      ? `<div class="ncm-race__muted" style="font-size:13px;padding:8px 0;">Running Official 149M NCM summarizer + 4-Atom OMP probe${xsumFirstNote}…</div>`
       : `<div class="ncm-race__muted" style="font-size:13px;padding:8px 0;">Running live 12L end-to-end BBC summarization race…</div>`;
   $("race-track-omp").innerHTML = "";
   $("race-track-omp").hidden = true;
@@ -1426,7 +1427,8 @@ async function runWmtTranslate() {
   $("wmt-controls").hidden = true;
   $("wmt-probe-box").hidden = true;
   $("wmt-status").textContent = "Running official 264M NCM translator + frozen OMP probe...";
-  $("wmt-stage-box").innerHTML = `<div class="ncm-race__muted" style="font-size:13px;padding:10px 0;">Translating with official 264M NCM (first run loads weights)...</div>`;
+  const wmtFirstNote = !(appState.wmt.data || appState.wmtMeta?.official_loaded) ? " (first run loads weights)" : "";
+  $("wmt-stage-box").innerHTML = `<div class="ncm-race__muted" style="font-size:13px;padding:10px 0;">Translating with Official 264M NCM${wmtFirstNote}…</div>`;
   try {
     const de = $("wmt-german").value;
     const ref = $("wmt-ref").value;
@@ -1801,7 +1803,8 @@ async function runTsLarge() {
   $("tsl-probe-box").hidden = true;
   $("tsl-context").innerHTML = `<div><strong>Unconditional TinyStories (Seed #${seed}, T=${temp.toFixed(2)}):</strong> Generating 12L trajectory…</div>`;
   $("tsl-status").textContent = "Generating TinyStories 12L dual-track race...";
-  $("tsl-stage-box").innerHTML = `<div class="ncm-race__muted" style="font-size:13px;padding:10px 0;">Generating fluent 12L TinyStories trajectory (first run loads weights)...</div>`;
+  const tslFirstNote = !appState.tsl.data ? " (first run loads weights)" : "";
+  $("tsl-stage-box").innerHTML = `<div class="ncm-race__muted" style="font-size:13px;padding:10px 0;">Generating fluent 12L TinyStories trajectory${tslFirstNote}…</div>`;
   try {
     const res = await fetch("/api/ts_large/generate", {
       method: "POST",
@@ -2179,7 +2182,8 @@ async function runSudoku() {
   $("sudoku-probe-box").hidden = true;
   $("sudoku-context").innerHTML = `<div><strong>Sudoku (${esc(matchedPreset?.title || "Custom Puzzle")}):</strong> Running Official 40M parallel NCM solver + 4-Atom OMP frozen-codebook race…</div>`;
   $("sudoku-status").textContent = "Solving Sudoku in 12 parallel passes + 4-Atom OMP probe...";
-  $("sudoku-stage-box").innerHTML = `<div class="ncm-race__muted" style="font-size:13px;padding:10px 0;">Solving Sudoku with Official 40M NCM (first run loads weights)...</div>`;
+  const sudokuFirstNote = !(appState.sudoku.data || appState.sudokuMeta?.loaded) ? " (first run loads weights)" : "";
+  $("sudoku-stage-box").innerHTML = `<div class="ncm-race__muted" style="font-size:13px;padding:10px 0;">Solving Sudoku with Official 40M NCM${sudokuFirstNote}…</div>`;
 
   try {
     const res = await fetch("/api/sudoku/solve", {
