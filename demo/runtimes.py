@@ -2550,10 +2550,17 @@ class LargeTSRuntime:
             }
 
     @torch.no_grad()
-    def generate(self, seed: int = 42, temperature: float = 0.85, top_p: float = 0.9) -> dict[str, Any]:
+    def generate(
+        self,
+        seed: int = 42,
+        temperature: float = 0.85,
+        top_p: float = 0.9,
+        mode: str = "probe",
+    ) -> dict[str, Any]:
         t0 = time.perf_counter()
         temperature = float(max(0.05, min(temperature, 1.5)))
         top_p = float(max(0.1, min(top_p, 1.0)))
+        req_mode = "e2e" if str(mode).lower() == "e2e" else "probe"
 
         with _MPS_LOCK:
             self._sync_variants_locked()
@@ -2563,6 +2570,7 @@ class LargeTSRuntime:
             official_out = None
             omp_probe = None
             omp_showcase_out = None
+            want_e2e = req_mode == "e2e" and self.omp_showcase_available and self._omp_s1 is not None and self._omp_s2 is not None
 
             if self.official_available:
                 self._ensure_official_loaded()
@@ -2624,9 +2632,10 @@ class LargeTSRuntime:
                     "elapsed_ms": official_ms,
                     "health": off_health,
                 }
-                omp_probe = self._run_official_omp_probe(final_story)
+                if not want_e2e:
+                    omp_probe = self._run_official_omp_probe(final_story)
 
-            if self.omp_showcase_available and self._omp_s1 is not None and self._omp_s2 is not None:
+            if want_e2e:
                 dev = self._official_device
                 pre = self._official_pre if self.official_loaded else self.bpe_tok
                 if pre is None and _TS_LARGE_DEPS_OK:

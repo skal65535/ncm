@@ -311,6 +311,10 @@
       <div class="toolbar-wrap">
         <div class="toolbar">
           <select id="tsl-preset" class="toolbar-select" aria-label="TinyStories Seed"></select>
+          <div class="seg" id="tsl-mode-seg" hidden aria-label="TinyStories Mode">
+            <button type="button" data-tsmode="probe" class="active">Official 12L + OMP</button>
+            <button type="button" data-tsmode="e2e">Trained K=6 Race</button>
+          </div>
           <button type="button" class="btn-ghost" id="tsl-opts-btn" aria-expanded="false" aria-controls="tsl-opts-panel">Settings</button>
         </div>
         <div class="adv-panel" id="tsl-opts-panel" hidden>

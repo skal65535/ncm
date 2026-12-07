@@ -7,6 +7,7 @@ const appState = {
   wmtMeta: null,
   xsumMode: "official",
   xsumDecodeMode: "greedy",
+  tslMode: "probe",
   tableFilter: "ALL",
   race: {
     mode: "e2e",
@@ -1413,6 +1414,24 @@ async function runWmtTranslate() {
 
 /* ==================== TAB 5: TINYSTORIES (12L DUAL-TRACK RACE) ==================== */
 function initTslTab(tslMeta) {
+  appState.tslMode = tslMeta.official_available ? "probe" : "e2e";
+  const modeSeg = $("tsl-mode-seg");
+  if (modeSeg) {
+    modeSeg.hidden = !(tslMeta.official_available && tslMeta.omp_showcase_available);
+    modeSeg.querySelectorAll("button").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.tsmode === appState.tslMode);
+      btn.addEventListener("click", () => {
+        const nextMode = btn.dataset.tsmode;
+        if (nextMode === appState.tslMode) return;
+        appState.tslMode = nextMode;
+        modeSeg.querySelectorAll("button").forEach((b) => {
+          b.classList.toggle("active", b.dataset.tsmode === appState.tslMode);
+        });
+        if (tslMeta.available) runTsLarge();
+      });
+    });
+  }
+
   const sel = $("tsl-preset");
   sel.innerHTML = "";
   const presets = tslMeta.presets || [{ seed: 42, title: "Story Seed #42 (Default)" }];
@@ -1721,7 +1740,7 @@ async function runTsLarge() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       signal,
-      body: JSON.stringify({ temperature: temp, top_p: 0.9, seed }),
+      body: JSON.stringify({ temperature: temp, top_p: 0.9, seed, mode: appState.tslMode }),
     });
     const data = await res.json();
     if (!isCurrentTabRequest("tsl", seq)) return;
@@ -1729,11 +1748,16 @@ async function runTsLarge() {
     appState.tsl.data = data;
     const devLabel = (data.device || "cpu").toUpperCase();
     if (data.mode === "e2e_race") {
-      $("tsl-context").innerHTML = `<div><strong>Unconditional TinyStories (Seed #${seed}, T=${temp.toFixed(2)}):</strong> End-to-end generation race — Official 12-level 1-NN EMA (641 pos) vs. trained 6-level 4-Atom OMP (273 pos, 2× fewer passes).</div>`;
+      $("tsl-context").innerHTML = `<div><strong>Unconditional TinyStories (Seed #${seed}, T=${temp.toFixed(2)}):</strong> End-to-end negative-control race (unconditional 8k vocab) — Official 12-level 1-NN EMA (641 pos) vs. trained 6-level 4-Atom OMP (273 pos, 2× fewer passes).</div>`;
       $("tsl-status").textContent = `Official K=12: ${data.official.elapsed_ms} ms · OMP K=6: ${data.omp_showcase.elapsed_ms} ms (${devLabel})`;
     } else {
       $("tsl-context").innerHTML = `<div><strong>Unconditional TinyStories (Seed #${seed}, T=${temp.toFixed(2)}):</strong> Official 12-level NCM story compared under Default 1-NN vs. drop-in 4-Atom OMP on its frozen 12-level codebook.</div>`;
-      $("tsl-status").textContent = `12L gen ${data.official?.elapsed_ms ?? data.elapsed_ms} ms on ${devLabel}`;
+      const p = data.omp_probe;
+      if (p && p.elapsed_1nn_ms !== undefined && p.elapsed_s4_ms !== undefined) {
+        $("tsl-status").textContent = `12L gen ${data.official?.elapsed_ms ?? data.elapsed_ms} ms · 1-NN encode ${p.elapsed_1nn_ms} ms · OMP encode ${p.elapsed_s4_ms} ms (${devLabel})`;
+      } else {
+        $("tsl-status").textContent = `12L gen ${data.official?.elapsed_ms ?? data.elapsed_ms} ms on ${devLabel}`;
+      }
     }
     const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (reducedMotion) {

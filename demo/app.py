@@ -189,6 +189,7 @@ def make_handler(
                             seed=int(body.get("seed", 42)),
                             temperature=float(body.get("temperature", 0.85)),
                             top_p=float(body.get("top_p", 0.9)),
+                            mode=str(body.get("mode", "probe")),
                         )
                     )
                 elif path == "/api/wmt14/translate":
