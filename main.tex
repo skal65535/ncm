@@ -11,12 +11,27 @@
 \usepackage{microtype}
 \usepackage{xcolor}
 
+\newcommand{\paperversion}{1}
+
 \hypersetup{
     colorlinks=true,
     linkcolor=blue!60!black,
     citecolor=blue!60!black,
-    urlcolor=blue!60!black
+    urlcolor=blue!60!black,
+    pdftitle={SNCM: Sparse Next-Concept Modeling (v\paperversion)},
+    pdfauthor={Pascal Massimino}
 }
+
+\makeatletter
+\def\ps@plain{%
+    \let\@mkboth\@gobbletwo
+    \let\@oddhead\@empty
+    \let\@evenhead\@empty
+    \def\@oddfoot{\hfil\thepage\hfil\llap{\footnotesize\color{black!55}SNCM v\paperversion}}%
+    \let\@evenfoot\@oddfoot
+}
+\makeatother
+\pagestyle{plain}
 
 \title{\textbf{SNCM: Sparse Next-Concept Modeling with\\
 Coherence-Bounded Dictionaries for Fewer Generation Passes}}
@@ -28,7 +43,7 @@ Coherence-Bounded Dictionaries for Fewer Generation Passes}}
     \small Demo: \url{https://huggingface.co/spaces/skal65535/sncm-demo}
 }
 
-\date{December 2026}
+\date{December 2026 $\cdot$ v\paperversion}
 
 \begin{document}
 
