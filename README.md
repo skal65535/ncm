@@ -1,6 +1,6 @@
 # SNCM: Sparse Next-Concept Modeling
 
-> **Branch `exp/itad-omp-tokenizer`** — Experimental sparse-coding extension of [Next-Concept Modeling (NCM)](#next-concept-modeling) using coherence-bounded dictionaries and batched Cholesky Orthogonal Matching Pursuit (OMP).
+> **Branch `sncm`** — Sparse Next-Concept Modeling extension of [Next-Concept Modeling (NCM)](#next-concept-modeling) using coherence-bounded dictionaries and batched Cholesky Orthogonal Matching Pursuit (OMP).
 
 - **Paper (PDF):** [paper.pdf](https://huggingface.co/skal65535/ncm-omp-xsum/resolve/main/paper.pdf) (source: [`main.tex`](main.tex) / [`main.pdf`](main.pdf))
 - **Live Interactive Demo:** [huggingface.co/spaces/skal65535/sncm-demo](https://huggingface.co/spaces/skal65535/sncm-demo)
