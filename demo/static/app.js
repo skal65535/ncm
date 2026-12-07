@@ -1445,6 +1445,10 @@ function initTslTab(tslMeta) {
     opt.textContent = p.title;
     sel.appendChild(opt);
   });
+  const defaultTslIdx = presets.findIndex((p) => p.seed === 7);
+  if (defaultTslIdx >= 0) {
+    sel.value = String(defaultTslIdx);
+  }
   const syncSeed = () => {
     const p = presets[Number(sel.value) || 0];
     if (p) $("tsl-seed").value = String(p.seed);
@@ -1513,7 +1517,7 @@ function setTslPlaying(flag) {
   if (btn) btn.textContent = t.playing ? "Pause" : "Play";
   if (!t.playing || !t.data) return;
   const n = tslEffectiveMaxSteps(t.data);
-  const delay = t.step >= n - 1 ? 6000 : 750;
+  const delay = t.step >= n - 1 ? 18000 : 750;
   t.timer = window.setTimeout(() => {
     renderTslStep(t.step >= n - 1 ? 0 : t.step + 1, true);
     setTslPlaying(true);

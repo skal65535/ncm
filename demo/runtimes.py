@@ -2243,8 +2243,8 @@ class LargeTSRuntime:
         self._omp_meta: dict[str, Any] = {}
 
         self.seed_presets = [
-            {"seed": 42, "title": "Story Seed #42 (Default)"},
-            {"seed": 7, "title": "Story Seed #7"},
+            {"seed": 7, "title": "Story Seed #7 (Default)"},
+            {"seed": 42, "title": "Story Seed #42"},
             {"seed": 19, "title": "Story Seed #19"},
             {"seed": 101, "title": "Story Seed #101"},
             {"seed": 256, "title": "Story Seed #256"},
