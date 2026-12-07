@@ -1544,7 +1544,7 @@ class XSumRuntime:
 
             probe = None
             if run_omp_probe:
-                probe_target = ref_clean or final_text
+                probe_target = final_text or ref_clean
                 probe = self._run_official_omp_probe(probe_target)
 
             return {
@@ -3192,7 +3192,7 @@ class WMT14Runtime:
 
             probe = None
             if run_omp_probe:
-                probe_target = ref_clean or final_text
+                probe_target = final_text or ref_clean
                 probe = self._run_tier1_omp_probe(probe_target)
 
             return {

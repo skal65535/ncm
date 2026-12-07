@@ -273,6 +273,12 @@ function initXSumTab(meta) {
     });
   });
 
+  $("xsum-article").addEventListener("input", () => {
+    const p = (meta.presets || [])[Number(sel.value) || 0];
+    if (p && $("xsum-article").value.trim() !== (p.document || "").trim() && $("xsum-ref").value.trim() === (p.summary || "").trim()) {
+      $("xsum-ref").value = "";
+    }
+  });
   ["xsum-seed", "xsum-article", "xsum-ref", "xsum-official-temp", "xsum-official-soft", "xsum-official-probe"].forEach((id) => {
     const el = $(id);
     if (el) {
@@ -1142,10 +1148,29 @@ function initWmtTab(wmtMeta) {
   $("wmt-topk").addEventListener("change", () => {
     if (wmtMeta.official_available) runWmtTranslate();
   });
+  const clearStaleWmtRef = () => {
+    const p = wPresets[Number(wSel.value) || 0];
+    if (p && $("wmt-german").value.trim() !== (p.german || "").trim() && $("wmt-ref").value.trim() === (p.english || "").trim()) {
+      $("wmt-ref").value = "";
+    }
+  };
+  $("wmt-german").addEventListener("input", clearStaleWmtRef);
+  $("wmt-german").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      clearStaleWmtRef();
+      if (wmtMeta.official_available) runWmtTranslate();
+    }
+  });
   $("wmt-german").addEventListener("change", () => {
+    clearStaleWmtRef();
     if (wmtMeta.official_available) runWmtTranslate();
   });
   $("wmt-ref").addEventListener("change", () => {
+    if (wmtMeta.official_available) runWmtTranslate();
+  });
+  $("wmt-translate-btn")?.addEventListener("click", () => {
+    clearStaleWmtRef();
     if (wmtMeta.official_available) runWmtTranslate();
   });
   $("wmt-run-btn").addEventListener("click", () => runWmtTranslate());

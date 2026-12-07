@@ -114,8 +114,13 @@
     <section class="tab-panel" id="tab-wmt14">
       <div class="toolbar-wrap">
         <div class="toolbar">
-          <select id="wmt-preset" class="toolbar-select" aria-label="German Sentence"></select>
+          <select id="wmt-preset" class="toolbar-select" aria-label="German Sentence Preset"></select>
           <button type="button" class="btn-ghost" id="wmt-opts-btn" aria-expanded="false" aria-controls="wmt-opts-panel">Settings</button>
+        </div>
+        <div class="wmt-input-bar">
+          <span class="wmt-input-tag" aria-hidden="true">DE</span>
+          <input id="wmt-german" type="text" class="wmt-input" placeholder="Type or paste any German sentence and press Enter to translate live..." aria-label="German sentence to translate" />
+          <button type="button" class="btn-primary" id="wmt-translate-btn">Translate</button>
         </div>
         <div class="adv-panel" id="wmt-opts-panel" hidden>
           <div class="controls-row compact-row">
@@ -130,10 +135,6 @@
             <label class="chk"><input type="checkbox" id="wmt-soft" checked /> Soft decisions (official NCM)</label>
             <label class="chk"><input type="checkbox" id="wmt-probe" checked /> Compare 1-NN vs. 4-Atom OMP</label>
             <button class="btn-primary" id="wmt-run-btn">Re-run</button>
-          </div>
-          <div class="field">
-            <label for="wmt-german">Custom German Sentence</label>
-            <textarea id="wmt-german" rows="2" class="compact-ta" placeholder="German sentence..."></textarea>
           </div>
           <div class="field">
             <label for="wmt-ref">English Reference (optional, for BLEU)</label>

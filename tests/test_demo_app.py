@@ -124,6 +124,16 @@ def test_wmt14_translate_forwards_top_p_and_soft_temperature_and_guards_empty(tm
     assert captured["soft_temperature"] == pytest.approx(0.6)
     assert captured["top_p"] == 1.0
 
+    # Case 3: OMP probe must track the model's generated translation, NOT a stale reference
+    probed_targets = []
+    wmt_rt._run_tier1_omp_probe = lambda text: probed_targets.append(text) or {"levels": []}
+    wmt_rt.translate(
+        "Ich habe Deutsch in der Schule gelernt",
+        reference="Stale preset reference from another sentence",
+        run_omp_probe=True,
+    )
+    assert probed_targets == ["decoded"]
+
 
 def test_next_concept_sample_level_raw_top_p_one_enables_top_k():
     """Verify the underlying behavior that made top_p=0.0 a bug in Tab 7."""
