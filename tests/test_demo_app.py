@@ -381,6 +381,9 @@ def test_sudoku_runtime_validation_and_degradation(tmp_path: Path):
     assert SudokuRuntime._is_valid_sudoku(s0) is True
     assert SudokuRuntime._is_valid_sudoku(p0) is False
     assert SudokuRuntime._is_valid_sudoku("1" * 81) is False
+    assert SudokuRuntime._find_conflicts(s0) == []
+    assert 0 in SudokuRuntime._find_conflicts("535" + s0[3:])
+    assert any(p.get("impossible") for p in rt.presets)
 
     with pytest.raises(ValueError, match="exactly 81 cells"):
         rt.solve("12345")

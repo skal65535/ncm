@@ -513,6 +513,27 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
 .lg-dot.sudoku-clue { background: #334155; }
 
 /* Visual 9x9 Dual-Board Sudoku Layout */
+.sudoku-intro {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #374151;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  padding: 8px 11px;
+  margin-bottom: 10px;
+}
+.sudoku-cell.is-conflict {
+  background: #fecdd3;
+  color: #9f1239;
+  font-weight: 800;
+}
+.sudoku-cell.is-overwrite {
+  background: #fef3c7;
+  color: #92400e;
+  font-weight: 800;
+  box-shadow: inset 0 0 0 1.5px #d97706;
+}
 .sudoku-dual {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

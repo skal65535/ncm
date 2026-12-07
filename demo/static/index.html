@@ -389,6 +389,9 @@
 
       <div class="ncm-race" id="sudoku-race-widget">
         <div class="ncm-race__head">
+          <div class="sudoku-intro">
+            <strong>Visual parallel token generation:</strong> Official 40M NCM solves an entire 9×9 Sudoku simultaneously in 12 coarse-to-fine passes. Because Sudoku has only 12 symbols (<code>V=16</code>) and hard per-cell spatial constraints, 4-Atom OMP cuts quantization MSE by ~68% while saving 1 pass — illustrating why SNCM's biggest pass savings appear on large-vocabulary language tasks (3–5 passes saved). Try the <strong>Impossible</strong> presets to watch how the network reacts to unsolvable grids.
+          </div>
           <div class="ncm-race__context" id="sudoku-context"></div>
         </div>
 

@@ -1858,9 +1858,22 @@ function initSudokuTab(meta) {
     sel.appendChild(opt);
   });
 
+  const syncSudokuModeBtns = () => {
+    const modeSeg = $("sudoku-mode-seg");
+    if (!modeSeg) return;
+    modeSeg.querySelectorAll("button").forEach((b) => {
+      b.classList.toggle("active", b.dataset.smode === appState.sudokuMode);
+    });
+  };
   const syncPreset = () => {
     const p = presets[Number(sel.value) || 0];
-    if (p) $("sudoku-custom").value = p.puzzle;
+    if (p) {
+      $("sudoku-custom").value = p.puzzle;
+      if (p.impossible && appState.sudokuMode !== "solver") {
+        appState.sudokuMode = "solver";
+        syncSudokuModeBtns();
+      }
+    }
   };
   sel.addEventListener("change", () => {
     syncPreset();
@@ -1875,9 +1888,7 @@ function initSudokuTab(meta) {
         const nextMode = btn.dataset.smode;
         if (nextMode === appState.sudokuMode) return;
         appState.sudokuMode = nextMode;
-        modeSeg.querySelectorAll("button").forEach((b) => {
-          b.classList.toggle("active", b.dataset.smode === appState.sudokuMode);
-        });
+        syncSudokuModeBtns();
         if (appState.sudoku.data) {
           setSudokuPlaying(false);
           renderSudokuStep(0, true);
@@ -1952,7 +1963,10 @@ function setSudokuPlaying(flag) {
   }, delay);
 }
 
-function renderSudokuBoardHtml(grid81, puzzle81, target81, prevGrid81, animate, isWaiting) {
+function renderSudokuBoardHtml(grid81, puzzle81, target81, prevGrid81, animate, isWaiting, opts = {}) {
+  const conflictSet = new Set(opts.conflictCells || []);
+  const overwriteMap = new Map((opts.clueOverwrites || []).map((o) => [o.idx, o]));
+  const showSolverViolations = Boolean(opts.showViolations);
   let cells = "";
   for (let i = 0; i < 81; i++) {
     const r = Math.floor(i / 9);
@@ -1962,17 +1976,24 @@ function renderSudokuBoardHtml(grid81, puzzle81, target81, prevGrid81, animate, 
     const hasTarget = Boolean(target81 && target81[i]);
     const isMatch = hasTarget ? ch === target81[i] : ch !== "0";
     const prevMatch = hasTarget && prevGrid81 ? prevGrid81[i] === target81[i] : false;
-    const isSolved = !isClue && hasTarget && isMatch;
-    const isUnsolved = !isClue && hasTarget && !isMatch;
+    const ow = showSolverViolations ? overwriteMap.get(i) : null;
+    const isConflict = showSolverViolations && conflictSet.has(i);
+    const isSolved = !isClue && !isConflict && hasTarget && isMatch;
+    const isUnsolved = !isClue && !isConflict && hasTarget && !isMatch;
     const justSolved = animate && !isWaiting && isSolved && !prevMatch;
-    const displayChar = isClue ? puzzle81[i] : (isMatch && ch !== "0" ? ch : "·");
+    const displayChar = ow ? ow.pred : (isClue ? puzzle81[i] : (isMatch && ch !== "0" ? ch : "·"));
+    const titleAttr = ow
+      ? ` title="Model overwrote given clue ${ow.given} → ${ow.pred}"`
+      : isConflict
+      ? ` title="Duplicate digit in row, column, or 3×3 box"`
+      : "";
     const cls = [
       "sudoku-cell",
       c === 2 || c === 5 ? "col-b" : "",
       r === 2 || r === 5 ? "row-b" : "",
       c === 8 ? "col-last" : "",
       r === 8 ? "row-last" : "",
-      isClue ? "is-clue" : "",
+      ow ? "is-overwrite" : isConflict ? "is-conflict" : isClue ? "is-clue" : "",
       !isClue && !hasTarget ? "is-blank" : "",
       isSolved ? "is-solved" : "",
       justSolved ? "is-changed" : "",
@@ -1980,7 +2001,7 @@ function renderSudokuBoardHtml(grid81, puzzle81, target81, prevGrid81, animate, 
     ]
       .filter(Boolean)
       .join(" ");
-    cells += `<div class="${cls}">${esc(displayChar)}</div>`;
+    cells += `<div class="${cls}"${titleAttr}>${esc(displayChar)}</div>`;
   }
   return `<div class="sudoku-board-wrap"><div class="sudoku-board" role="grid" aria-label="9 by 9 Sudoku grid">${cells}</div></div>`;
 }
@@ -2119,10 +2140,20 @@ function renderSudokuStep(step, animate) {
     for (let i = 0; i < K; i++) {
       segsHtml += `<button type="button" class="ncm-race__seg kind-omp ${i <= s.step ? "is-complete" : ""} ${i === s.step ? "is-current" : ""}" data-sudoku-step="${i}" title="Pass ${i + 1}/${K} (${levels[i]} pos)"></button>`;
     }
-    const solvedBadge =
-      s.step === K - 1 && data.solved_valid
-        ? `<span class="ncm-race__done-pill">✓ Solved 81/81</span>`
-        : "";
+    const ows = data.clue_overwrites || [];
+    const confs = data.conflict_cells || [];
+    const showViol = s.step === K - 1 && !data.solved_valid;
+    let solvedBadge = "";
+    if (s.step === K - 1) {
+      if (data.solved_valid) {
+        solvedBadge = `<span class="ncm-race__done-pill">✓ Solved 81/81</span>`;
+      } else {
+        const parts = [];
+        if (ows.length) parts.push(`${ows.length} clue ${ows.length === 1 ? "overwrite" : "overwrites"}`);
+        if (confs.length) parts.push(`${confs.length} conflict cells`);
+        solvedBadge = `<span class="ncm-race__done-pill" style="background:#ffe4e6;color:#be123c;">⚠ Invalid (${parts.join(" · ") || "unsolvable"})</span>`;
+      }
+    }
     $("sudoku-stage-box").innerHTML = `
       <div class="sudoku-dual">
         <div class="ncm-race__track">
@@ -2146,7 +2177,11 @@ function renderSudokuStep(step, animate) {
             </div>
           </div>
           <div class="ncm-race__meter"><div class="ncm-race__meter-fill" style="width:${((curCells / 81) * 100).toFixed(1)}%;"></div></div>
-          ${renderSudokuBoardHtml(curGrid, puzzle81, target81, prevGrid, animate, false)}
+          ${renderSudokuBoardHtml(curGrid, puzzle81, target81, prevGrid, animate, false, {
+            showViolations: showViol,
+            conflictCells: confs,
+            clueOverwrites: ows,
+          })}
         </div>
       </div>
     `;
@@ -2204,7 +2239,16 @@ async function runSudoku() {
 
     const devLabel = (data.device || "cpu").toUpperCase();
     const pr = data.omp_probe;
-    $("sudoku-context").innerHTML = `<div><strong>Sudoku (${esc(matchedPreset?.title || `Custom · ${data.n_clues} clues`)}):</strong> Official 40M NCM solves the 9×9 grid in 12 parallel passes (${data.cells_correct}/81${data.solved_valid ? " valid ✓" : ""}); 4-Atom OMP cuts frozen-codebook MSE by <strong>−${Number(pr?.mse_drop_pct ?? 0).toFixed(1)}%</strong>.</div>`;
+    const ows = data.clue_overwrites || [];
+    const confs = data.conflict_cells || [];
+    if (!data.solved_valid) {
+      const owDesc = ows.length
+        ? `overwrote ${ows.length} given ${ows.length === 1 ? "clue" : "clues"} (${ows.slice(0, 3).map((o) => `${o.given}→${o.pred}`).join(", ")})`
+        : "kept all clues";
+      $("sudoku-context").innerHTML = `<div><strong>${esc(matchedPreset?.title || `Custom · ${data.n_clues} clues`)}:</strong> Unsolvable stress test — Official 40M NCM ${owDesc} and ended with <strong>${confs.length} rule-conflict cells</strong> (highlighted in amber/red on Level 12).</div>`;
+    } else {
+      $("sudoku-context").innerHTML = `<div><strong>${esc(matchedPreset?.title || `Custom · ${data.n_clues} clues`)}:</strong> Official 40M NCM solves the 9×9 grid in 12 parallel passes (${data.cells_correct}/81 valid ✓); 4-Atom OMP cuts frozen-codebook MSE by <strong>−${Number(pr?.mse_drop_pct ?? 0).toFixed(1)}%</strong>.</div>`;
+    }
     if (pr) {
       $("sudoku-status").textContent = `40M solve ${data.elapsed_ms} ms · 1-NN encode ${pr.elapsed_1nn_ms} ms · OMP encode ${pr.elapsed_s4_ms} ms (${devLabel})`;
     } else {

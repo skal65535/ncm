@@ -3284,6 +3284,18 @@ SUDOKU_PRESETS: list[dict[str, Any]] = [
         "puzzle": "160000000070200000392560080006700043009012700007030620008047090743000060020000304",
         "solution": "165478239874293516392561487216785943439612758587934621658347192743129865921856374",
     },
+    {
+        "title": "Impossible #1 — Duplicate 5 in Row 1 (stress test)",
+        "puzzle": "535070000600195000098000060800060003400803001700020006060000280000419005000080079",
+        "solution": "",
+        "impossible": True,
+    },
+    {
+        "title": "Impossible #2 — Zero-Candidate Cell (stress test)",
+        "puzzle": "530070000600195000098000060801060003402803001704020006060000280000419005000080079",
+        "solution": "",
+        "impossible": True,
+    },
 ]
 
 
@@ -3345,6 +3357,46 @@ class SudokuRuntime:
                 if box != target:
                     return False
         return True
+
+    @staticmethod
+    def _find_conflicts(grid81: str) -> list[int]:
+        """Return cell indices participating in duplicate-digit row/col/box conflicts."""
+        bad: set[int] = set()
+        if len(grid81) != 81:
+            return []
+        for r in range(9):
+            seen: dict[str, int] = {}
+            for c in range(9):
+                idx = r * 9 + c
+                d = grid81[idx]
+                if d in "123456789":
+                    if d in seen:
+                        bad.add(idx)
+                        bad.add(seen[d])
+                    seen[d] = idx
+        for c in range(9):
+            seen = {}
+            for r in range(9):
+                idx = r * 9 + c
+                d = grid81[idx]
+                if d in "123456789":
+                    if d in seen:
+                        bad.add(idx)
+                        bad.add(seen[d])
+                    seen[d] = idx
+        for br in range(0, 9, 3):
+            for bc in range(0, 9, 3):
+                seen = {}
+                for dr in range(3):
+                    for dc in range(3):
+                        idx = (br + dr) * 9 + (bc + dc)
+                        d = grid81[idx]
+                        if d in "123456789":
+                            if d in seen:
+                                bad.add(idx)
+                                bad.add(seen[d])
+                            seen[d] = idx
+        return sorted(bad)
 
     @staticmethod
     def _ids_to_grid81(ids: list[int]) -> str:
@@ -3564,7 +3616,13 @@ class SudokuRuntime:
 
             target_ref = ref81 or final_grid
             level_cells = [sum(a == b for a, b in zip(target_ref, g)) for g in level_grids]
-            clues_ok = all(puzzle81[i] == "0" or final_grid[i] == puzzle81[i] for i in range(81))
+            clue_overwrites = [
+                {"idx": i, "given": puzzle81[i], "pred": final_grid[i]}
+                for i in range(81)
+                if puzzle81[i] != "0" and final_grid[i] != puzzle81[i]
+            ]
+            conflict_cells = self._find_conflicts(final_grid)
+            clues_ok = len(clue_overwrites) == 0
             solved_valid = self._is_valid_sudoku(final_grid) and clues_ok
             exact_match = (final_grid == ref81) if ref81 else solved_valid
 
@@ -3584,6 +3642,8 @@ class SudokuRuntime:
                 "solved_valid": solved_valid,
                 "exact_match": exact_match,
                 "cells_correct": level_cells[-1],
+                "conflict_cells": conflict_cells,
+                "clue_overwrites": clue_overwrites,
                 "soft_decisions": soft,
                 "soft_temperature": soft_temp,
                 "omp_probe": probe,
