@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections import Counter
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -31,9 +32,19 @@ from models.vqvae import VQVAE
 from tokenization.bpe_tokenizer import BPETokenizer
 
 ROOT = Path(__file__).resolve().parent.parent
+logger = logging.getLogger(__name__)
 
 # Single process-wide lock for all MPS inference & global RNG operations.
 _MPS_LOCK = threading.Lock()
+
+
+def _pick_demo_device() -> torch.device:
+    """Pick preferred compute device (mps -> cuda -> cpu), matching training scripts."""
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("cpu")
 
 
 def _pick_penalized_tokens(
@@ -147,8 +158,7 @@ except Exception:
 
 DEFAULT_SCRATCH = os.environ.get(
     "NCM_DEMO_CKPT_DIR",
-    "/private/tmp/claude-501/-Users-skal-gskal-ncm/"
-    "9b759aad-6732-4095-83fd-bfbc04f72708/scratchpad",
+    str(ROOT / "artifacts" / "demo_ckpts"),
 )
 
 CONTEXT_LEN = 128
@@ -1027,9 +1037,7 @@ class SmallCodecLabRuntime:
 
                 z_hat = z_hat + quantized
                 if level_idx + 1 < len(levels):
-                    nxt = F.interpolate(
-                        z_hat.transpose(-1, -2), size=(levels[level_idx + 1],), mode="area"
-                    ).transpose(-1, -2)
+                    nxt = vq._downsample(z_hat, levels[level_idx + 1])
                     x_so_far = torch.cat([x_so_far, nxt], dim=1)
 
                 tok_ids = s1.decoder(z_hat).argmax(-1)[0].tolist()
@@ -1144,7 +1152,7 @@ class XSumRuntime:
             and (ROOT / "config" / "eval" / "xsum.yaml").exists()
         )
         self.official_loaded = False
-        self.official_device_name = "mps" if torch.backends.mps.is_available() else "cpu"
+        self.official_device_name = str(_pick_demo_device())
         self._official_cfg: Any = None
         self._official_codec: Any = None
         self._official_model: Any = None
@@ -1296,7 +1304,7 @@ class XSumRuntime:
         t0 = time.perf_counter()
         cfg = OmegaConf.load(ROOT / "config" / "eval" / "xsum.yaml")
         cfg.tokenizer.vqvae.checkpoint_path = str(self.official_dir / "tokenizer.pt")
-        dev = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+        dev = _pick_demo_device()
         tok = VQVAETokenizer.from_config(cfg.tokenizer)
         codec = tok.vqvae.to(dev).eval()
         for p in codec.parameters():
@@ -1494,7 +1502,7 @@ class XSumRuntime:
             prefix = torch.tensor([padded], dtype=torch.long, device=dev)
 
             torch.manual_seed(int(seed))
-            temperature = float(max(0.05, min(temperature, 1.5)))
+            temperature = float(max(0.0, min(temperature, 1.5)))
             soft = bool(soft_decisions)
             _, latents = model.generate(
                 None,
@@ -1505,7 +1513,7 @@ class XSumRuntime:
                 cfg_scale=0.0,
                 cfg_null_eos=eos_id,
                 soft_decisions=soft,
-                soft_temperature=temperature if soft else 1.0,
+                soft_temperature=max(0.05, temperature) if soft else 1.0,
                 use_kv_cache=True,
                 return_latent=True,
                 return_trajectory=True,
@@ -2210,7 +2218,7 @@ class LargeTSRuntime:
         self.omp_showcase_dir = omp_showcase_dir if omp_showcase_dir is not None else (ts_dir.parent / "ts_omp_showcase")
         self.available = False
         self.device: torch.device | None = None
-        self.device_name = "mps" if torch.backends.mps.is_available() else "cpu"
+        self.device_name = str(_pick_demo_device())
         self.bpe_tok = None
         self.variants: dict[str, dict[str, Any]] = {}
         self.active_specs: list[dict[str, Any]] = []
@@ -2324,7 +2332,7 @@ class LargeTSRuntime:
             }
             self.omp_showcase_available = True
         except Exception:
-            pass
+            logger.warning("Failed to load TS OMP showcase checkpoints from %s", self.omp_showcase_dir, exc_info=True)
 
     def _sync_variants_locked(self) -> None:
         self._sync_omp_showcase_locked()
@@ -2367,7 +2375,7 @@ class LargeTSRuntime:
                                 "codebook_vs": codebook_vs,
                             }
                         except Exception:
-                            pass
+                            logger.warning("Failed to load LargeTS variant %s from %s", vid, self.ts_dir, exc_info=True)
                 self._refresh_benchmark_entry(vid)
 
         self.active_specs = [spec for spec in TS_LARGE_VARIANT_SPECS if spec["id"] in self.variants]
@@ -2738,7 +2746,7 @@ class WMT14Runtime:
         self.data_dir = wmt14_data_dir
         self.official_available = False
         self.official_loaded = False
-        self.official_device_name = "mps" if torch.backends.mps.is_available() else "cpu"
+        self.official_device_name = str(_pick_demo_device())
         self._official_codec = None
         self._official_model = None
         self._official_pre = None
@@ -2938,6 +2946,7 @@ class WMT14Runtime:
                 })
             return out
         except Exception:
+            logger.warning("Failed to parse WMT14 Tier-1 probe summary %s", p, exc_info=True)
             return []
 
     def _ensure_official_loaded(self) -> float:
@@ -2948,7 +2957,7 @@ class WMT14Runtime:
         t0 = time.perf_counter()
         cfg = OmegaConf.load(ROOT / "config" / "eval" / "wmt14.yaml")
         cfg.tokenizer.vqvae.checkpoint_path = str(self.art_dir / "tokenizer.pt")
-        dev = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+        dev = _pick_demo_device()
         tok = VQVAETokenizer.from_config(cfg.tokenizer)
         codec = tok.vqvae.to(dev).eval()
         for p in codec.parameters():
@@ -3155,11 +3164,11 @@ class WMT14Runtime:
             prefix = torch.tensor([padded], dtype=torch.long, device=dev)
 
             torch.manual_seed(int(seed))
-            temperature = float(max(0.05, min(temperature, 1.5)))
-            top_k = int(max(1, min(top_k, 100)))
+            temperature = float(max(0.0, min(temperature, 1.5)))
+            top_k = int(max(0, min(top_k, 100)))
             soft = bool(soft_decisions)
-            # top_p=1.0 disables nucleus pruning so top_k>1 actually samples in hard mode;
-            # soft_temperature=temperature lets the Temperature slider steer soft decisions.
+            # top_p=1.0 disables nucleus pruning so top_k>1 actually samples in hard mode
+            # (and top_k=0 performs unrestricted sampling); soft_temperature stays >=0.05.
             _, latents = model.generate(
                 None,
                 prefix,
@@ -3169,7 +3178,7 @@ class WMT14Runtime:
                 cfg_scale=0.0,
                 cfg_null_eos=eos_id,
                 soft_decisions=soft,
-                soft_temperature=temperature if soft else 1.0,
+                soft_temperature=max(0.05, temperature) if soft else 1.0,
                 use_kv_cache=True,
                 return_latent=True,
                 return_trajectory=True,
@@ -3311,7 +3320,7 @@ class SudokuRuntime:
             and (ROOT / "config" / "eval" / "sudoku-hard.yaml").exists()
         )
         self.loaded = False
-        self.device_name = "mps" if torch.backends.mps.is_available() else "cpu"
+        self.device_name = str(_pick_demo_device())
         self.presets = list(SUDOKU_PRESETS)
         self._cfg: Any = None
         self._codec: Any = None
@@ -3417,7 +3426,7 @@ class SudokuRuntime:
         t0 = time.perf_counter()
         cfg = OmegaConf.load(ROOT / "config" / "eval" / "sudoku-hard.yaml")
         cfg.tokenizer.vqvae.checkpoint_path = str(self.art_dir / "tokenizer.pt")
-        dev = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+        dev = _pick_demo_device()
         tok = VQVAETokenizer.from_config(cfg.tokenizer)
         codec = tok.vqvae.to(dev).eval()
         for p in codec.parameters():

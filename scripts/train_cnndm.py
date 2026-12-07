@@ -679,7 +679,7 @@ def main():
     p1.add_argument("--eval-every", type=int, default=1000)
     p1.add_argument("--tag", type=str, default="")
     p1.add_argument("--restart-threshold", type=float, default=0.0)
-    p1.add_argument("--clean-ste", action="store_true", default=True)
+    p1.add_argument("--clean-ste", action=argparse.BooleanOptionalAction, default=True)
 
     p2 = sub.add_parser("stage2")
     p2.add_argument("--variant", choices=["baseline", "hybrid_signed"], required=True)

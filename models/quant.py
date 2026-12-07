@@ -641,8 +641,17 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
         return self.fine_drop_prob_start + t * (self.fine_drop_prob - self.fine_drop_prob_start)
 
     @torch.no_grad()
-    def _restart_dead_codes(self, flat_input, ema_cs, ema_w, emb_i, threshold=None):
-        threshold = self.restart_threshold if threshold is None else threshold
+    def _restart_dead_codes(self, flat_input, ema_cs, ema_w, emb_i, threshold=None, level_idx=None):
+        if threshold is None:
+            if self.restart_threshold_per_level is not None:
+                if level_idx is None:
+                    raise ValueError(
+                        "_restart_dead_codes requires explicit threshold or level_idx when "
+                        "restart_threshold_per_level is configured"
+                    )
+                threshold = self._get_restart_threshold_level(level_idx)
+            else:
+                threshold = self.restart_threshold
         dead = ema_cs < threshold
         grace = max(1.0, 2.0 * threshold)
         revive_dead_codes_(dead, flat_input, emb_i.weight.data, ema_cs, grace, scale_buffer=ema_w)

@@ -34,17 +34,26 @@ def enable_resize_matmuls(vq):
         basis = torch.eye(nin, dtype=torch.float32)[None]
         return F.interpolate(basis, size=nout, mode=mode)[0].T.contiguous().to(device)
 
-    up = {i: matrix(int(n), length, 'linear')
-          for i, n in enumerate(vq.levels[:-1]) if i > 0}
-    down = {i: matrix(length, int(n), 'area')
-            for i, n in enumerate(vq.levels) if i > 0}
+    up_names = {}
+    for i, n in enumerate(vq.levels[:-1]):
+        if i > 0:
+            name = f"_fast_resize_up_{i}"
+            vq.register_buffer(name, matrix(int(n), length, 'linear'), persistent=False)
+            up_names[i] = name
+    down_names = {}
+    for i, n in enumerate(vq.levels):
+        if i > 0:
+            name = f"_fast_resize_down_{i}"
+            vq.register_buffer(name, matrix(length, int(n), 'area'), persistent=False)
+            down_names[i] = name
 
     def up_to_full(q, level, target_length):
         # Preserve the learned first-level upsampler and its normalization.
-        if level == 0 or level not in up or target_length != length:
+        if level == 0 or level not in up_names or target_length != length:
             return original_up(q, level, target_length)
+        up_mat = getattr(vq, up_names[level])
         with torch.autocast(device_type=q.device.type, enabled=False):
-            resized = up[level].to(q.dtype) @ q
+            resized = up_mat.to(device=q.device, dtype=q.dtype) @ q
         if vq.learned_all_sampling:
             # Replace only interpolation, preserving the learned refinement.
             channels = resized.transpose(-1, -2)
@@ -58,13 +67,15 @@ def enable_resize_matmuls(vq):
             if level == 0:
                 cond = vq._align_cond(z, level, int(vq.levels[level]))
             else:
+                down_cur = getattr(vq, down_names[level])
                 with torch.autocast(device_type=z.device.type, enabled=False):
-                    cond = down[level].to(z.dtype) @ z
+                    cond = down_cur.to(device=z.device, dtype=z.dtype) @ z
             q = vq._itad_inverse(q, cond, level)
         z.add_(vq._apply_quant_resi(vq._up_to_full(q, level, length), level))
         # Preserve the interpolation input dtype even under BF16 autocast.
+        down_next = getattr(vq, down_names[level + 1])
         with torch.autocast(device_type=z.device.type, enabled=False):
-            return z, down[level + 1].to(z.dtype) @ z
+            return z, down_next.to(device=z.device, dtype=z.dtype) @ z
 
     vq._up_to_full = up_to_full
     vq.get_next_autoregressive_input = next_input

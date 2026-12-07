@@ -78,10 +78,15 @@ function clearTabController(key, seq) {
 
 const $ = (id) => document.getElementById(id);
 
-function parseSeed(elId, fallback) {
+function parseNumber(elId, fallback) {
   const raw = $(elId)?.value;
   if (raw === undefined || raw === null || String(raw).trim() === "") return fallback;
   const n = Number(raw);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function parseSeed(elId, fallback) {
+  const n = parseNumber(elId, fallback);
   return Number.isFinite(n) ? Math.trunc(n) : fallback;
 }
 
@@ -157,14 +162,25 @@ function syncWmtSoftControls() {
   else topk.title = "Hard top-k sampling (top_p=1.0)";
 }
 
+async function fetchMetaJson(url, fallback) {
+  try {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } catch (err) {
+    console.error(`Failed to load ${url}:`, err);
+    return fallback;
+  }
+}
+
 async function init() {
   setupTabs();
   const [xsumMeta, demoMeta, tslMeta, wmtMeta, sudokuMeta] = await Promise.all([
-    fetch("/api/xsum/meta").then((r) => r.json()),
-    fetch("/api/meta").then((r) => r.json()),
-    fetch("/api/ts_large/meta").then((r) => r.json()),
-    fetch("/api/wmt14/meta").then((r) => r.json()),
-    fetch("/api/sudoku/meta").then((r) => r.json()),
+    fetchMetaJson("/api/xsum/meta", { available: false, official_available: false, presets: [], variants: [] }),
+    fetchMetaJson("/api/meta", { available: false, presets: [], variants: [] }),
+    fetchMetaJson("/api/ts_large/meta", { available: false, official_available: false, seed_presets: [], variants: [] }),
+    fetchMetaJson("/api/wmt14/meta", { available: false, official_available: false, presets: [] }),
+    fetchMetaJson("/api/sudoku/meta", { available: false, presets: [] }),
   ]);
   appState.xsumMeta = xsumMeta;
   appState.demoMeta = demoMeta;
@@ -328,7 +344,7 @@ async function runXSum() {
 
   try {
     if (mode === "official") {
-      const temp = Number($("xsum-official-temp")?.value) || 1.0;
+      const temp = parseNumber("xsum-official-temp", 1.0);
       const soft = $("xsum-official-soft") ? $("xsum-official-soft").checked : true;
       const runProbe = $("xsum-official-probe") ? $("xsum-official-probe").checked : true;
       const res = await fetch("/api/xsum/official", {
@@ -1443,8 +1459,8 @@ async function runWmtTranslate() {
       body: JSON.stringify({
         german: de,
         reference: ref,
-        temperature: Number($("wmt-temp").value) || 1.0,
-        top_k: Number($("wmt-topk").value) || 1,
+        temperature: parseNumber("wmt-temp", 1.0),
+        top_k: Math.trunc(parseNumber("wmt-topk", 1)),
         soft_decisions: $("wmt-soft").checked,
         run_omp_probe: $("wmt-probe").checked,
         seed: 42,
@@ -2271,4 +2287,6 @@ async function runSudoku() {
   }
 }
 
-window.addEventListener("DOMContentLoaded", init);
+window.addEventListener("DOMContentLoaded", () => {
+  init().catch((err) => console.error("Demo initialization failed:", err));
+});

@@ -94,10 +94,20 @@ class VQVAE(nn.Module):
         x = self.decoder(z_q)
         return x, vq_loss, per_level_codebook_util, global_codebook_util, ppl
 
+    def _require_vq_method(self, method_name: str):
+        method = getattr(self.vq, method_name, None)
+        if method is None:
+            raise NotImplementedError(
+                f"{type(self.vq).__name__} does not implement {method_name}(); "
+                "use the sparse/hybrid Stage-2 interface instead of single-code index lookup."
+            )
+        return method
+
     @torch.no_grad()
     def encode(self, x):
+        z_to_idx = self._require_vq_method("z_to_idx")
         z = self._encode_pre_quant(x)
-        idx = self.vq.z_to_idx(z)
+        idx = z_to_idx(z)
         return idx
 
     @torch.no_grad()
@@ -106,7 +116,8 @@ class VQVAE(nn.Module):
     
     @torch.no_grad()
     def decode(self, idx):
-        z_q = self.vq.idx_to_z_q(idx)
+        idx_to_z_q = self._require_vq_method("idx_to_z_q")
+        z_q = idx_to_z_q(idx)
         x = self.decoder(z_q)
         return x
     
@@ -119,15 +130,17 @@ class VQVAE(nn.Module):
     
     @torch.no_grad()
     def get_ncm_inputs(self, pre_tokenized_ids: torch.Tensor):
+        idx_to_ncm_input = self._require_vq_method("idx_to_ncm_input")
         idx = self.encode(pre_tokenized_ids)
-        x =  self.vq.idx_to_ncm_input(idx)
+        x = idx_to_ncm_input(idx)
         return x, idx[:, self.vq.levels[0]:]
     
     @torch.no_grad()
     def reconstruct_multiscales(self, idx_pre_tokenized: torch.Tensor):
+        z_to_idx = self._require_vq_method("z_to_idx")
         B, _ = idx_pre_tokenized.shape
         z = self._encode_pre_quant(idx_pre_tokenized)
-        _, multiscale_zqs = self.vq.z_to_idx(z, return_zlevels=True)
+        _, multiscale_zqs = z_to_idx(z, return_zlevels=True)
         reconstructions = []
         for z_q in multiscale_zqs:
             logits = self.decoder(z_q)
