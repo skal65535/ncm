@@ -68,6 +68,18 @@ function clearTabController(key, seq) {
 
 const $ = (id) => document.getElementById(id);
 
+function parseSeed(elId, fallback) {
+  const raw = $(elId)?.value;
+  if (raw === undefined || raw === null || String(raw).trim() === "") return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) ? Math.trunc(n) : fallback;
+}
+
+function isTabActive(panelId) {
+  const el = $(panelId);
+  return !el || el.classList.contains("active");
+}
+
 function esc(s) {
   return String(s ?? "")
     .replace(/&/g, "&amp;")
@@ -259,7 +271,7 @@ async function runXSum() {
   const mode = appState.xsumMode;
   const article = $("xsum-article").value;
   const reference = $("xsum-ref").value;
-  const seed = Number($("xsum-seed").value) || 42;
+  const seed = parseSeed("xsum-seed", 42);
   const decodeMode = appState.xsumDecodeMode;
 
   const trimmedArticle = article.trim();
@@ -274,6 +286,7 @@ async function runXSum() {
       ? `<div class="ncm-race__muted" style="font-size:13px;padding:8px 0;">Running Official 149M NCM summarizer + 4-Atom OMP probe (first run loads weights)…</div>`
       : `<div class="ncm-race__muted" style="font-size:13px;padding:8px 0;">Running live 12L end-to-end BBC summarization race…</div>`;
   $("race-track-omp").innerHTML = "";
+  $("race-track-omp").hidden = true;
   $("race-variants").innerHTML = "";
   $("race-play").disabled = true;
   $("race-prev").disabled = true;
@@ -442,7 +455,7 @@ function updateOfficialXSumWidget(data, article, reference) {
     renderRaceStep(r.maxSteps - 1, false);
   } else {
     renderRaceStep(0, true);
-    setRacePlaying(true);
+    if (isTabActive("tab-xsum")) setRacePlaying(true);
   }
 }
 
@@ -491,7 +504,7 @@ function updateRaceWidget(variants, article, reference) {
     renderRaceStep(r.maxSteps - 1, false);
   } else {
     renderRaceStep(0, true);
-    setRacePlaying(true);
+    if (isTabActive("tab-xsum")) setRacePlaying(true);
   }
 }
 
@@ -1405,7 +1418,7 @@ async function runWmtTranslate() {
       renderWmtStep(wmtEffectiveMaxSteps(data) - 1, false);
     } else {
       renderWmtStep(0, true);
-      setWmtPlaying(true);
+      if (isTabActive("tab-wmt14")) setWmtPlaying(true);
     }
   } catch (err) {
     if (err?.name === "AbortError" || !isCurrentTabRequest("wmt", seq)) return;
@@ -1736,7 +1749,7 @@ async function runTsLarge() {
   if (!appState.tslMeta?.available) return;
   setTslPlaying(false);
   const { signal, seq } = beginTabRequest("tsl");
-  const seed = Number($("tsl-seed").value) || 42;
+  const seed = parseSeed("tsl-seed", 7);
   const temp = Number($("tsl-temp").value) || 0.85;
   $("tsl-controls").hidden = true;
   $("tsl-probe-box").hidden = true;
@@ -1772,7 +1785,7 @@ async function runTsLarge() {
       renderTslStep(tslEffectiveMaxSteps(data) - 1, false);
     } else {
       renderTslStep(0, true);
-      setTslPlaying(true);
+      if (isTabActive("tab-tsl")) setTslPlaying(true);
     }
   } catch (err) {
     if (err?.name === "AbortError" || !isCurrentTabRequest("tsl", seq)) return;

@@ -181,6 +181,8 @@ async function runXray() {
     $("ref-text").textContent = reference || "(custom article — no reference)";
 
     const { temperature, tail_temperature } = getDecodeParams();
+    const rawSeed = $("seed-input").value;
+    const parsedSeed = rawSeed !== "" && Number.isFinite(Number(rawSeed)) ? Math.trunc(Number(rawSeed)) : 42;
     const payload = {
       article,
       reference,
@@ -188,7 +190,7 @@ async function runXray() {
       temperature,
       tail_temperature,
       top_p: 0.9,
-      seed: Number($("seed-input").value) || 42,
+      seed: parsedSeed,
     };
 
     const res = await fetch("/api/xsum/xray", {
