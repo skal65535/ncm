@@ -1953,24 +1953,30 @@ function renderSudokuBoardHtml(grid81, puzzle81, target81, prevGrid81, animate, 
     const r = Math.floor(i / 9);
     const c = i % 9;
     const ch = grid81[i] || "0";
-    const isClue = puzzle81 && puzzle81[i] && puzzle81[i] !== "0";
+    const isClue = Boolean(puzzle81 && puzzle81[i] && puzzle81[i] !== "0");
     const isBlank = ch === "0";
-    const isWrong = !isBlank && target81 && target81[i] && ch !== target81[i];
-    const changed = animate && !isWaiting && !isClue && !isWrong && prevGrid81 && prevGrid81[i] !== ch && !isBlank;
+    const hasTarget = Boolean(target81 && target81[i]);
+    const isMatch = hasTarget ? ch === target81[i] : !isBlank;
+    const prevMatch = hasTarget && prevGrid81 ? prevGrid81[i] === target81[i] : false;
+    const isSolved = hasTarget && isMatch && !isClue;
+    const isUnsolved = hasTarget && !isMatch;
+    const justSolved = animate && !isWaiting && isSolved && !prevMatch;
+    const showDigit = hasTarget ? isMatch : !isBlank;
     const cls = [
       "sudoku-cell",
       c === 2 || c === 5 ? "col-b" : "",
       r === 2 || r === 5 ? "row-b" : "",
       c === 8 ? "col-last" : "",
       r === 8 ? "row-last" : "",
-      isClue ? "is-clue" : "",
-      isBlank ? "is-blank" : "",
-      isWrong ? "is-wrong" : "",
-      changed ? "is-changed" : "",
+      isClue && isMatch ? "is-clue" : "",
+      !hasTarget && isBlank ? "is-blank" : "",
+      isSolved ? "is-solved" : "",
+      justSolved ? "is-changed" : "",
+      isUnsolved ? "is-unsolved" : "",
     ]
       .filter(Boolean)
       .join(" ");
-    cells += `<div class="${cls}">${isBlank ? "·" : esc(ch)}</div>`;
+    cells += `<div class="${cls}">${showDigit ? esc(ch) : "·"}</div>`;
   }
   return `<div class="sudoku-board-wrap"><div class="sudoku-board" role="grid" aria-label="9 by 9 Sudoku grid">${cells}</div></div>`;
 }

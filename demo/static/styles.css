@@ -556,15 +556,21 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
   font-weight: 800;
 }
 .sudoku-cell.is-blank {
+  background: #ffffff;
   color: #cbd5e1;
 }
-.sudoku-cell.is-changed {
-  background: #d1fae5;
-  color: #047857;
+.sudoku-cell.is-solved {
+  background: #dcfce7;
+  color: #065f46;
+  font-weight: 700;
 }
-.sudoku-cell.is-wrong {
-  background: #ffe4e6;
-  color: #be123c;
+.sudoku-cell.is-changed {
+  background: #6ee7b7;
+  color: #022c22;
+}
+.sudoku-cell.is-unsolved {
+  background: #fff1f2;
+  color: #fda4af;
 }
 @media (max-width: 780px) {
   .sudoku-dual { grid-template-columns: 1fr; }
