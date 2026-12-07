@@ -1162,10 +1162,6 @@ function initWmtTab(wmtMeta) {
       if (wmtMeta.official_available) runWmtTranslate();
     }
   });
-  $("wmt-german").addEventListener("change", () => {
-    clearStaleWmtRef();
-    if (wmtMeta.official_available) runWmtTranslate();
-  });
   $("wmt-ref").addEventListener("change", () => {
     if (wmtMeta.official_available) runWmtTranslate();
   });
@@ -1890,12 +1886,18 @@ function initSudokuTab(meta) {
     });
   }
 
-  ["sudoku-soft-temp", "sudoku-soft", "sudoku-custom"].forEach((id) => {
+  ["sudoku-soft-temp", "sudoku-soft"].forEach((id) => {
     const el = $(id);
     if (el) {
       el.addEventListener("change", () => {
         if (meta.available) runSudoku();
       });
+    }
+  });
+  $("sudoku-custom")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (meta.available) runSudoku();
     }
   });
   $("sudoku-run-btn").addEventListener("click", () => runSudoku());
