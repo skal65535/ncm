@@ -385,6 +385,39 @@ def test_sudoku_runtime_validation_and_degradation(tmp_path: Path):
     with pytest.raises(ValueError, match="exactly 81 cells"):
         rt.solve("12345")
 
+    # Verify Level 0 stays 1-NN anchored (preventing OOD <BOS> collapse on Hard #909)
+    from omegaconf import OmegaConf
+    from models.quant import MultiscaleResidualVectorQuantizer
+
+    vq = MultiscaleResidualVectorQuantizer(
+        vqvae_vocab_size=[16, 16],
+        embed_dim=8,
+        levels=OmegaConf.create({"use_manual_levels": True, "manual_levels": [1, 89]}),
+    ).eval()
+
+    class _StubSudokuCodec:
+        def __init__(self, vq_mod):
+            self.vq = vq_mod
+
+        def encode_z(self, x_ids):
+            torch.manual_seed(0)
+            return torch.randn(1, 89, 8) * 10.0
+
+        def decoder(self, z):
+            return torch.zeros(1, 89, 12)
+
+    class _StubSudokuPre:
+        def encode(self, text):
+            return [1] * 89
+
+    rt._codec = _StubSudokuCodec(vq)
+    rt._pre = _StubSudokuPre()
+    rt._device = torch.device("cpu")
+    probe = rt._run_omp_probe(s0)
+    assert len(probe["levels"]) == 2
+    assert probe["levels"][0]["rel_mse_s4"] == probe["levels"][0]["rel_mse_1nn"]
+    assert probe["levels"][1]["rel_mse_s4"] < probe["levels"][1]["rel_mse_1nn"]
+
 
 
 

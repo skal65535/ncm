@@ -3445,7 +3445,13 @@ class SudokuRuntime:
             flat_s4 = vq._down_for_quant(z_rest_s4, i, level) if i != num_levels - 1 else z_rest_s4
             cond_s4 = vq._align_cond(z_hat_s4, i, level)
             flat_s4_itad = vq._itad_forward(flat_s4, cond_s4, i)
-            u_hat_s4_casc, _, _ = self._omp_cache[(i, 4)](flat_s4_itad)
+            if i == 0:
+                # Keep the coarse 1-position global anchor as 1-NN (hybrid SNCM) so
+                # antipodal OMP weights on the large-norm L0 embedding never push z_hat OOD.
+                idx_s4_l0 = torch.argmin(vq._distances(flat_s4_itad.reshape(-1, C), emb_w, i), dim=1)
+                u_hat_s4_casc = emb_w[idx_s4_l0].view(1, level, C)
+            else:
+                u_hat_s4_casc, _, _ = self._omp_cache[(i, 4)](flat_s4_itad)
             q_s4_blc = vq._itad_inverse(u_hat_s4_casc, cond_s4, i)
             quant_s4 = vq._up_to_full(q_s4_blc, i, L) if i != num_levels - 1 else q_s4_blc
             quant_s4 = vq._apply_quant_resi(quant_s4, i)
@@ -3457,8 +3463,11 @@ class SudokuRuntime:
 
             u_norm_sq = (u_flat ** 2).mean().clamp(min=1e-12)
             rel_1nn = float(((u_flat - q_1nn) ** 2).mean() / u_norm_sq)
-            u_hat_s4_shared, _, _ = self._omp_cache[(i, 4)](flat_in_itad)
-            rel_s4 = float(((u_flat - u_hat_s4_shared.reshape(-1, C)) ** 2).mean() / u_norm_sq)
+            if i == 0:
+                rel_s4 = rel_1nn
+            else:
+                u_hat_s4_shared, _, _ = self._omp_cache[(i, 4)](flat_in_itad)
+                rel_s4 = float(((u_flat - u_hat_s4_shared.reshape(-1, C)) ** 2).mean() / u_norm_sq)
 
             pred_1nn = self._ids_to_grid81(codec.decoder(z_hat_1nn).argmax(-1)[0].tolist())
             pred_s4 = self._ids_to_grid81(codec.decoder(z_hat_s4).argmax(-1)[0].tolist())
