@@ -464,8 +464,9 @@ def evaluate_wmt14_stage2(
     tf_correct, tf_total = 0, 0
     tf_rel_mse = []
     for start in range(0, n_tf, batch_size):
-        src = eval_src[start:start + batch_size].long().to(device)
-        tgt = eval_tgt[start:start + batch_size].long().to(device)
+        end = min(start + batch_size, n_tf)
+        src = eval_src[start:end].long().to(device)
+        tgt = eval_tgt[start:end].long().to(device)
         z = frozen_s1.encode_z(tgt)
         targets = vq_encode_targets(frozen_s1.vq, z)
         ncm_in = vq_targets_to_ncm_input(frozen_s1.vq, targets)
@@ -494,10 +495,10 @@ def evaluate_wmt14_stage2(
         tf_rel_mse.append(((z_hat_pred - z).pow(2).mean() / z.pow(2).mean().clamp_min(1e-8)).item())
 
     preds = []
-    n_run = min(n_eval, eval_src.shape[0])
+    n_run = min(n_eval, eval_src.shape[0], len(eval_refs))
     t0 = time.time()
     for start in range(0, n_run, batch_size):
-        src = eval_src[start:start + batch_size]
+        src = eval_src[start:min(start + batch_size, n_run)]
         gen_ids = generate_translations_batch(
             gen, frozen_s1, qwen, src, qwen_pad_id, qwen_eos_id, device, dicts_norm,
             temperature=temperature, seed=42 + start, coherence_thresh=coherence_thresh,
