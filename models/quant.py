@@ -1286,6 +1286,11 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
         clean_ste=False,
         pursuit="cholesky_omp",
         aux=None,
+        learned_l1_sampling=False,
+        learned_l1_cascade=False,
+        learned_l1_cascade_base=4,
+        learned_l1_cascade_norm=False,
+        learned_l1_cascade_norm_final=False,
     ):
         super().__init__()
         self.embed_dim = embed_dim
@@ -1293,6 +1298,11 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
         self.sparsity = int(sparsity)
         self.ema_scale_by_world_size = bool(ema_scale_by_world_size)
         self.clean_ste = bool(clean_ste)
+        self.learned_l1_sampling = bool(learned_l1_sampling)
+        self.learned_l1_cascade = bool(learned_l1_cascade)
+        self.learned_l1_cascade_base = int(learned_l1_cascade_base)
+        self.learned_l1_cascade_norm = bool(learned_l1_cascade_norm)
+        self.learned_l1_cascade_norm_final = bool(learned_l1_cascade_norm_final)
         # Fine-level dropout (mirrors MultiscaleResidualVectorQuantizer): hand the decoder a
         # z_hat truncated at a random level >= min_keep during training so coarse EMA levels
         # stay active instead of offloading reconstruction onto the final OMP levels.
@@ -1359,6 +1369,37 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
         self.quant_resi_enabled = self.quant_resi is not None
         self._qr_num_levels = len(self.levels)
 
+        if self.learned_l1_sampling:
+            L = self.levels[-1]
+            ell_1 = self.levels[0]
+            stride = L // ell_1
+            assert L % ell_1 == 0 and stride * ell_1 == L, \
+                f"learned_l1_sampling requires L={L} divisible by ell_1={ell_1}"
+            if self.learned_l1_cascade:
+                b = self.learned_l1_cascade_base
+                nrm = self.learned_l1_cascade_norm
+                self.learned_down_l1 = _make_cascaded_down_l1(
+                    embed_dim, stride, base=b, inter_norm=nrm,
+                    final_norm=self.learned_l1_cascade_norm_final,
+                )
+                self.learned_up_l1 = _make_cascaded_up_l1(embed_dim, stride, base=b, inter_norm=nrm)
+            else:
+                self.learned_down_l1 = _make_learned_down_l1(embed_dim, stride=stride)
+                self.learned_up_l1 = _make_learned_up_l1(embed_dim, stride=stride)
+        else:
+            self.learned_down_l1 = None
+            self.learned_up_l1 = None
+
+    def _down_for_quant(self, z_BLC, level_idx, target_len):
+        if level_idx == 0 and self.learned_l1_sampling:
+            return self.learned_down_l1(z_BLC.transpose(-1, -2)).transpose(-1, -2).contiguous()
+        return self._downsample(z_BLC, target_len)
+
+    def _up_to_full(self, q_BLC, level_idx, target_len):
+        if level_idx == 0 and self.learned_l1_sampling:
+            return self.learned_up_l1(q_BLC.transpose(-1, -2)).transpose(-1, -2).contiguous()
+        return self._upsample(q_BLC, target_len)
+
     def _quantize_level(self, i, flat_input_BLC):
         """Dispatches to this level's unit; returns (quantized_BLC, hit_indices, alpha) where
         hit_indices is the flat set of atom ids this level actually selected (one id per
@@ -1403,13 +1444,15 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
         vq_loss = 0
 
         for i, level in enumerate(self.levels):
-            flat_input_BLC = self._downsample(z_rest, level) if i != num_levels - 1 else z_rest
+            flat_input_BLC = self._down_for_quant(z_rest, i, level) if i != num_levels - 1 else z_rest
             quantized, hit_idx, _ = self._quantize_level(i, flat_input_BLC)
+            if i == 0 and self.learned_l1_sampling and self.kinds[0] == "ema":
+                quantized = flat_input_BLC + (quantized - flat_input_BLC).detach()
 
             with torch.no_grad():
                 getattr(self, f'codebook_hit_{i}')[hit_idx.reshape(-1)] = 1
 
-            quantized = self._upsample(quantized, L) if i != num_levels - 1 else quantized
+            quantized = self._up_to_full(quantized, i, L) if i != num_levels - 1 else quantized
             quantized = self._apply_quant_resi(quantized, i)
 
             z_hat = z_hat + quantized
@@ -1455,7 +1498,7 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
         outputs = []
 
         for i, level in enumerate(self.levels):
-            flat_input_BLC = self._downsample(z_rest, level) if i != num_levels - 1 else z_rest
+            flat_input_BLC = self._down_for_quant(z_rest, i, level) if i != num_levels - 1 else z_rest
             unit = self.units[i]
             if self.kinds[i] == "ema":
                 q_BLC, idx = unit(flat_input_BLC, training=False)
@@ -1464,7 +1507,7 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
                 q_BLC, support, alpha = unit(flat_input_BLC)
                 outputs.append((support, alpha))
 
-            quantized = self._upsample(q_BLC, z.shape[1]) if i != num_levels - 1 else q_BLC
+            quantized = self._up_to_full(q_BLC, i, z.shape[1]) if i != num_levels - 1 else q_BLC
             quantized = self._apply_quant_resi(quantized, i)
             z_hat = z_hat + quantized
             z_rest = z_rest - quantized
@@ -1489,7 +1532,7 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
                 support, alpha = mixed[i]
                 D = F.normalize(unit.dictionary, p=2, dim=-1)
                 q_BLC = (alpha.unsqueeze(-1) * D[support]).sum(dim=2)
-            quantized = self._upsample(q_BLC, L) if i != num_levels - 1 else q_BLC
+            quantized = self._up_to_full(q_BLC, i, L) if i != num_levels - 1 else q_BLC
             quantized = self._apply_quant_resi(quantized, i)
             z_hat = z_hat + quantized
 
@@ -1516,7 +1559,7 @@ class HybridMultiscaleQuantizer(VectorQuantizerBaseClass):
                 support, alpha = mixed[i]
                 D = F.normalize(unit.dictionary, p=2, dim=-1)
                 q_BLC = (alpha.unsqueeze(-1) * D[support]).sum(dim=2)
-            quantized = self._upsample(q_BLC, L)
+            quantized = self._up_to_full(q_BLC, i, L)
             quantized = self._apply_quant_resi(quantized, i)
             z_hat = z_hat + quantized
             next_concepts.append(self._downsample(z_hat, self.levels[i + 1]))
