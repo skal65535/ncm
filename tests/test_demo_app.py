@@ -422,5 +422,93 @@ def test_sudoku_runtime_validation_and_degradation(tmp_path: Path):
     assert probe["levels"][1]["rel_mse_s4"] < probe["levels"][1]["rel_mse_1nn"]
 
 
+def test_wmt14_fren_v2_runtime_and_http_route(tmp_path: Path, monkeypatch):
+    empty = tmp_path / "missing"
+    wmt_rt = WMT14Runtime(empty, empty, empty, fren_v2_dir=empty)
+    assert wmt_rt.fren_v2_available is False
+    meta = wmt_rt.metadata()
+    assert meta["fren_v2_available"] is False
+    assert len(meta["fren_v2_presets"]) >= 10
+    assert meta["fren_v2_summary"]["bleu_hard_l0_soft_all"] == pytest.approx(17.37)
+
+    with pytest.raises(ValueError, match="must not be empty"):
+        wmt_rt.translate_fren_v2("   ")
+    with pytest.raises(ValueError, match="Unsupported decode_mode"):
+        wmt_rt.translate_fren_v2("Bonjour", decode_mode="invalid_mode")
+
+    import demo.runtimes as rt_mod
+
+    captured = {}
+
+    def _fake_generate(gen, s1, prefix, pad_id, dev, dicts, **kwargs):
+        captured.update(kwargs)
+        traj = [torch.tensor([[2, 3, 1, 0]]), torch.tensor([[2, 3, 4, 1]])]
+        return traj[-1], traj
+
+    class _FakeTok:
+        def __call__(self, text, **kwargs):
+            return {"input_ids": [10, 11, 12]}
+
+        def decode(self, ids, skip_special_tokens=True):
+            return "hello world" if 4 in ids else "hello"
+
+    monkeypatch.setattr(rt_mod, "generate_v2_batch", _fake_generate)
+    wmt_rt.fren_v2_available = True
+    wmt_rt.fren_v2_loaded = True
+    wmt_rt._fren_v2_tok = _FakeTok()
+    wmt_rt._fren_v2_eos_id = 1
+    wmt_rt._fren_v2_pad_id = 0
+    wmt_rt._fren_v2_device = torch.device("cpu")
+    wmt_rt._fren_v2_meta = {
+        "levels": [1, 4],
+        "level_kinds": ["ema", "omp"],
+        "sparsity": 4,
+        "coherence_thresh": 0.60,
+        "prefix_len": 8,
+        "steps": 60000,
+        "total_params": 197_280_000,
+        "non_emb_params": 139_040_000,
+    }
+
+    handler_cls = make_handler(
+        DemoRuntime(empty),
+        XSumRuntime(empty),
+        LargeTSRuntime(empty),
+        wmt_rt,
+    )
+    server = _ReusableThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/wmt14/fren/translate",
+            data=json.dumps({
+                "french": "Bonjour le monde",
+                "reference": "hello world",
+                "decode_mode": "hard_l0_soft_all",
+                "cfg_scale": 0.5,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req) as resp:
+            assert resp.status == 200
+            out = json.loads(resp.read().decode("utf-8"))
+        assert out["translation"] == "hello world"
+        assert out["level_texts"] == ["hello", "hello world"]
+        assert out["level_kinds"] == ["ema", "omp"]
+        assert out["decode_mode"] == "hard_l0_soft_all"
+        assert out["cfg_scale"] == pytest.approx(0.5)
+        assert captured["hard_l0"] is True
+        assert captured["soft_ema"] is True
+        assert captured["soft_omp"] is True
+        assert captured["cfg_scale"] == pytest.approx(0.5)
+        assert captured["return_trajectory"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 
 

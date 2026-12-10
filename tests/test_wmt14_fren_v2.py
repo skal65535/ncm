@@ -171,3 +171,57 @@ def test_wmt14_option_a_generator_forward_and_soft_eval():
         assert ev["n_eval"] == 3
         assert len(ev["samples"]) == 3
         assert "bleu" in ev and "bleu_lc" in ev and "chrf_pp" in ev
+
+    # Verify hard_l0, CFG validation, and per-level trajectory
+    import pytest
+
+    with pytest.raises(ValueError, match="eos_id is required"):
+        v2.generate_v2_batch(gen, s1, src[:2], 0, dev, dicts_norm, cfg_scale=0.5)
+    with pytest.raises(ValueError, match="non-negative"):
+        v2.generate_v2_batch(gen, s1, src[:2], 0, dev, dicts_norm, cfg_scale=-0.1, eos_id=1)
+
+    final_hard, traj_hard = v2.generate_v2_batch(
+        gen, s1, src[:2], 0, dev, dicts_norm,
+        soft_ema=False, soft_omp=False, return_trajectory=True,
+    )
+    final_hl0, traj_hl0 = v2.generate_v2_batch(
+        gen, s1, src[:2], 0, dev, dicts_norm,
+        soft_ema=True, soft_omp=True, hard_l0=True, return_trajectory=True,
+    )
+    assert len(traj_hl0) == len(levels)
+    assert torch.equal(final_hl0, traj_hl0[-1])
+    # Level 0 must match hard argmax exactly when hard_l0=True
+    assert torch.equal(traj_hl0[0], traj_hard[0])
+
+    for soft_omp_flag in (True, False):
+        final_cfg, traj_cfg = v2.generate_v2_batch(
+            gen, s1, src[:2], 0, dev, dicts_norm,
+            soft_ema=True, soft_omp=soft_omp_flag, hard_l0=True,
+            cfg_scale=0.5, eos_id=1, return_trajectory=True,
+        )
+        assert len(traj_cfg) == len(levels)
+        assert final_cfg.shape == (2, 16)
+
+    ev_cfg = v2.evaluate_v2_stage2(
+        gen=gen,
+        frozen_s1=s1,
+        tok=_MiniTok(),
+        eval_src=src,
+        eval_tgt=tgt,
+        eval_refs=["bonjour world test"] * 4,
+        eval_srcs_text=["bonjour monde"] * 4,
+        eos_id=1,
+        pad_id=0,
+        device=dev,
+        dicts_norm=dicts_norm,
+        n_eval=2,
+        batch_size=2,
+        coherence_thresh=0.60,
+        soft_ema=True,
+        soft_omp=True,
+        hard_l0=True,
+        cfg_scale=0.5,
+        compute_tf=False,
+    )
+    assert ev_cfg["hard_l0"] is True
+    assert ev_cfg["cfg_scale"] == pytest.approx(0.5)

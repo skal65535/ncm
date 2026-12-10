@@ -992,6 +992,107 @@ def _sample_omp_soft(head, h_out, D_norm, soft_temp: float, coherence_thresh: fl
 
 
 @torch.no_grad()
+def _sample_omp_with_cfg(
+    head,
+    h_cond,
+    h_uncond,
+    D_norm,
+    soft_omp: bool,
+    soft_temp: float,
+    coherence_thresh: float,
+    cfg_scale: float,
+):
+    """OMP slot sampling supporting soft/hard mixtures and optional CFG on atom logits."""
+    if cfg_scale == 0.0 or h_uncond is None:
+        if soft_omp:
+            return _sample_omp_soft(head, h_cond, D_norm, soft_temp, coherence_thresh), True
+        sup, alp = head.sample_level(
+            h_cond,
+            D_norm,
+            temperature=0.0,
+            coherence_thresh=coherence_thresh,
+            clamp_nonneg=True,
+        )
+        return (sup, alp), False
+
+    B_h, L_h, _ = h_cond.shape
+    device = h_cond.device
+    V = head.vocab_size
+    D_fp32 = D_norm.float()
+    chosen_atoms = []
+    soft_atoms = []
+    chosen_idx = []
+    chosen_mask = torch.zeros(B_h, L_h, V, dtype=torch.bool, device=device)
+    selected_mask = torch.zeros(B_h, L_h, V, dtype=torch.bool, device=device)
+
+    is_shared = isinstance(head, SharedCoupledMultiAtomHead)
+    is_coupled = isinstance(head, CoupledMultiAtomHead)
+    state_c = h_cond
+    state_u = h_uncond
+    running_sum = None
+
+    for k in range(head.sparsity):
+        if is_shared:
+            se = head.slot_emb.weight[k].view(1, 1, -1).expand(B_h, L_h, -1).to(h_cond.dtype)
+            if k == 0:
+                hk_c = state_c + se
+                hk_u = state_u + se
+            else:
+                mean_d = running_sum / float(k)
+                state_c = state_c + head.step_cond(torch.cat([state_c, chosen_atoms[-1], mean_d, se], dim=-1))
+                state_u = state_u + head.step_cond(torch.cat([state_u, chosen_atoms[-1], mean_d, se], dim=-1))
+                hk_c, hk_u = state_c, state_u
+            logits_c = head.code_head(hk_c).float()
+            logits_u = head.code_head(hk_u).float()
+        elif is_coupled:
+            if k == 0:
+                hk_c, hk_u = h_cond, h_uncond
+            else:
+                hk_c = h_cond + head.slot_conds[k - 1](torch.cat([h_cond] + chosen_atoms, dim=-1))
+                hk_u = h_uncond + head.slot_conds[k - 1](torch.cat([h_uncond] + chosen_atoms, dim=-1))
+            logits_c = head.code_heads[k](hk_c).float()
+            logits_u = head.code_heads[k](hk_u).float()
+        else:
+            logits_c = head.code_heads[k](h_cond).float()
+            logits_u = head.code_heads[k](h_uncond).float()
+
+        logits_k = logits_c + cfg_scale * (logits_c - logits_u)
+
+        if k > 0:
+            exhausted = selected_mask.all(dim=-1, keepdim=True)
+            eff_mask = torch.where(exhausted, chosen_mask, selected_mask)
+            logits_k = logits_k.masked_fill(eff_mask, float("-inf"))
+
+        if soft_omp:
+            probs_k = (logits_k / soft_temp).softmax(dim=-1)
+            soft_atoms.append(probs_k @ D_fp32)
+
+        idx_k = logits_k.argmax(dim=-1)
+        chosen_idx.append(idx_k)
+        d_k_fp32 = D_fp32[idx_k]
+        d_k = d_k_fp32.to(h_cond.dtype)
+        chosen_atoms.append(d_k)
+        running_sum = d_k if running_sum is None else (running_sum + d_k)
+
+        if k + 1 < head.sparsity:
+            chosen_mask.scatter_(-1, idx_k.unsqueeze(-1), True)
+            selected_mask.scatter_(-1, idx_k.unsqueeze(-1), True)
+            if coherence_thresh < 1.0:
+                sim = torch.matmul(d_k_fp32, D_fp32.t()).abs()
+                selected_mask |= sim >= coherence_thresh
+
+    if is_coupled or is_shared:
+        parts = [h_cond] + chosen_atoms + CoupledMultiAtomHead._pairwise_cos(chosen_atoms)
+        alp = head.alpha_head(torch.cat(parts, dim=-1)).float().clamp_min(0.0)
+    else:
+        alp = head.alpha_head(h_cond).float().clamp_min(0.0)
+
+    if soft_omp:
+        return sum(alp[..., k : k + 1] * soft_atoms[k] for k in range(head.sparsity)), True
+    return (torch.stack(chosen_idx, dim=-1), alp), False
+
+
+@torch.no_grad()
 def generate_v2_batch(
     gen: WMT14OptionAGenerator,
     frozen_s1,
@@ -1004,6 +1105,11 @@ def generate_v2_batch(
     soft_omp: bool = False,
     soft_omp_temp: float = 0.5,
     coherence_thresh: float = 0.60,
+    hard_l0: bool = False,
+    cfg_scale: float = 0.0,
+    cfg_omp: bool = True,
+    eos_id: int | None = None,
+    return_trajectory: bool = False,
 ):
     gen.eval()
     vq = frozen_s1.vq
@@ -1012,35 +1118,62 @@ def generate_v2_batch(
     prefix_ids = prefix_ids.long().to(device)
     pad_mask = prefix_ids == pad_id
     use_amp = device.type in ("cuda", "mps")
+    cfg_scale = float(cfg_scale)
+    if cfg_scale < 0.0:
+        raise ValueError(f"cfg_scale must be non-negative, got {cfg_scale}")
+    if cfg_scale > 0.0 and eos_id is None:
+        raise ValueError("eos_id is required when cfg_scale > 0.0")
 
     with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
         h_prefix = gen.encode_prefix_tokens(prefix_ids)
 
+    h_uncond_prefix = None
+    uncond_pad_mask = None
+    if cfg_scale > 0.0:
+        uncond_ids = torch.full_like(prefix_ids, pad_id)
+        uncond_ids[:, 0] = int(eos_id)
+        uncond_pad_mask = uncond_ids == pad_id
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+            h_uncond_prefix = gen.encode_prefix_tokens(uncond_ids)
+
     z_hat = torch.zeros(B, L_out, frozen_s1.embed_dim, device=device)
     cur_in = gen.l0_query.expand(B, -1, -1)
+    traj_ids: list[torch.Tensor] = []
 
     for li in range(len(gen.levels)):
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
             h_out = gen.forward_single_level_hidden(h_prefix, cur_in, li, prefix_pad_mask=pad_mask)
+            h_u = (
+                gen.forward_single_level_hidden(h_uncond_prefix, cur_in, li, prefix_pad_mask=uncond_pad_mask)
+                if h_uncond_prefix is not None
+                else None
+            )
         h_out = h_out.float()
+        if h_u is not None:
+            h_u = h_u.float()
         if gen.level_kinds[li] == "omp":
-            if soft_omp:
-                q_BLC = _sample_omp_soft(
-                    gen.level_heads[li], h_out, dicts_norm[li], soft_omp_temp, coherence_thresh
-                )
-                z_hat, next_in = vq_step_z_hat_from_emb_v2(vq, z_hat, li, q_BLC)
+            eff_cfg = cfg_scale if cfg_omp else 0.0
+            res, is_emb = _sample_omp_with_cfg(
+                gen.level_heads[li],
+                h_out,
+                h_u,
+                dicts_norm[li],
+                soft_omp=soft_omp,
+                soft_temp=soft_omp_temp,
+                coherence_thresh=coherence_thresh,
+                cfg_scale=eff_cfg,
+            )
+            if is_emb:
+                z_hat, next_in = vq_step_z_hat_from_emb_v2(vq, z_hat, li, res)
             else:
-                sup, alp = gen.level_heads[li].sample_level(
-                    h_out,
-                    dicts_norm[li],
-                    temperature=0.0,
-                    coherence_thresh=coherence_thresh,
-                    clamp_nonneg=True,
-                )
-                z_hat, next_in = vq_step_z_hat_v2(vq, z_hat, li, (sup, alp))
+                z_hat, next_in = vq_step_z_hat_v2(vq, z_hat, li, res)
         else:
             logits = gen.level_heads[li](h_out).float()
-            if soft_ema:
+            if h_u is not None:
+                logits_u = gen.level_heads[li](h_u).float()
+                logits = logits + cfg_scale * (logits - logits_u)
+            use_soft_here = soft_ema and not (hard_l0 and li == 0)
+            if use_soft_here:
                 probs = (logits / soft_ema_temp).softmax(dim=-1)
                 emb_w = (
                     vq.units[li].embedding.weight.float()
@@ -1052,9 +1185,13 @@ def generate_v2_batch(
             else:
                 pred = logits.argmax(dim=-1)
                 z_hat, next_in = vq_step_z_hat_v2(vq, z_hat, li, pred)
+        if return_trajectory:
+            traj_ids.append(frozen_s1.decoder(z_hat).argmax(dim=-1).cpu())
         if next_in is not None:
             cur_in = next_in
 
+    if return_trajectory:
+        return traj_ids[-1], traj_ids
     return frozen_s1.decoder(z_hat).argmax(dim=-1).cpu()
 
 
@@ -1078,6 +1215,9 @@ def evaluate_v2_stage2(
     soft_ema_temp: float = 1.0,
     soft_omp: bool = False,
     soft_omp_temp: float = 0.5,
+    hard_l0: bool = False,
+    cfg_scale: float = 0.0,
+    cfg_omp: bool = True,
     compute_tf: bool = True,
 ):
     gen.eval()
@@ -1153,6 +1293,10 @@ def evaluate_v2_stage2(
             soft_omp=soft_omp,
             soft_omp_temp=soft_omp_temp,
             coherence_thresh=coherence_thresh,
+            hard_l0=hard_l0,
+            cfg_scale=cfg_scale,
+            cfg_omp=cfg_omp,
+            eos_id=eos_id,
         )
         for row in gen_ids:
             preds.append(decode_qwen_ids(tok, row, eos_id, pad_id))
@@ -1173,6 +1317,8 @@ def evaluate_v2_stage2(
         "chrf_pp": round(float(chrf), 2),
         "soft_ema": bool(soft_ema),
         "soft_omp": bool(soft_omp),
+        "hard_l0": bool(hard_l0),
+        "cfg_scale": float(cfg_scale),
         "n_eval": n_run,
         "ms_per_sent": round(1000.0 * gen_s / max(n_run, 1), 2),
         **health,
@@ -1411,6 +1557,7 @@ def cmd_stage2(args):
             last_ev.get("hard", {}).get("bleu", 0.0),
             last_ev.get("soft_ema", {}).get("bleu", 0.0),
             last_ev.get("soft_all", {}).get("bleu", 0.0) if last_ev.get("soft_all") else 0.0,
+            last_ev.get("hard_l0_soft", {}).get("bleu", 0.0) if last_ev.get("hard_l0_soft") else 0.0,
         )
         maybe_push(
             [
@@ -1524,30 +1671,42 @@ def cmd_stage2(args):
                     coherence_thresh=coh_thresh, soft_ema=True, soft_ema_temp=1.0,
                     soft_omp=True, soft_omp_temp=0.5, compute_tf=False,
                 )
+            ev_hard_l0_soft = evaluate_v2_stage2(
+                gen, frozen_s1, tok, test_src, test_tgt, test_refs, test_srcs_text,
+                eos_id, pad_id, device, dicts_norm, n_eval=n_ev, batch_size=64,
+                coherence_thresh=coh_thresh, soft_ema=True, soft_ema_temp=1.0,
+                soft_omp=(sparsity > 1), soft_omp_temp=0.5, hard_l0=True, compute_tf=False,
+            )
             entry = {
                 "step": step,
                 "elapsed_s": round(time.time() - t0, 1),
                 "hard": ev_hard,
                 "soft_ema": ev_soft_ema,
                 "soft_all": ev_soft_all,
+                "hard_l0_soft": ev_hard_l0_soft,
             }
             history.append(entry)
             print(
                 f"  >>> NEWSTEST2014 {variant} step {step} (N={n_ev}) | "
                 f"TF_acc={ev_hard['teacher_forced_code_acc']*100:.2f}% TF_mse={ev_hard['teacher_forced_rel_mse']:.4f}\n"
-                f"      hard     : BLEU={ev_hard['bleu']:.2f} (lc {ev_hard['bleu_lc']:.2f}) "
+                f"      hard        : BLEU={ev_hard['bleu']:.2f} (lc {ev_hard['bleu_lc']:.2f}) "
                 f"chrF++={ev_hard['chrf_pp']:.2f} rep={ev_hard['word_repeat_rate']*100:.1f}% {ev_hard['ms_per_sent']}ms\n"
-                f"      soft_ema : BLEU={ev_soft_ema['bleu']:.2f} (lc {ev_soft_ema['bleu_lc']:.2f}) "
+                f"      soft_ema    : BLEU={ev_soft_ema['bleu']:.2f} (lc {ev_soft_ema['bleu_lc']:.2f}) "
                 f"chrF++={ev_soft_ema['chrf_pp']:.2f} rep={ev_soft_ema['word_repeat_rate']*100:.1f}% {ev_soft_ema['ms_per_sent']}ms",
                 flush=True,
             )
             if ev_soft_all is not None:
                 print(
-                    f"      soft_all : BLEU={ev_soft_all['bleu']:.2f} (lc {ev_soft_all['bleu_lc']:.2f}) "
+                    f"      soft_all    : BLEU={ev_soft_all['bleu']:.2f} (lc {ev_soft_all['bleu_lc']:.2f}) "
                     f"chrF++={ev_soft_all['chrf_pp']:.2f} rep={ev_soft_all['word_repeat_rate']*100:.1f}% {ev_soft_all['ms_per_sent']}ms",
                     flush=True,
                 )
-            show_ev = ev_soft_all if ev_soft_all is not None else ev_soft_ema
+            print(
+                f"      hardL0_soft : BLEU={ev_hard_l0_soft['bleu']:.2f} (lc {ev_hard_l0_soft['bleu_lc']:.2f}) "
+                f"chrF++={ev_hard_l0_soft['chrf_pp']:.2f} rep={ev_hard_l0_soft['word_repeat_rate']*100:.1f}% {ev_hard_l0_soft['ms_per_sent']}ms",
+                flush=True,
+            )
+            show_ev = ev_hard_l0_soft
             for sm in show_ev["samples"][:3]:
                 print(
                     f"      FR : {sm['src_fr']}\n"

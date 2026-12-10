@@ -27,7 +27,7 @@
   <nav class="tabs" id="main-tabs">
     <div class="tabs-inner">
       <button class="tab active" data-tab="xsum">BBC Summarization</button>
-      <button class="tab" data-tab="wmt14">WMT14 De→En (264M)</button>
+      <button class="tab" data-tab="wmt14">WMT14 Translation</button>
       <button class="tab" data-tab="tsl">TinyStories (12L)</button>
       <button class="tab" data-tab="sudoku">Sudoku (40M)</button>
       <button class="tab" data-tab="pareto">Benchmarks</button>
@@ -110,20 +110,24 @@
       </div>
     </section>
 
-    <!-- TAB 2: WMT14 DE->EN (OFFICIAL 264M + FROZEN 1-NN VS OMP PROBE) -->
+    <!-- TAB 2: WMT14 TRANSLATION (OFFICIAL 264M DE->EN + TRAINED SNCM K=7 FR->EN) -->
     <section class="tab-panel" id="tab-wmt14">
       <div class="toolbar-wrap">
         <div class="toolbar">
-          <select id="wmt-preset" class="toolbar-select" aria-label="German Sentence Preset"></select>
+          <select id="wmt-preset" class="toolbar-select" aria-label="Translation Sentence Preset"></select>
+          <div class="seg" id="wmt-mode-seg" hidden aria-label="WMT14 Translation Mode">
+            <button type="button" data-wmtmode="deen" class="active">De→En (Official 264M)</button>
+            <button type="button" data-wmtmode="fren">Fr→En (SNCM K=7)</button>
+          </div>
           <button type="button" class="btn-ghost" id="wmt-opts-btn" aria-expanded="false" aria-controls="wmt-opts-panel">Settings</button>
         </div>
         <div class="wmt-input-bar">
-          <span class="wmt-input-tag" aria-hidden="true">DE</span>
-          <input id="wmt-german" type="text" class="wmt-input" placeholder="Type or paste any German sentence and press Enter to translate live..." aria-label="German sentence to translate" />
+          <span class="wmt-input-tag" id="wmt-input-tag" aria-hidden="true">DE</span>
+          <input id="wmt-german" type="text" class="wmt-input" placeholder="Type or paste any German sentence and press Enter to translate live..." aria-label="Source sentence to translate" />
           <button type="button" class="btn-primary" id="wmt-translate-btn">Translate</button>
         </div>
         <div class="adv-panel" id="wmt-opts-panel" hidden>
-          <div class="controls-row compact-row">
+          <div class="controls-row compact-row" id="wmt-deen-opts">
             <div class="field narrow">
               <label for="wmt-temp">Temp</label>
               <input id="wmt-temp" type="number" value="1.0" min="0.1" max="1.5" step="0.1" />
@@ -135,6 +139,22 @@
             <label class="chk"><input type="checkbox" id="wmt-soft" checked /> Soft decisions (official NCM)</label>
             <label class="chk"><input type="checkbox" id="wmt-probe" checked /> Compare 1-NN vs. 4-Atom OMP</label>
             <button class="btn-primary" id="wmt-run-btn">Re-run</button>
+          </div>
+          <div class="controls-row compact-row" id="wmt-fren-opts" hidden>
+            <div class="field">
+              <label>Decoding</label>
+              <div class="seg" id="wmt-fren-decode-seg">
+                <button type="button" data-fmode="hard_l0_soft_all" class="active" title="Hard argmax at L0 + Soft EMA (L1-L4) + Soft OMP (L5-L6): 17.37 BLEU (zero extra compute)">Hard L0 + Soft ★</button>
+                <button type="button" data-fmode="soft_all" title="Soft EMA + Soft OMP across all 7 levels">Soft All</button>
+                <button type="button" data-fmode="soft_ema" title="Soft EMA on L0-L4, Hard OMP on L5-L6">Soft EMA</button>
+                <button type="button" data-fmode="hard" title="Deterministic argmax across all 7 levels">Hard</button>
+              </div>
+            </div>
+            <div class="field narrow">
+              <label for="wmt-fren-cfg">CFG</label>
+              <input id="wmt-fren-cfg" type="number" value="0.0" min="0.0" max="1.0" step="0.25" title="Classifier-Free Guidance scale (0.0 = 1x speed; 0.5 = +1.06 chrF++ / 17.97 lc BLEU)" />
+            </div>
+            <button class="btn-primary" id="wmt-fren-run-btn">Re-run</button>
           </div>
           <div class="field">
             <label for="wmt-ref">English Reference (optional, for BLEU)</label>

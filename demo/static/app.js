@@ -8,6 +8,8 @@ const appState = {
   sudokuMeta: null,
   xsumMode: "official",
   xsumDecodeMode: "greedy",
+  wmtMode: "deen",
+  wmtFrenDecodeMode: "hard_l0_soft_all",
   tslMode: "probe",
   sudokuMode: "probe",
   tableFilter: "ALL",
@@ -119,7 +121,7 @@ function setupTabs() {
         targetTab === "wmt14" &&
         !appState.wmt.data &&
         !tabRequests.wmt.controller &&
-        appState.wmtMeta?.official_available
+        canRunCurrentWmtMode()
       ) {
         runWmtTranslate();
       }
@@ -179,7 +181,13 @@ async function init() {
     fetchMetaJson("/api/xsum/meta", { available: false, official_available: false, presets: [], variants: [] }),
     fetchMetaJson("/api/meta", { available: false, presets: [], variants: [] }),
     fetchMetaJson("/api/ts_large/meta", { available: false, official_available: false, seed_presets: [], variants: [] }),
-    fetchMetaJson("/api/wmt14/meta", { available: false, official_available: false, presets: [] }),
+    fetchMetaJson("/api/wmt14/meta", {
+      available: false,
+      official_available: false,
+      fren_v2_available: false,
+      presets: [],
+      fren_v2_presets: [],
+    }),
     fetchMetaJson("/api/sudoku/meta", { available: false, presets: [] }),
   ]);
   appState.xsumMeta = xsumMeta;
@@ -190,7 +198,7 @@ async function init() {
 
   // Hide tabs whose checkpoints are not mounted on this server
   const wmtTabBtn = $("main-tabs").querySelector('[data-tab="wmt14"]');
-  if (wmtTabBtn && !wmtMeta.official_available) wmtTabBtn.hidden = true;
+  if (wmtTabBtn && !wmtMeta.official_available && !wmtMeta.fren_v2_available) wmtTabBtn.hidden = true;
   const flipTabBtn = $("main-tabs").querySelector('[data-tab="flip"]');
   if (flipTabBtn && !demoMeta.available) flipTabBtn.hidden = true;
   const tslTabBtn = $("main-tabs").querySelector('[data-tab="tsl"]');
@@ -1119,55 +1127,143 @@ async function runFlip() {
   }
 }
 
-/* ==================== TAB 2: WMT14 DE->EN (OFFICIAL 264M + FROZEN OMP PROBE) ==================== */
-function initWmtTab(wmtMeta) {
+/* ==================== TAB 2: WMT14 TRANSLATION (DE->EN OFFICIAL + FR->EN SNCM K=7) ==================== */
+function canRunCurrentWmtMode() {
+  const m = appState.wmtMeta;
+  if (!m) return false;
+  return appState.wmtMode === "fren" ? Boolean(m.fren_v2_available) : Boolean(m.official_available);
+}
+
+function activeWmtPresets() {
+  const m = appState.wmtMeta || {};
+  return appState.wmtMode === "fren" ? (m.fren_v2_presets || []) : (m.presets || []);
+}
+
+function syncWmtModeUI() {
+  const isFren = appState.wmtMode === "fren";
+  const tag = $("wmt-input-tag");
+  if (tag) tag.textContent = isFren ? "FR" : "DE";
+  const inp = $("wmt-german");
+  if (inp) {
+    inp.placeholder = isFren
+      ? "Type or paste any French sentence and press Enter to translate live..."
+      : "Type or paste any German sentence and press Enter to translate live...";
+    inp.setAttribute("aria-label", isFren ? "French sentence to translate" : "German sentence to translate");
+  }
+  const deenOpts = $("wmt-deen-opts");
+  const frenOpts = $("wmt-fren-opts");
+  if (deenOpts) deenOpts.hidden = isFren;
+  if (frenOpts) frenOpts.hidden = !isFren;
+
   const wSel = $("wmt-preset");
+  const presets = activeWmtPresets();
   wSel.innerHTML = "";
-  const wPresets = wmtMeta.presets || [];
-  wPresets.forEach((p, idx) => {
+  presets.forEach((p, idx) => {
     const opt = document.createElement("option");
     opt.value = String(idx);
     opt.textContent = p.title;
     wSel.appendChild(opt);
   });
-  const defaultWmtIdx = wPresets.findIndex((p) => p.idx === 180);
-  if (defaultWmtIdx >= 0) {
-    wSel.value = String(defaultWmtIdx);
+  const defaultIdx = isFren
+    ? presets.findIndex((p) => p.idx === 9)
+    : presets.findIndex((p) => p.idx === 180);
+  if (defaultIdx >= 0) wSel.value = String(defaultIdx);
+
+  const p = presets[Number(wSel.value) || 0];
+  if (p) {
+    const srcText = isFren ? (p.french || "") : (p.german || "");
+    $("wmt-german").value = srcText;
+    $("wmt-ref").value = p.english || "";
+    $("wmt-context").innerHTML = `
+      <div><strong>${isFren ? "French" : "German"}:</strong> ${esc(srcText)}</div>
+      ${p.english ? `<div><strong>Reference:</strong> ${esc(p.english)}</div>` : ""}
+    `;
   }
-  const syncWmt = () => {
-    const p = wPresets[Number(wSel.value) || 0];
+}
+
+function initWmtTab(wmtMeta) {
+  appState.wmtMode = wmtMeta.official_available ? "deen" : "fren";
+  const modeSeg = $("wmt-mode-seg");
+  if (modeSeg) {
+    modeSeg.hidden = !(wmtMeta.official_available && wmtMeta.fren_v2_available);
+    modeSeg.querySelectorAll("button").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.wmtmode === appState.wmtMode);
+      btn.addEventListener("click", () => {
+        const nextMode = btn.dataset.wmtmode;
+        if (nextMode === appState.wmtMode) return;
+        appState.wmtMode = nextMode;
+        modeSeg.querySelectorAll("button").forEach((b) => {
+          b.classList.toggle("active", b.dataset.wmtmode === appState.wmtMode);
+        });
+        setWmtPlaying(false);
+        appState.wmt.data = null;
+        syncWmtModeUI();
+        if (canRunCurrentWmtMode()) runWmtTranslate();
+      });
+    });
+  }
+
+  const frenDecodeSeg = $("wmt-fren-decode-seg");
+  if (frenDecodeSeg) {
+    frenDecodeSeg.querySelectorAll("button").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.fmode === appState.wmtFrenDecodeMode);
+      btn.addEventListener("click", () => {
+        const nextDecode = btn.dataset.fmode;
+        if (nextDecode === appState.wmtFrenDecodeMode) return;
+        appState.wmtFrenDecodeMode = nextDecode;
+        frenDecodeSeg.querySelectorAll("button").forEach((b) => {
+          b.classList.toggle("active", b.dataset.fmode === appState.wmtFrenDecodeMode);
+        });
+        if (appState.wmtMode === "fren" && canRunCurrentWmtMode()) runWmtTranslate();
+      });
+    });
+  }
+
+  const wSel = $("wmt-preset");
+  const syncWmtPreset = () => {
+    const isFren = appState.wmtMode === "fren";
+    const p = activeWmtPresets()[Number(wSel.value) || 0];
     if (p) {
-      $("wmt-german").value = p.german || "";
+      const srcText = isFren ? (p.french || "") : (p.german || "");
+      $("wmt-german").value = srcText;
       $("wmt-ref").value = p.english || "";
       $("wmt-context").innerHTML = `
-        <div><strong>German:</strong> ${esc(p.german || "")}</div>
+        <div><strong>${isFren ? "French" : "German"}:</strong> ${esc(srcText)}</div>
         ${p.english ? `<div><strong>Reference:</strong> ${esc(p.english)}</div>` : ""}
       `;
     }
   };
   wSel.addEventListener("change", () => {
-    syncWmt();
-    if (wmtMeta.official_available) runWmtTranslate();
+    syncWmtPreset();
+    if (canRunCurrentWmtMode()) runWmtTranslate();
   });
-  syncWmt();
+  syncWmtModeUI();
 
   $("wmt-soft").addEventListener("change", () => {
     syncWmtSoftControls();
-    if (wmtMeta.official_available) runWmtTranslate();
+    if (appState.wmtMode === "deen" && canRunCurrentWmtMode()) runWmtTranslate();
   });
   syncWmtSoftControls();
   $("wmt-probe").addEventListener("change", () => {
-    if (wmtMeta.official_available) runWmtTranslate();
+    if (appState.wmtMode === "deen" && canRunCurrentWmtMode()) runWmtTranslate();
   });
   $("wmt-temp").addEventListener("change", () => {
-    if (wmtMeta.official_available) runWmtTranslate();
+    if (appState.wmtMode === "deen" && canRunCurrentWmtMode()) runWmtTranslate();
   });
   $("wmt-topk").addEventListener("change", () => {
-    if (wmtMeta.official_available) runWmtTranslate();
+    if (appState.wmtMode === "deen" && canRunCurrentWmtMode()) runWmtTranslate();
+  });
+  $("wmt-fren-cfg")?.addEventListener("change", () => {
+    if (appState.wmtMode === "fren" && canRunCurrentWmtMode()) runWmtTranslate();
+  });
+  $("wmt-fren-run-btn")?.addEventListener("click", () => {
+    if (canRunCurrentWmtMode()) runWmtTranslate();
   });
   const clearStaleWmtRef = () => {
-    const p = wPresets[Number(wSel.value) || 0];
-    if (p && $("wmt-german").value.trim() !== (p.german || "").trim() && $("wmt-ref").value.trim() === (p.english || "").trim()) {
+    const isFren = appState.wmtMode === "fren";
+    const p = activeWmtPresets()[Number(wSel.value) || 0];
+    const pSrc = p ? (isFren ? p.french : p.german) : "";
+    if (p && $("wmt-german").value.trim() !== (pSrc || "").trim() && $("wmt-ref").value.trim() === (p.english || "").trim()) {
       $("wmt-ref").value = "";
     }
   };
@@ -1176,17 +1272,19 @@ function initWmtTab(wmtMeta) {
     if (e.key === "Enter") {
       e.preventDefault();
       clearStaleWmtRef();
-      if (wmtMeta.official_available) runWmtTranslate();
+      if (canRunCurrentWmtMode()) runWmtTranslate();
     }
   });
   $("wmt-ref").addEventListener("change", () => {
-    if (wmtMeta.official_available) runWmtTranslate();
+    if (canRunCurrentWmtMode()) runWmtTranslate();
   });
   $("wmt-translate-btn")?.addEventListener("click", () => {
     clearStaleWmtRef();
-    if (wmtMeta.official_available) runWmtTranslate();
+    if (canRunCurrentWmtMode()) runWmtTranslate();
   });
-  $("wmt-run-btn").addEventListener("click", () => runWmtTranslate());
+  $("wmt-run-btn").addEventListener("click", () => {
+    if (canRunCurrentWmtMode()) runWmtTranslate();
+  });
 
   if (!appState.wmt.initialized) {
     appState.wmt.initialized = true;
@@ -1338,12 +1436,29 @@ function renderWmtStep(step, animate) {
     const prevWords = prevText.trim() ? prevText.trim().split(/\s+/).map(normWord) : [];
     const words = text.trim() ? text.trim().split(/\s+/) : [];
     const bleu = bleus[w.step];
+    const levelKinds = w.data.level_kinds || [];
+    const isFrenSncm = Boolean(w.data._is_fren_v2);
     let segsHtml = "";
     for (let i = 0; i < K; i++) {
-      segsHtml += `<button type="button" class="ncm-race__seg kind-ema ${i <= w.step ? "is-complete" : ""} ${i === w.step ? "is-current" : ""}" data-wmt-step="${i}"></button>`;
+      const kind = levelKinds[i] === "omp" ? "kind-omp" : "kind-ema";
+      const kindTag = isFrenSncm
+        ? levelKinds[i] === "omp"
+          ? `OMP s=${w.data.sparsity || 4}`
+          : i === 0 && w.data.decode_mode === "hard_l0_soft_all"
+            ? "EMA Hard L0"
+            : "EMA"
+        : "EMA";
+      segsHtml += `<button type="button" class="ncm-race__seg ${kind} ${i <= w.step ? "is-complete" : ""} ${i === w.step ? "is-current" : ""}" data-wmt-step="${i}" title="Level ${i + 1}/${K} (${levels[i]} pos · ${kindTag})"></button>`;
     }
     const wordsHtml = words.length
-      ? words.map((wd, wi) => `<span class="ncm-race__word${animate && prevWords[wi] !== normWord(wd) ? " is-changed" : ""}">${esc(wd)}</span>`).join("")
+      ? words
+          .map((wd, wi) => {
+            const nw = normWord(wd);
+            const changed = animate && prevWords[wi] !== nw;
+            const isRep = wi > 0 && nw.length > 0 && normWord(words[wi - 1]) === nw;
+            return `<span class="ncm-race__word${changed ? " is-changed" : ""}${isRep ? " is-repeat" : ""}">${esc(wd)}</span>`;
+          })
+          .join("")
       : `<span class="ncm-race__muted">—</span>`;
     const scoreHtml = bleu !== null && bleu !== undefined ? `<span><span class="ncm-race__muted">BLEU </span><span class="ncm-race__score">${Number(bleu).toFixed(1)}</span></span>` : "";
     const devLabel = (w.data.device || "cpu").toUpperCase();
@@ -1351,11 +1466,13 @@ function renderWmtStep(step, animate) {
     const curGenMs = Math.round(totalGenMs * ((w.step + 1) / K));
     const genPill = `<span class="ncm-race__speed">${curGenMs} / ${totalGenMs} ms (${esc(devLabel)})</span>`;
     const meterPct = bleu !== null && bleu !== undefined ? Math.min(100, Math.max(0, Number(bleu))) : Math.round(((w.step + 1) / K) * 100);
+    const curKind = levelKinds[w.step] === "omp" ? `OMP s=${w.data.sparsity || 4}` : (isFrenSncm && w.step === 0 && w.data.decode_mode === "hard_l0_soft_all" ? "EMA Hard L0" : "EMA");
+    const trackTitle = isFrenSncm ? `SNCM Fr→En (K=${K}, ${curKind})` : "Official 264M NCM";
     $("wmt-stage-box").innerHTML = `
-      <div class="ncm-race__track">
+      <div class="ncm-race__track${isFrenSncm && levelKinds[w.step] === "omp" ? " is-omp" : ""}">
         <div class="ncm-race__levels" style="grid-template-columns: repeat(${K}, 1fr);">${segsHtml}</div>
         <div class="ncm-race__status">
-          <div><strong>Official 264M NCM</strong> <span class="ncm-race__muted">· Level ${w.step + 1} of ${K} (${levels[w.step]} pos)</span></div>
+          <div><strong>${trackTitle}</strong> <span class="ncm-race__muted">· Level ${w.step + 1} of ${K} (${levels[w.step]} pos)</span></div>
           <div class="ncm-race__metrics">${genPill}${scoreHtml}</div>
         </div>
         <div class="ncm-race__meter"><div class="ncm-race__meter-fill" style="width:${meterPct.toFixed(1)}%;"></div></div>
@@ -1380,6 +1497,35 @@ function renderWmtStep(step, animate) {
 
 function renderWmtProbe(data, stepIdx) {
   const box = $("wmt-probe-box");
+  if (data?._is_fren_v2) {
+    const s = appState.wmtMeta?.fren_v2_summary || {};
+    const cfgLabel = Number(data.cfg_scale || 0) > 0 ? ` · CFG ${Number(data.cfg_scale).toFixed(2)}` : "";
+    const modeLabels = {
+      hard_l0_soft_all: "Hard L0 + Soft All",
+      soft_all: "Soft All",
+      soft_ema: "Soft EMA",
+      hard: "Hard Argmax",
+    };
+    const modeName = modeLabels[data.decode_mode] || data.decode_mode || "Hard L0 + Soft All";
+    const bleuPill =
+      data.bleu4 !== null && data.bleu4 !== undefined
+        ? `<span class="ncm-race__score">Sent BLEU ${Number(data.bleu4).toFixed(1)}</span>`
+        : "";
+    box.innerHTML = `
+      <div class="ncm-probe__head">
+        <span class="ncm-probe__title">End-to-End SNCM Fr→En (K=7: 5 EMA + 2 Signed Cholesky-OMP s=4 · ${esc(modeName)}${cfgLabel})</span>
+        <span class="ncm-race__metrics">${bleuPill}<span class="ncm-race__done-pill">newstest2014 (N=3,003): ${Number(s.bleu_hard_l0_soft_all || 17.37).toFixed(2)} BLEU (${Number(s.bleu_lc_hard_l0_soft_all || 17.89).toFixed(2)} lc)</span></span>
+      </div>
+      <div class="ncm-probe__card" style="background:#f9fafb;">
+        <div class="ncm-probe__text" style="min-height:auto;font-size:12.5px;color:#374151;">
+          Standalone 197M Option-A translator (139M non-emb, zero external LM, 60k steps on 4.5M WMT14 Fr→En pairs, 2.83 ms/sent on L40S).
+          Making only L0 (1-pos cascade anchor) hard while keeping L1–L4 soft EMA and L5–L6 soft OMP adds +0.89–1.22 BLEU at zero extra latency; CFG 0.50 adds +1.06 chrF++ (${Number(s.chrf_hard_l0_cfg05 || 44.90).toFixed(2)} chrF++ / ${Number(s.bleu_lc_hard_l0_cfg05 || 17.97).toFixed(2)} lc BLEU).
+        </div>
+      </div>
+    `;
+    box.hidden = false;
+    return;
+  }
   const probe = data?.omp_probe;
   if (!probe || !probe.levels || !probe.levels.length) {
     box.hidden = true;
@@ -1437,42 +1583,67 @@ function renderWmtProbe(data, stepIdx) {
 }
 
 async function runWmtTranslate() {
-  if (!appState.wmtMeta?.official_available) return;
+  if (!canRunCurrentWmtMode()) return;
+  const isFren = appState.wmtMode === "fren";
   setWmtPlaying(false);
   const { signal, seq } = beginTabRequest("wmt");
   $("wmt-controls").hidden = true;
   $("wmt-probe-box").hidden = true;
-  $("wmt-status").textContent = "Running official 264M NCM translator + frozen OMP probe...";
-  const wmtFirstNote = !(appState.wmt.data || appState.wmtMeta?.official_loaded) ? " (first run loads weights)" : "";
-  $("wmt-stage-box").innerHTML = `<div class="ncm-race__muted" style="font-size:13px;padding:10px 0;">Translating with Official 264M NCM${wmtFirstNote}…</div>`;
+  const srcText = $("wmt-german").value;
+  const ref = $("wmt-ref").value;
+  $("wmt-context").innerHTML = `
+    <div><strong>${isFren ? "French" : "German"}:</strong> ${esc(srcText)}</div>
+    ${ref.trim() ? `<div><strong>Reference:</strong> ${esc(ref)}</div>` : ""}
+  `;
+  const firstNote = isFren
+    ? (!(appState.wmtMeta?.fren_v2_loaded) ? " (first run loads 197M SNCM weights)" : "")
+    : (!(appState.wmt.data || appState.wmtMeta?.official_loaded) ? " (first run loads weights)" : "");
+  $("wmt-status").textContent = isFren
+    ? "Running end-to-end SNCM K=7 Fr→En translator..."
+    : "Running official 264M NCM translator + frozen OMP probe...";
+  $("wmt-stage-box").innerHTML = `<div class="ncm-race__muted" style="font-size:13px;padding:10px 0;">Translating with ${isFren ? "SNCM K=7 Fr→En" : "Official 264M NCM"}${firstNote}…</div>`;
   try {
-    const de = $("wmt-german").value;
-    const ref = $("wmt-ref").value;
-    $("wmt-context").innerHTML = `
-      <div><strong>German:</strong> ${esc(de)}</div>
-      ${ref.trim() ? `<div><strong>Reference:</strong> ${esc(ref)}</div>` : ""}
-    `;
-    const res = await fetch("/api/wmt14/translate", {
+    const endpoint = isFren ? "/api/wmt14/fren/translate" : "/api/wmt14/translate";
+    const payload = isFren
+      ? {
+          french: srcText,
+          reference: ref,
+          decode_mode: appState.wmtFrenDecodeMode,
+          soft_ema_temp: 1.0,
+          soft_omp_temp: 0.5,
+          cfg_scale: parseNumber("wmt-fren-cfg", 0.0),
+        }
+      : {
+          german: srcText,
+          reference: ref,
+          temperature: parseNumber("wmt-temp", 1.0),
+          top_k: Math.trunc(parseNumber("wmt-topk", 1)),
+          soft_decisions: $("wmt-soft").checked,
+          run_omp_probe: $("wmt-probe").checked,
+          seed: 42,
+        };
+    const res = await fetch(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       signal,
-      body: JSON.stringify({
-        german: de,
-        reference: ref,
-        temperature: parseNumber("wmt-temp", 1.0),
-        top_k: Math.trunc(parseNumber("wmt-topk", 1)),
-        soft_decisions: $("wmt-soft").checked,
-        run_omp_probe: $("wmt-probe").checked,
-        seed: 42,
-      }),
+      body: JSON.stringify(payload),
     });
     const data = await res.json();
     if (!isCurrentTabRequest("wmt", seq)) return;
     if (!res.ok) throw new Error(data.error || "Translation failed");
+    if (isFren) {
+      data._is_fren_v2 = true;
+      if (appState.wmtMeta) appState.wmtMeta.fren_v2_loaded = true;
+    } else if (appState.wmtMeta) {
+      appState.wmtMeta.official_loaded = true;
+    }
     appState.wmt.data = data;
     const devLabel = (data.device || "cpu").toUpperCase();
     const p = data.omp_probe;
-    if (p && p.elapsed_1nn_ms !== undefined && p.elapsed_s4_ms !== undefined) {
+    if (isFren) {
+      const cfgTag = Number(data.cfg_scale || 0) > 0 ? ` · CFG ${Number(data.cfg_scale).toFixed(2)}` : "";
+      $("wmt-status").textContent = `SNCM K=7 Fr→En: ${data.elapsed_ms} ms on ${devLabel} (${data.decode_mode}${cfgTag})`;
+    } else if (p && p.elapsed_1nn_ms !== undefined && p.elapsed_s4_ms !== undefined) {
       $("wmt-status").textContent = `264M gen ${data.elapsed_ms} ms · 1-NN encode ${p.elapsed_1nn_ms} ms · OMP encode ${p.elapsed_s4_ms} ms (${devLabel})`;
     } else {
       $("wmt-status").textContent = `Official 264M gen: ${data.elapsed_ms} ms on ${devLabel}`;

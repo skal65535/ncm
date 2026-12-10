@@ -156,6 +156,19 @@ try:
 except Exception:
     _WMT14_OFFICIAL_DEPS_OK = False
 
+try:
+    from scripts.train_wmt14_fren_v2 import (
+        WMT14OptionAGenerator,
+        decode_qwen_ids,
+        generate_v2_batch,
+        get_normalized_dicts,
+        get_qwen_tokenizer,
+        load_stage1_checkpoint as load_fren_v2_stage1,
+    )
+    _WMT14_FREN_V2_DEPS_OK = True
+except Exception:
+    _WMT14_FREN_V2_DEPS_OK = False
+
 DEFAULT_SCRATCH = os.environ.get(
     "NCM_DEMO_CKPT_DIR",
     str(ROOT / "artifacts" / "demo_ckpts"),
@@ -2740,10 +2753,17 @@ class WMT14Runtime:
     2. SmallCodecLabRuntime for the 4 native-vocab WMT14 domain-transfer models (RESULT2.md SS19).
     """
 
-    def __init__(self, ckpt_dir: Path, wmt14_art_dir: Path, wmt14_data_dir: Path):
+    def __init__(
+        self,
+        ckpt_dir: Path,
+        wmt14_art_dir: Path,
+        wmt14_data_dir: Path,
+        fren_v2_dir: Path | None = None,
+    ):
         self.ckpt_dir = ckpt_dir
         self.art_dir = wmt14_art_dir
         self.data_dir = wmt14_data_dir
+        self.fren_v2_dir = fren_v2_dir if fren_v2_dir is not None else (wmt14_art_dir.parent / "wmt14_fren_v2")
         self.official_available = False
         self.official_loaded = False
         self.official_device_name = str(_pick_demo_device())
@@ -2753,7 +2773,19 @@ class WMT14Runtime:
         self._official_cfg = None
         self._official_omp_cache: dict[tuple[int, int], Any] = {}
 
+        self.fren_v2_available = False
+        self.fren_v2_loaded = False
+        self.fren_v2_device_name = str(_pick_demo_device())
+        self._fren_v2_s1 = None
+        self._fren_v2_gen = None
+        self._fren_v2_tok = None
+        self._fren_v2_eos_id = None
+        self._fren_v2_pad_id = None
+        self._fren_v2_dicts = None
+        self._fren_v2_meta: dict[str, Any] = {}
+
         self.presets = self._load_presets()
+        self.fren_v2_presets = self._load_fren_v2_presets()
         self.tier1_n300 = self._load_tier1_json()
         self.domain = SmallCodecLabRuntime(wmt14_art_dir, ckpt_dir, WMT14_DOMAIN_SPECS, self.presets)
 
@@ -2765,6 +2797,13 @@ class WMT14Runtime:
             and (wmt14_art_dir / "generator.pt").exists()
         ):
             self.official_available = True
+
+        if (
+            _WMT14_FREN_V2_DEPS_OK
+            and (self.fren_v2_dir / "stage1_k7_s4.pt").exists()
+            and (self.fren_v2_dir / "stage2_v2_k7_s4.pt").exists()
+        ):
+            self.fren_v2_available = True
 
     @property
     def domain_available(self) -> bool:
@@ -3220,6 +3259,231 @@ class WMT14Runtime:
                 "omp_probe": probe,
             }
 
+    def _load_fren_v2_presets(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "idx": 9,
+                "title": "newstest2014 #9: L'American Civil Liberties Union est elle aussi très préoccupée...",
+                "french": "L'American Civil Liberties Union est elle aussi très préoccupée et exprime son inquiétude concernant la protection de la vie privée.",
+                "english": "The American Civil Liberties Union is deeply concerned, too, raising a variety of privacy issues.",
+            },
+            {
+                "idx": 6,
+                "title": "newstest2014 #6: Le secteur généralement sans intérêt de la planification...",
+                "french": "Le secteur généralement sans intérêt de la planification des grands axes a soudain provoqué un débat fort animé et des alliances mouvementées.",
+                "english": "The usually dull arena of highway planning has suddenly spawned intense debate and colorful alliances.",
+            },
+            {
+                "idx": 10,
+                "title": "newstest2014 #10: Et tandis que les membres du Congrès n'arrivent pas...",
+                "french": "Et tandis que les membres du Congrès n'arrivent pas à se mettre d'accord pour savoir s'il faut continuer, plusieurs États n'ont pas attendu.",
+                "english": "And while Congress can't agree on whether to proceed, several states are not waiting.",
+            },
+            {
+                "idx": 15,
+                "title": "newstest2014 #15: Il va y avoir du changement dans la façon dont nous payons...",
+                "french": "Il va y avoir du changement dans la façon dont nous payons ces taxes.",
+                "english": "There is going to be a change in how we pay these taxes.",
+            },
+            {
+                "idx": 20,
+                "title": "newstest2014 #20: La taxe fédérale elle-même, qui est de 18,4 cents...",
+                "french": "La taxe fédérale elle-même, qui est de 18,4 cents par gallon, n'a pas augmenté depuis 20 ans.",
+                "english": "The federal tax itself, 18.4 cents per gallon, hasn't gone up in 20 years.",
+            },
+            {
+                "idx": 24,
+                "title": "newstest2014 #24: « Cela s'avère être l'alternative la plus logique... »",
+                "french": "« Cela s'avère être l'alternative la plus logique à long terme », a-t-il dit.",
+                "english": '"This works out as the most logical alternative over the long term," he said.',
+            },
+            {
+                "idx": 35,
+                "title": "newstest2014 #35: Plusieurs États et grandes villes font néanmoins des progrès...",
+                "french": "Plusieurs États et grandes villes font néanmoins des progrès de leur côté.",
+                "english": "Several states and cities are nonetheless moving ahead on their own.",
+            },
+            {
+                "idx": 42,
+                "title": "newstest2014 #42: Le concept n'est pas un succès universel.",
+                "french": "Le concept n'est pas un succès universel.",
+                "english": "The concept is not a universal hit.",
+            },
+            {
+                "idx": 50,
+                "title": "newstest2014 #50: La recherche de cette technologie a amené certaines agences...",
+                "french": "La recherche de cette technologie a amené certaines agences d'État à faire appel à une petite start-up de Californie du nom de True Mileage.",
+                "english": "The hunt for that technology has led some state agencies to a small California startup called True Mileage.",
+            },
+            {
+                "idx": 60,
+                "title": "newstest2014 #60: D'autres États espèrent vendre le concept à des citoyens...",
+                "french": "D'autres États espèrent vendre le concept à des citoyens méfiants en permettant aux appareils d'en faire plus, plutôt que pas assez.",
+                "english": "Other places are hoping to sell the concept to a wary public by having the devices do more, not less.",
+            },
+            {
+                "idx": 250,
+                "title": "newstest2014 #250: Arnaud Montebourg, ministre du redressement productif...",
+                "french": "Arnaud Montebourg, ministre du redressement productif, l'avait déjà annoncé, lundi 21 octobre.",
+                "english": "Arnaud Montebourg, Minister of Industrial Recovery, had already announced this on Monday October 21.",
+            },
+            {
+                "idx": 300,
+                "title": "newstest2014 #300: Les dirigeants ont également rassurés les analystes...",
+                "french": "Les dirigeants ont également rassurés les analystes et les médias jeudi en leur indiquant que le programme avançait conformément au calendrier.",
+                "english": "Executives also reassured analysts and media on Thursday the program was progressing according to schedule.",
+            },
+        ]
+
+    def _ensure_fren_v2_loaded(self) -> float:
+        if self.fren_v2_loaded:
+            return 0.0
+        if not self.fren_v2_available:
+            raise RuntimeError("WMT14 Fr->En v2 checkpoints are not available in artifacts/wmt14_fren_v2/.")
+        t0 = time.perf_counter()
+        dev = _pick_demo_device()
+        tok, eos_id, pad_id = get_qwen_tokenizer()
+        s1, _ = load_fren_v2_stage1(str(self.fren_v2_dir / "stage1_k7_s4.pt"), dev)
+        dicts_norm = get_normalized_dicts(s1.vq)
+        ckpt = torch.load(self.fren_v2_dir / "stage2_v2_k7_s4.pt", map_location="cpu", weights_only=False)
+        gen = WMT14OptionAGenerator(
+            in_vocab_size=int(ckpt["in_vocab_size"]),
+            vqvae_embed_dim=int(s1.embed_dim),
+            levels=list(ckpt["levels"]),
+            level_kinds=list(ckpt["level_kinds"]),
+            codebook_v=int(ckpt["codebook_v"]),
+            sparsity=int(ckpt["sparsity"]),
+            head_mode=str(ckpt["head_mode"]),
+            prefix_len=int(ckpt["prefix_len"]),
+            n_embd=int(ckpt["n_embd"]),
+            n_layer=int(ckpt["n_layer"]),
+            n_head=int(ckpt["n_head"]),
+            dropout=0.0,
+        ).to(dev)
+        gen.load_state_dict(ckpt["state_dict"], strict=True)
+        gen.eval()
+        for p in gen.parameters():
+            p.requires_grad_(False)
+
+        self._fren_v2_s1 = s1
+        self._fren_v2_gen = gen
+        self._fren_v2_tok = tok
+        self._fren_v2_eos_id = int(ckpt.get("eos_id", eos_id))
+        self._fren_v2_pad_id = int(ckpt.get("pad_id", pad_id))
+        self._fren_v2_dicts = dicts_norm
+        self._fren_v2_device = dev
+        self.fren_v2_device_name = str(dev)
+        self._fren_v2_meta = {
+            "levels": [int(lv) for lv in ckpt["levels"]],
+            "level_kinds": list(ckpt["level_kinds"]),
+            "sparsity": int(ckpt["sparsity"]),
+            "coherence_thresh": float(ckpt.get("coherence_thresh", 0.60)),
+            "prefix_len": int(ckpt["prefix_len"]),
+            "steps": int(ckpt.get("steps", 60000)),
+            "total_params": int(ckpt.get("total_params", 197_280_000)),
+            "non_emb_params": int(ckpt.get("non_emb_params", 139_040_000)),
+        }
+        self.fren_v2_loaded = True
+        return round((time.perf_counter() - t0) * 1000.0, 1)
+
+    @torch.inference_mode()
+    def translate_fren_v2(
+        self,
+        french: str,
+        reference: str = "",
+        decode_mode: str = "hard_l0_soft_all",
+        soft_ema_temp: float = 1.0,
+        soft_omp_temp: float = 0.5,
+        cfg_scale: float = 0.0,
+    ) -> dict[str, Any]:
+        if not french.strip():
+            raise ValueError("French source text must not be empty.")
+        mode_map = {
+            "hard_l0_soft_all": (True, True, True),
+            "soft_all": (True, True, False),
+            "soft_ema": (True, False, False),
+            "hard": (False, False, False),
+        }
+        if decode_mode not in mode_map:
+            raise ValueError(f"Unsupported decode_mode: {decode_mode!r}")
+        soft_ema, soft_omp, hard_l0 = mode_map[decode_mode]
+        soft_ema_temp = float(max(0.1, min(soft_ema_temp, 1.5)))
+        soft_omp_temp = float(max(0.1, min(soft_omp_temp, 1.5)))
+        cfg_scale = float(max(0.0, min(cfg_scale, 1.5)))
+
+        with _MPS_LOCK:
+            first_load_ms = self._ensure_fren_v2_loaded()
+            dev = self._fren_v2_device
+            tok = self._fren_v2_tok
+            s1 = self._fren_v2_s1
+            gen = self._fren_v2_gen
+            eos_id = self._fren_v2_eos_id
+            pad_id = self._fren_v2_pad_id
+            meta = self._fren_v2_meta
+            prefix_len = int(meta["prefix_len"])
+
+            self._sync_device(dev)
+            t0 = time.perf_counter()
+            src_ids = tok(
+                french.strip(),
+                add_special_tokens=False,
+                truncation=True,
+                max_length=prefix_len,
+            )["input_ids"]
+            n_src_tokens = len(src_ids)
+            if n_src_tokens == 0:
+                raise ValueError("French source text encoded to zero tokens.")
+            padded = src_ids + [pad_id] * (prefix_len - n_src_tokens)
+            prefix = torch.tensor([padded], dtype=torch.long)
+
+            _, traj_ids = generate_v2_batch(
+                gen,
+                s1,
+                prefix,
+                pad_id,
+                dev,
+                self._fren_v2_dicts,
+                soft_ema=soft_ema,
+                soft_ema_temp=soft_ema_temp,
+                soft_omp=soft_omp,
+                soft_omp_temp=soft_omp_temp,
+                coherence_thresh=float(meta["coherence_thresh"]),
+                hard_l0=hard_l0,
+                cfg_scale=cfg_scale,
+                cfg_omp=True,
+                eos_id=eos_id,
+                return_trajectory=True,
+            )
+
+            level_texts = [decode_qwen_ids(tok, step_ids[0], eos_id, pad_id) for step_ids in traj_ids]
+            final_text = level_texts[-1]
+            ref_clean = reference.strip()
+            level_bleus = [_sentence_bleu4(ref_clean, lt) for lt in level_texts] if ref_clean else [None] * len(level_texts)
+            bleu4 = level_bleus[-1] if ref_clean else None
+            self._sync_device(dev)
+            translate_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+            return {
+                "elapsed_ms": translate_ms,
+                "first_load_ms": first_load_ms,
+                "device": self.fren_v2_device_name,
+                "n_src_tokens": n_src_tokens,
+                "levels": list(meta["levels"]),
+                "level_kinds": list(meta["level_kinds"]),
+                "sparsity": int(meta["sparsity"]),
+                "level_texts": level_texts,
+                "level_bleus": level_bleus,
+                "translation": final_text,
+                "bleu4": bleu4,
+                "decode_mode": decode_mode,
+                "soft_ema_temp": soft_ema_temp,
+                "soft_omp_temp": soft_omp_temp,
+                "cfg_scale": cfg_scale,
+                "steps": int(meta["steps"]),
+                "total_params_M": round(float(meta["total_params"]) / 1e6, 2),
+                "non_emb_params_M": round(float(meta["non_emb_params"]) / 1e6, 2),
+            }
+
     def domain_reconstruct(self, text: str) -> dict[str, Any]:
         return self.domain.reconstruct(text)
 
@@ -3234,6 +3498,28 @@ class WMT14Runtime:
             "official_available": self.official_available,
             "official_loaded": self.official_loaded,
             "official_device": self.official_device_name,
+            "fren_v2_available": self.fren_v2_available,
+            "fren_v2_loaded": self.fren_v2_loaded,
+            "fren_v2_device": self.fren_v2_device_name,
+            "fren_v2_presets": self.fren_v2_presets,
+            "fren_v2_summary": {
+                "variant": "k7_s4",
+                "levels": [1, 4, 8, 16, 28, 44, 64],
+                "level_kinds": ["ema", "ema", "ema", "ema", "ema", "omp", "omp"],
+                "sparsity": 4,
+                "steps": 60000,
+                "total_params_M": 197.28,
+                "non_emb_params_M": 139.04,
+                "bleu_hard": 14.84,
+                "bleu_soft_all": 16.48,
+                "bleu_hard_l0_soft_all": 17.37,
+                "bleu_lc_hard_l0_soft_all": 17.89,
+                "bleu_hard_l0_cfg05": 17.38,
+                "bleu_lc_hard_l0_cfg05": 17.97,
+                "chrf_hard_l0_soft_all": 43.84,
+                "chrf_hard_l0_cfg05": 44.90,
+                "l40s_ms_per_sent": 2.83,
+            },
             "domain_available": self.domain_available,
             "domain_variants": self.active_domain_specs,
             "presets": self.presets,

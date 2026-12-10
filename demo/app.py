@@ -210,6 +210,17 @@ def make_handler(
                             run_omp_probe=bool(body.get("run_omp_probe", True)),
                         )
                     )
+                elif path == "/api/wmt14/fren/translate":
+                    self._send_json(
+                        wmt14_runtime.translate_fren_v2(
+                            str(body.get("french", "")),
+                            reference=str(body.get("reference", "")),
+                            decode_mode=str(body.get("decode_mode", "hard_l0_soft_all")),
+                            soft_ema_temp=float(body.get("soft_ema_temp", 1.0)),
+                            soft_omp_temp=float(body.get("soft_omp_temp", 0.5)),
+                            cfg_scale=float(body.get("cfg_scale", 0.0)),
+                        )
+                    )
                 elif path == "/api/wmt14/reconstruct":
                     self._send_json(wmt14_runtime.domain_reconstruct(str(body.get("text", ""))))
                 elif path == "/api/wmt14/perturb":
@@ -260,6 +271,7 @@ def main() -> None:
     parser.add_argument("--ts-large-dir", type=Path, default=ROOT / "artifacts" / "ts_large")
     parser.add_argument("--wmt14-dir", type=Path, default=ROOT / "artifacts" / "wmt14")
     parser.add_argument("--wmt14-data-dir", type=Path, default=ROOT / "data" / "wmt14")
+    parser.add_argument("--fren-v2-dir", type=Path, default=ROOT / "artifacts" / "wmt14_fren_v2")
     parser.add_argument("--sudoku-dir", type=Path, default=ROOT / "artifacts" / "sudoku" / "hard")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
@@ -272,8 +284,8 @@ def main() -> None:
     xsum_runtime = XSumRuntime(args.xsum_dir)
     print(f"Loading Large TinyStories checkpoints from {args.ts_large_dir}...", flush=True)
     ts_large_runtime = LargeTSRuntime(args.ts_large_dir)
-    print(f"Loading WMT14 Domain Lab + configuring Official 264M Translator from {args.wmt14_dir}...", flush=True)
-    wmt14_runtime = WMT14Runtime(args.ckpt_dir, args.wmt14_dir, args.wmt14_data_dir)
+    print(f"Loading WMT14 Domain Lab + configuring Official 264M & Fr->En SNCM from {args.wmt14_dir}...", flush=True)
+    wmt14_runtime = WMT14Runtime(args.ckpt_dir, args.wmt14_dir, args.wmt14_data_dir, fren_v2_dir=args.fren_v2_dir)
     sudoku_runtime = SudokuRuntime(args.sudoku_dir)
     print(
         f"Ready in {time.perf_counter() - t0:.2f}s "
@@ -283,6 +295,7 @@ def main() -> None:
         f"TS-Large={'ON (' + str(len(ts_large_runtime.active_specs)) + ' models on ' + ts_large_runtime.device_name + ')' if ts_large_runtime.available else 'OFF'}, "
         f"WMT14-Domain={'ON (' + str(len(wmt14_runtime.active_domain_specs)) + ' models)' if wmt14_runtime.domain_available else 'OFF'}, "
         f"WMT14-Official={'LAZY on ' + wmt14_runtime.official_device_name if wmt14_runtime.official_available else 'OFF'}, "
+        f"WMT14-FrEn-v2={'LAZY on ' + wmt14_runtime.fren_v2_device_name if wmt14_runtime.fren_v2_available else 'OFF'}, "
         f"Sudoku={'LAZY on ' + sudoku_runtime.device_name if sudoku_runtime.available else 'OFF'}). "
         f"Open http://{args.host}:{args.port}",
         flush=True,
