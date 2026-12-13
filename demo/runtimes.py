@@ -2776,6 +2776,8 @@ class WMT14Runtime:
         self.fren_v2_available = False
         self.fren_v2_loaded = False
         self.fren_v2_device_name = str(_pick_demo_device())
+        self.fren_v2_variants: list[str] = []
+        self._fren_v2_models: dict[str, dict[str, Any]] = {}
         self._fren_v2_s1 = None
         self._fren_v2_gen = None
         self._fren_v2_tok = None
@@ -2798,12 +2800,14 @@ class WMT14Runtime:
         ):
             self.official_available = True
 
-        if (
-            _WMT14_FREN_V2_DEPS_OK
-            and (self.fren_v2_dir / "stage1_k7_s4.pt").exists()
-            and (self.fren_v2_dir / "stage2_v2_k7_s4.pt").exists()
-        ):
-            self.fren_v2_available = True
+        if _WMT14_FREN_V2_DEPS_OK:
+            for cand in ("k7_s4", "k11_ema", "k8_s2_v2k"):
+                if (
+                    (self.fren_v2_dir / f"stage1_{cand}.pt").exists()
+                    and (self.fren_v2_dir / f"stage2_v2_{cand}.pt").exists()
+                ):
+                    self.fren_v2_variants.append(cand)
+            self.fren_v2_available = len(self.fren_v2_variants) > 0
 
     @property
     def domain_available(self) -> bool:
@@ -3335,23 +3339,39 @@ class WMT14Runtime:
             },
         ]
 
-    def _ensure_fren_v2_loaded(self) -> float:
-        if self.fren_v2_loaded:
-            return 0.0
-        if not self.fren_v2_available:
-            raise RuntimeError("WMT14 Fr->En v2 checkpoints are not available in artifacts/wmt14_fren_v2/.")
+    def _ensure_fren_v2_loaded(self, variant: str = "k7_s4") -> tuple[dict[str, Any], float]:
+        if variant in self._fren_v2_models:
+            return self._fren_v2_models[variant], 0.0
+        # Backward-compat hook for tests that wire legacy single-model mocks directly.
+        if self.fren_v2_loaded and self._fren_v2_meta and variant not in self.fren_v2_variants:
+            return {
+                "s1": self._fren_v2_s1,
+                "gen": self._fren_v2_gen,
+                "dicts": self._fren_v2_dicts,
+                "eos_id": self._fren_v2_eos_id,
+                "pad_id": self._fren_v2_pad_id,
+                "device": self._fren_v2_device,
+                "meta": self._fren_v2_meta,
+            }, 0.0
+        if not self.fren_v2_available or variant not in self.fren_v2_variants:
+            raise RuntimeError(f"WMT14 Fr->En v2 variant {variant!r} checkpoints are not available in {self.fren_v2_dir}.")
         t0 = time.perf_counter()
         dev = _pick_demo_device()
-        tok, eos_id, pad_id = get_qwen_tokenizer()
-        s1, _ = load_fren_v2_stage1(str(self.fren_v2_dir / "stage1_k7_s4.pt"), dev)
+        if self._fren_v2_tok is None:
+            tok, eos_id, pad_id = get_qwen_tokenizer()
+            self._fren_v2_tok = tok
+            self._fren_v2_eos_id = int(eos_id)
+            self._fren_v2_pad_id = int(pad_id)
+        s1, _ = load_fren_v2_stage1(str(self.fren_v2_dir / f"stage1_{variant}.pt"), dev)
         dicts_norm = get_normalized_dicts(s1.vq)
-        ckpt = torch.load(self.fren_v2_dir / "stage2_v2_k7_s4.pt", map_location="cpu", weights_only=False)
+        ckpt = torch.load(self.fren_v2_dir / f"stage2_v2_{variant}.pt", map_location="cpu", weights_only=False)
+        codebook_v = ckpt.get("codebook_vs", int(ckpt["codebook_v"]))
         gen = WMT14OptionAGenerator(
             in_vocab_size=int(ckpt["in_vocab_size"]),
             vqvae_embed_dim=int(s1.embed_dim),
             levels=list(ckpt["levels"]),
             level_kinds=list(ckpt["level_kinds"]),
-            codebook_v=int(ckpt["codebook_v"]),
+            codebook_v=codebook_v,
             sparsity=int(ckpt["sparsity"]),
             head_mode=str(ckpt["head_mode"]),
             prefix_len=int(ckpt["prefix_len"]),
@@ -3365,39 +3385,132 @@ class WMT14Runtime:
         for p in gen.parameters():
             p.requires_grad_(False)
 
-        self._fren_v2_s1 = s1
-        self._fren_v2_gen = gen
-        self._fren_v2_tok = tok
-        self._fren_v2_eos_id = int(ckpt.get("eos_id", eos_id))
-        self._fren_v2_pad_id = int(ckpt.get("pad_id", pad_id))
-        self._fren_v2_dicts = dicts_norm
-        self._fren_v2_device = dev
-        self.fren_v2_device_name = str(dev)
-        self._fren_v2_meta = {
-            "levels": [int(lv) for lv in ckpt["levels"]],
-            "level_kinds": list(ckpt["level_kinds"]),
-            "sparsity": int(ckpt["sparsity"]),
-            "coherence_thresh": float(ckpt.get("coherence_thresh", 0.60)),
-            "prefix_len": int(ckpt["prefix_len"]),
-            "steps": int(ckpt.get("steps", 60000)),
-            "total_params": int(ckpt.get("total_params", 197_280_000)),
-            "non_emb_params": int(ckpt.get("non_emb_params", 139_040_000)),
+        bundle = {
+            "s1": s1,
+            "gen": gen,
+            "dicts": dicts_norm,
+            "eos_id": int(ckpt.get("eos_id", self._fren_v2_eos_id)),
+            "pad_id": int(ckpt.get("pad_id", self._fren_v2_pad_id)),
+            "device": dev,
+            "meta": {
+                "variant": variant,
+                "levels": [int(lv) for lv in ckpt["levels"]],
+                "level_kinds": list(ckpt["level_kinds"]),
+                "sparsity": int(ckpt["sparsity"]),
+                "coherence_thresh": float(ckpt.get("coherence_thresh", 0.60)),
+                "prefix_len": int(ckpt["prefix_len"]),
+                "steps": int(ckpt.get("steps", 50000)),
+                "total_params": int(ckpt.get("total_params", 0)),
+                "non_emb_params": int(ckpt.get("non_emb_params", 0)),
+            },
         }
+        self._fren_v2_models[variant] = bundle
+        self.fren_v2_device_name = str(dev)
         self.fren_v2_loaded = True
-        return round((time.perf_counter() - t0) * 1000.0, 1)
+        return bundle, round((time.perf_counter() - t0) * 1000.0, 1)
+
+    def _run_fren_v2_single(
+        self,
+        variant: str,
+        french: str,
+        ref_clean: str,
+        decode_mode: str,
+        soft_ema: bool,
+        soft_omp: bool,
+        hard_l0: bool,
+        soft_ema_temp: float,
+        soft_omp_temp: float,
+        cfg_scale: float,
+    ) -> dict[str, Any]:
+        bundle, first_load_ms = self._ensure_fren_v2_loaded(variant)
+        dev = bundle["device"]
+        tok = self._fren_v2_tok
+        s1 = bundle["s1"]
+        gen = bundle["gen"]
+        eos_id = bundle["eos_id"]
+        pad_id = bundle["pad_id"]
+        meta = bundle["meta"]
+        prefix_len = int(meta["prefix_len"])
+        has_omp = any(k == "omp" for k in meta["level_kinds"])
+
+        self._sync_device(dev)
+        t0 = time.perf_counter()
+        src_ids = tok(
+            french.strip(),
+            add_special_tokens=False,
+            truncation=True,
+            max_length=prefix_len,
+        )["input_ids"]
+        n_src_tokens = len(src_ids)
+        if n_src_tokens == 0:
+            raise ValueError("French source text encoded to zero tokens.")
+        padded = src_ids + [pad_id] * (prefix_len - n_src_tokens)
+        prefix = torch.tensor([padded], dtype=torch.long)
+
+        _, traj_ids = generate_v2_batch(
+            gen,
+            s1,
+            prefix,
+            pad_id,
+            dev,
+            bundle["dicts"],
+            soft_ema=soft_ema,
+            soft_ema_temp=soft_ema_temp,
+            soft_omp=(soft_omp and has_omp),
+            soft_omp_temp=soft_omp_temp,
+            coherence_thresh=float(meta["coherence_thresh"]),
+            hard_l0=hard_l0,
+            cfg_scale=cfg_scale,
+            cfg_omp=True,
+            eos_id=eos_id,
+            return_trajectory=True,
+        )
+
+        level_texts = [decode_qwen_ids(tok, step_ids[0], eos_id, pad_id) for step_ids in traj_ids]
+        final_text = level_texts[-1]
+        level_bleus = [_sentence_bleu4(ref_clean, lt) for lt in level_texts] if ref_clean else [None] * len(level_texts)
+        bleu4 = level_bleus[-1] if ref_clean else None
+        self._sync_device(dev)
+        translate_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+        return {
+            "variant": variant,
+            "elapsed_ms": translate_ms,
+            "first_load_ms": first_load_ms,
+            "device": self.fren_v2_device_name,
+            "n_src_tokens": n_src_tokens,
+            "levels": list(meta["levels"]),
+            "level_kinds": list(meta["level_kinds"]),
+            "sparsity": int(meta["sparsity"]),
+            "level_texts": level_texts,
+            "level_bleus": level_bleus,
+            "translation": final_text,
+            "bleu4": bleu4,
+            "decode_mode": decode_mode,
+            "soft_ema_temp": soft_ema_temp,
+            "soft_omp_temp": soft_omp_temp,
+            "cfg_scale": cfg_scale,
+            "steps": int(meta["steps"]),
+            "total_params_M": round(float(meta["total_params"]) / 1e6, 2),
+            "non_emb_params_M": round(float(meta["non_emb_params"]) / 1e6, 2),
+        }
 
     @torch.inference_mode()
     def translate_fren_v2(
         self,
         french: str,
         reference: str = "",
+        variant: str = "k7_s4",
         decode_mode: str = "hard_l0_soft_all",
         soft_ema_temp: float = 1.0,
         soft_omp_temp: float = 0.5,
         cfg_scale: float = 0.0,
+        compare: bool = False,
     ) -> dict[str, Any]:
         if not french.strip():
             raise ValueError("French source text must not be empty.")
+        if variant not in ("k7_s4", "k11_ema", "k8_s2_v2k"):
+            raise ValueError(f"Unsupported Fr->En v2 variant: {variant!r}")
         mode_map = {
             "hard_l0_soft_all": (True, True, True),
             "soft_all": (True, True, False),
@@ -3410,79 +3523,21 @@ class WMT14Runtime:
         soft_ema_temp = float(max(0.1, min(soft_ema_temp, 1.5)))
         soft_omp_temp = float(max(0.1, min(soft_omp_temp, 1.5)))
         cfg_scale = float(max(0.0, min(cfg_scale, 1.5)))
+        ref_clean = reference.strip()
 
         with _MPS_LOCK:
-            first_load_ms = self._ensure_fren_v2_loaded()
-            dev = self._fren_v2_device
-            tok = self._fren_v2_tok
-            s1 = self._fren_v2_s1
-            gen = self._fren_v2_gen
-            eos_id = self._fren_v2_eos_id
-            pad_id = self._fren_v2_pad_id
-            meta = self._fren_v2_meta
-            prefix_len = int(meta["prefix_len"])
-
-            self._sync_device(dev)
-            t0 = time.perf_counter()
-            src_ids = tok(
-                french.strip(),
-                add_special_tokens=False,
-                truncation=True,
-                max_length=prefix_len,
-            )["input_ids"]
-            n_src_tokens = len(src_ids)
-            if n_src_tokens == 0:
-                raise ValueError("French source text encoded to zero tokens.")
-            padded = src_ids + [pad_id] * (prefix_len - n_src_tokens)
-            prefix = torch.tensor([padded], dtype=torch.long)
-
-            _, traj_ids = generate_v2_batch(
-                gen,
-                s1,
-                prefix,
-                pad_id,
-                dev,
-                self._fren_v2_dicts,
-                soft_ema=soft_ema,
-                soft_ema_temp=soft_ema_temp,
-                soft_omp=soft_omp,
-                soft_omp_temp=soft_omp_temp,
-                coherence_thresh=float(meta["coherence_thresh"]),
-                hard_l0=hard_l0,
-                cfg_scale=cfg_scale,
-                cfg_omp=True,
-                eos_id=eos_id,
-                return_trajectory=True,
+            primary = self._run_fren_v2_single(
+                variant, french, ref_clean, decode_mode,
+                soft_ema, soft_omp, hard_l0, soft_ema_temp, soft_omp_temp, cfg_scale,
             )
-
-            level_texts = [decode_qwen_ids(tok, step_ids[0], eos_id, pad_id) for step_ids in traj_ids]
-            final_text = level_texts[-1]
-            ref_clean = reference.strip()
-            level_bleus = [_sentence_bleu4(ref_clean, lt) for lt in level_texts] if ref_clean else [None] * len(level_texts)
-            bleu4 = level_bleus[-1] if ref_clean else None
-            self._sync_device(dev)
-            translate_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-
-            return {
-                "elapsed_ms": translate_ms,
-                "first_load_ms": first_load_ms,
-                "device": self.fren_v2_device_name,
-                "n_src_tokens": n_src_tokens,
-                "levels": list(meta["levels"]),
-                "level_kinds": list(meta["level_kinds"]),
-                "sparsity": int(meta["sparsity"]),
-                "level_texts": level_texts,
-                "level_bleus": level_bleus,
-                "translation": final_text,
-                "bleu4": bleu4,
-                "decode_mode": decode_mode,
-                "soft_ema_temp": soft_ema_temp,
-                "soft_omp_temp": soft_omp_temp,
-                "cfg_scale": cfg_scale,
-                "steps": int(meta["steps"]),
-                "total_params_M": round(float(meta["total_params"]) / 1e6, 2),
-                "non_emb_params_M": round(float(meta["non_emb_params"]) / 1e6, 2),
-            }
+            if compare:
+                partner = "k11_ema" if variant != "k11_ema" else "k7_s4"
+                if partner in self.fren_v2_variants:
+                    primary["comparison"] = self._run_fren_v2_single(
+                        partner, french, ref_clean, decode_mode,
+                        soft_ema, soft_omp, hard_l0, soft_ema_temp, soft_omp_temp, cfg_scale,
+                    )
+            return primary
 
     def domain_reconstruct(self, text: str) -> dict[str, Any]:
         return self.domain.reconstruct(text)
@@ -3494,16 +3549,10 @@ class WMT14Runtime:
         return self.domain.generate(seed, temperature)
 
     def metadata(self) -> dict[str, Any]:
-        return {
-            "official_available": self.official_available,
-            "official_loaded": self.official_loaded,
-            "official_device": self.official_device_name,
-            "fren_v2_available": self.fren_v2_available,
-            "fren_v2_loaded": self.fren_v2_loaded,
-            "fren_v2_device": self.fren_v2_device_name,
-            "fren_v2_presets": self.fren_v2_presets,
-            "fren_v2_summary": {
+        fren_summaries = {
+            "k7_s4": {
                 "variant": "k7_s4",
+                "label": "SNCM K=7 (5 EMA + 2 OMP s=4)",
                 "levels": [1, 4, 8, 16, 28, 44, 64],
                 "level_kinds": ["ema", "ema", "ema", "ema", "ema", "omp", "omp"],
                 "sparsity": 4,
@@ -3518,8 +3567,41 @@ class WMT14Runtime:
                 "bleu_lc_hard_l0_cfg05": 17.97,
                 "chrf_hard_l0_soft_all": 43.84,
                 "chrf_hard_l0_cfg05": 44.90,
+                "rep_pct": 5.3,
                 "l40s_ms_per_sent": 2.83,
             },
+            "k11_ema": {
+                "variant": "k11_ema",
+                "label": "EMA K=11 Baseline (11 EMA)",
+                "levels": [1, 4, 8, 14, 20, 26, 32, 40, 48, 56, 64],
+                "level_kinds": ["ema"] * 11,
+                "sparsity": 1,
+                "steps": 50000,
+                "total_params_M": 178.55,
+                "non_emb_params_M": 120.31,
+                "bleu_hard": 17.72,
+                "bleu_soft_all": 20.35,
+                "bleu_hard_l0_soft_all": 20.96,
+                "bleu_lc_hard_l0_soft_all": 21.58,
+                "bleu_hard_l0_cfg025": 21.12,
+                "bleu_lc_hard_l0_cfg025": 21.79,
+                "chrf_hard_l0_soft_all": 47.09,
+                "chrf_hard_l0_cfg025": 47.78,
+                "rep_pct": 1.8,
+                "l40s_ms_per_sent": 4.23,
+            },
+        }
+        return {
+            "official_available": self.official_available,
+            "official_loaded": self.official_loaded,
+            "official_device": self.official_device_name,
+            "fren_v2_available": self.fren_v2_available,
+            "fren_v2_loaded": self.fren_v2_loaded,
+            "fren_v2_variants": list(self.fren_v2_variants),
+            "fren_v2_device": self.fren_v2_device_name,
+            "fren_v2_presets": self.fren_v2_presets,
+            "fren_v2_summary": fren_summaries["k7_s4"],
+            "fren_v2_summaries": fren_summaries,
             "domain_available": self.domain_available,
             "domain_variants": self.active_domain_specs,
             "presets": self.presets,

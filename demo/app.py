@@ -215,10 +215,12 @@ def make_handler(
                         wmt14_runtime.translate_fren_v2(
                             str(body.get("french", "")),
                             reference=str(body.get("reference", "")),
+                            variant=str(body.get("variant", "k7_s4")),
                             decode_mode=str(body.get("decode_mode", "hard_l0_soft_all")),
                             soft_ema_temp=float(body.get("soft_ema_temp", 1.0)),
                             soft_omp_temp=float(body.get("soft_omp_temp", 0.5)),
                             cfg_scale=float(body.get("cfg_scale", 0.0)),
+                            compare=bool(body.get("compare", False)),
                         )
                     )
                 elif path == "/api/wmt14/reconstruct":
@@ -295,7 +297,7 @@ def main() -> None:
         f"TS-Large={'ON (' + str(len(ts_large_runtime.active_specs)) + ' models on ' + ts_large_runtime.device_name + ')' if ts_large_runtime.available else 'OFF'}, "
         f"WMT14-Domain={'ON (' + str(len(wmt14_runtime.active_domain_specs)) + ' models)' if wmt14_runtime.domain_available else 'OFF'}, "
         f"WMT14-Official={'LAZY on ' + wmt14_runtime.official_device_name if wmt14_runtime.official_available else 'OFF'}, "
-        f"WMT14-FrEn-v2={'LAZY on ' + wmt14_runtime.fren_v2_device_name if wmt14_runtime.fren_v2_available else 'OFF'}, "
+        f"WMT14-FrEn-v2={'LAZY (' + ','.join(wmt14_runtime.fren_v2_variants) + ' on ' + wmt14_runtime.fren_v2_device_name + ')' if wmt14_runtime.fren_v2_available else 'OFF'}, "
         f"Sudoku={'LAZY on ' + sudoku_runtime.device_name if sudoku_runtime.available else 'OFF'}). "
         f"Open http://{args.host}:{args.port}",
         flush=True,

@@ -505,6 +505,86 @@ def test_wmt14_fren_v2_runtime_and_http_route(tmp_path: Path, monkeypatch):
         assert captured["soft_omp"] is True
         assert captured["cfg_scale"] == pytest.approx(0.5)
         assert captured["return_trajectory"] is True
+
+        # Multi-variant compare=True: wire k7_s4 + k11_ema and verify EMA-only suppresses soft_omp
+        calls = []
+
+        def _fake_generate_multi(gen, s1, prefix, pad_id, dev, dicts, **kwargs):
+            calls.append((gen, dict(kwargs)))
+            if gen == "gen_k11":
+                traj = [torch.tensor([[2, 1, 0, 0]]), torch.tensor([[2, 3, 1, 0]]), torch.tensor([[2, 3, 4, 1]])]
+            else:
+                traj = [torch.tensor([[2, 3, 1, 0]]), torch.tensor([[2, 3, 4, 1]])]
+            return traj[-1], traj
+
+        monkeypatch.setattr(rt_mod, "generate_v2_batch", _fake_generate_multi)
+        wmt_rt.fren_v2_variants = ["k7_s4", "k11_ema"]
+        wmt_rt._fren_v2_models = {
+            "k7_s4": {
+                "s1": "s1_k7",
+                "gen": "gen_k7",
+                "dicts": None,
+                "eos_id": 1,
+                "pad_id": 0,
+                "device": torch.device("cpu"),
+                "meta": dict(wmt_rt._fren_v2_meta, variant="k7_s4"),
+            },
+            "k11_ema": {
+                "s1": "s1_k11",
+                "gen": "gen_k11",
+                "dicts": None,
+                "eos_id": 1,
+                "pad_id": 0,
+                "device": torch.device("cpu"),
+                "meta": {
+                    "variant": "k11_ema",
+                    "levels": [1, 4, 8],
+                    "level_kinds": ["ema", "ema", "ema"],
+                    "sparsity": 1,
+                    "coherence_thresh": 0.60,
+                    "prefix_len": 8,
+                    "steps": 50000,
+                    "total_params": 178_550_000,
+                    "non_emb_params": 120_310_000,
+                },
+            },
+        }
+        assert wmt_rt.metadata()["fren_v2_summaries"]["k11_ema"]["bleu_hard_l0_soft_all"] == pytest.approx(20.96)
+
+        req_cmp = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/wmt14/fren/translate",
+            data=json.dumps({
+                "french": "Bonjour le monde",
+                "reference": "hello world",
+                "variant": "k7_s4",
+                "compare": True,
+                "decode_mode": "hard_l0_soft_all",
+                "cfg_scale": 0.0,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_cmp) as resp:
+            assert resp.status == 200
+            out_cmp = json.loads(resp.read().decode("utf-8"))
+        assert out_cmp["variant"] == "k7_s4"
+        assert "comparison" in out_cmp
+        assert out_cmp["comparison"]["variant"] == "k11_ema"
+        assert len(out_cmp["comparison"]["level_texts"]) == 3
+        assert len(calls) == 2
+        assert calls[0][0] == "gen_k7" and calls[0][1]["soft_omp"] is True and calls[0][1]["hard_l0"] is True
+        assert calls[1][0] == "gen_k11" and calls[1][1]["soft_omp"] is False and calls[1][1]["hard_l0"] is True
+
+        # Invalid variant -> 400
+        req_bad = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/wmt14/fren/translate",
+            data=json.dumps({"french": "Bonjour", "variant": "unknown_variant"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req_bad)
+        assert exc_info.value.code == 400
     finally:
         server.shutdown()
         server.server_close()

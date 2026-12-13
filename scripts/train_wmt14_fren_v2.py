@@ -105,6 +105,13 @@ V2_VARIANTS = {
         "sparsity": 1,
         "head_mode": "independent",
     },
+    "k8_s2_v2k": {
+        "levels": [1, 4, 8, 14, 22, 32, 48, 64],
+        "kinds": ["ema"] * 6 + ["omp"] * 2,
+        "sparsity": 2,
+        "head_mode": "coupled",
+        "vocab_sizes": [4096] * 6 + [2048] * 2,
+    },
 }
 
 
@@ -506,7 +513,7 @@ def build_v2_stage1(variant: str, coherence_thresh: float = 0.60):
         pre_quant_dropout=S1_PRE_QUANT_DROPOUT,
         use_qk_norm=True,
     )
-    vocab_sizes = [S1_CODEBOOK_V] * len(levels)
+    vocab_sizes = list(spec.get("vocab_sizes", [S1_CODEBOOK_V] * len(levels)))
     model = VQVAE(
         **common,
         vqvae_vocab_size=vocab_sizes,
@@ -754,7 +761,7 @@ class WMT14OptionAGenerator(nn.Module):
         vqvae_embed_dim: int,
         levels: list[int],
         level_kinds: list[str],
-        codebook_v: int,
+        codebook_v: int | list[int],
         sparsity: int = 4,
         head_mode: str = "coupled",
         prefix_len: int = PREFIX_LEN,
@@ -770,7 +777,13 @@ class WMT14OptionAGenerator(nn.Module):
         self.vqvae_embed_dim = int(vqvae_embed_dim)
         self.levels = list(levels)
         self.level_kinds = list(level_kinds)
-        self.codebook_v = int(codebook_v)
+        if isinstance(codebook_v, (list, tuple)):
+            if len(codebook_v) != len(self.levels):
+                raise ValueError(f"codebook_v length {len(codebook_v)} != len(levels) {len(self.levels)}")
+            self.codebook_vs = [int(v) for v in codebook_v]
+        else:
+            self.codebook_vs = [int(codebook_v)] * len(self.levels)
+        self.codebook_v = self.codebook_vs[0]
         self.sparsity = int(sparsity)
         self.head_mode = head_mode
         self.prefix_len = int(prefix_len)
@@ -829,16 +842,16 @@ class WMT14OptionAGenerator(nn.Module):
         self.register_buffer("attn_mask", full_mask.contiguous(), persistent=False)
 
         heads = []
-        for kind in self.level_kinds:
+        for kind, v_i in zip(self.level_kinds, self.codebook_vs):
             if kind == "ema":
-                heads.append(nn.Linear(n_embd, self.codebook_v))
+                heads.append(nn.Linear(n_embd, v_i))
             else:
                 if head_mode == "coupled":
-                    heads.append(CoupledMultiAtomHead(n_embd, vqvae_embed_dim, self.codebook_v, self.sparsity))
+                    heads.append(CoupledMultiAtomHead(n_embd, vqvae_embed_dim, v_i, self.sparsity))
                 elif head_mode == "shared_coupled":
-                    heads.append(SharedCoupledMultiAtomHead(n_embd, vqvae_embed_dim, self.codebook_v, self.sparsity))
+                    heads.append(SharedCoupledMultiAtomHead(n_embd, vqvae_embed_dim, v_i, self.sparsity))
                 else:
-                    heads.append(IndependentMultiAtomHead(n_embd, self.codebook_v, self.sparsity))
+                    heads.append(IndependentMultiAtomHead(n_embd, v_i, self.sparsity))
         self.level_heads = nn.ModuleList(heads)
 
         for pn, p in self.named_parameters():
@@ -1429,6 +1442,7 @@ def cmd_stage2(args):
     frozen_s1, s1_ckpt = load_stage1_checkpoint(s1_ckpt_path, device)
     levels = list(frozen_s1.vq.levels)
     level_kinds = vq_level_kinds(frozen_s1.vq)
+    codebook_vs = [int(v) for v in frozen_s1.vq.vqvae_vocab_sizes]
     sparsity = int(s1_ckpt.get("sparsity", getattr(frozen_s1.vq, "sparsity", 1)))
     coh_thresh = float(s1_ckpt.get("coherence_thresh", 0.60))
     dicts_norm = get_normalized_dicts(frozen_s1.vq)
@@ -1443,7 +1457,7 @@ def cmd_stage2(args):
         vqvae_embed_dim=frozen_s1.embed_dim,
         levels=levels,
         level_kinds=level_kinds,
-        codebook_v=S1_CODEBOOK_V,
+        codebook_v=codebook_vs,
         sparsity=sparsity,
         head_mode=head_mode,
         prefix_len=PREFIX_LEN,
@@ -1459,9 +1473,15 @@ def cmd_stage2(args):
     total_params = sum(p.numel() for p in gen.parameters())
     non_emb_params = sum(p.numel() for n, p in gen.named_parameters() if not n.startswith("prefix_wte"))
     eff_bs = args.micro_batch_size * args.grad_accum
+    if args.loss_weighting == "pos":
+        total_pos = float(sum(levels))
+        level_ce_weights = [len(levels) * (float(lv) / total_pos) for lv in levels]
+    else:
+        level_ce_weights = [1.0] * len(levels)
     print(
         f"\n[v2:s2:{variant}] total_params={total_params/1e6:.2f}M (non_prefix_emb={non_emb_params/1e6:.2f}M) "
-        f"levels={levels} kinds={level_kinds} s={sparsity} head={head_mode} "
+        f"levels={levels} kinds={level_kinds} vs={codebook_vs} s={sparsity} head={head_mode} "
+        f"loss_w={args.loss_weighting} ({[round(w, 2) for w in level_ce_weights]}) "
         f"steps={args.steps} eff_bs={eff_bs} ({args.micro_batch_size}x{args.grad_accum}) "
         f"n_train={train_src.shape[0]:,} prefix_drop={args.prefix_drop_prob} device={device}",
         flush=True,
@@ -1514,7 +1534,9 @@ def cmd_stage2(args):
             "level_kinds": level_kinds,
             "sparsity": sparsity,
             "coherence_thresh": coh_thresh,
-            "codebook_v": S1_CODEBOOK_V,
+            "codebook_v": codebook_vs[0],
+            "codebook_vs": codebook_vs,
+            "loss_weighting": args.loss_weighting,
             "prefix_len": PREFIX_LEN,
             "n_embd": args.n_embd,
             "n_layer": args.n_layer,
@@ -1612,20 +1634,22 @@ def cmd_stage2(args):
                 ce_loss = 0.0
                 alpha_loss = 0.0
                 for li in range(len(levels)):
+                    w_li = level_ce_weights[li]
+                    v_li = codebook_vs[li]
                     if level_kinds[li] == "omp":
                         logits_list, alpha_pred = outputs[li]
                         tgt_sup, tgt_alp = targets[li]
                         lv_ce = sum(
                             F.cross_entropy(
-                                lk.reshape(-1, S1_CODEBOOK_V), tgt_sup[..., k].reshape(-1)
+                                lk.reshape(-1, v_li), tgt_sup[..., k].reshape(-1)
                             )
                             for k, lk in enumerate(logits_list)
                         ) / float(len(logits_list))
-                        ce_loss = ce_loss + lv_ce
+                        ce_loss = ce_loss + w_li * lv_ce
                         alpha_loss = alpha_loss + F.mse_loss(alpha_pred.float(), tgt_alp.float())
                     else:
-                        ce_loss = ce_loss + F.cross_entropy(
-                            outputs[li].reshape(-1, S1_CODEBOOK_V), targets[li].reshape(-1)
+                        ce_loss = ce_loss + w_li * F.cross_entropy(
+                            outputs[li].reshape(-1, v_li), targets[li].reshape(-1)
                         )
                 loss = (ce_loss + alpha_loss) / float(args.grad_accum)
 
@@ -1734,7 +1758,7 @@ def main():
     pp.add_argument("--push-repo", default=None)
 
     p1 = sub.add_parser("stage1")
-    p1.add_argument("--variant", choices=["k7_s4", "k11_ema", "both"], default="both")
+    p1.add_argument("--variant", choices=["k7_s4", "k11_ema", "k8_s2_v2k", "both"], default="both")
     p1.add_argument("--coherence-thresh", type=float, default=0.60)
     p1.add_argument("--steps", type=int, default=25000)
     p1.add_argument("--micro-batch-size", type=int, default=128)
@@ -1747,8 +1771,9 @@ def main():
     p1.add_argument("--push-repo", default=None)
 
     p2 = sub.add_parser("stage2")
-    p2.add_argument("--variant", choices=["k7_s4", "k11_ema"], required=True)
+    p2.add_argument("--variant", choices=["k7_s4", "k11_ema", "k8_s2_v2k"], required=True)
     p2.add_argument("--steps", type=int, default=50000)
+    p2.add_argument("--loss-weighting", choices=["level", "pos"], default="level")
     p2.add_argument("--micro-batch-size", type=int, default=128)
     p2.add_argument("--grad-accum", type=int, default=2)
     p2.add_argument("--n-layer", type=int, default=12)

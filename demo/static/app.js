@@ -9,6 +9,7 @@ const appState = {
   xsumMode: "official",
   xsumDecodeMode: "greedy",
   wmtMode: "deen",
+  wmtFrenVariant: "both",
   wmtFrenDecodeMode: "hard_l0_soft_all",
   tslMode: "probe",
   sudokuMode: "probe",
@@ -1203,6 +1204,28 @@ function initWmtTab(wmtMeta) {
     });
   }
 
+  const availFren = wmtMeta.fren_v2_variants || [];
+  const hasBothFren = availFren.includes("k7_s4") && availFren.includes("k11_ema");
+  appState.wmtFrenVariant = hasBothFren ? "both" : (availFren[0] || "k7_s4");
+  const frenModelField = $("wmt-fren-model-field");
+  const frenModelSeg = $("wmt-fren-model-seg");
+  if (frenModelField) frenModelField.hidden = availFren.length <= 1;
+  if (frenModelSeg) {
+    frenModelSeg.querySelectorAll("button").forEach((btn) => {
+      const fv = btn.dataset.fv;
+      btn.hidden = fv === "both" ? !hasBothFren : !availFren.includes(fv);
+      btn.classList.toggle("active", fv === appState.wmtFrenVariant);
+      btn.addEventListener("click", () => {
+        if (fv === appState.wmtFrenVariant) return;
+        appState.wmtFrenVariant = fv;
+        frenModelSeg.querySelectorAll("button").forEach((b) => {
+          b.classList.toggle("active", b.dataset.fv === appState.wmtFrenVariant);
+        });
+        if (appState.wmtMode === "fren" && canRunCurrentWmtMode()) runWmtTranslate();
+      });
+    });
+  }
+
   const frenDecodeSeg = $("wmt-fren-decode-seg");
   if (frenDecodeSeg) {
     frenDecodeSeg.querySelectorAll("button").forEach((btn) => {
@@ -1301,6 +1324,9 @@ function initWmtTab(wmtMeta) {
 }
 
 function wmtEffectiveMaxSteps(data) {
+  if (data?._is_fren_v2 && data.comparison) {
+    return Math.max(data.level_texts?.length || 1, data.comparison.level_texts?.length || 1);
+  }
   const pLevels = data?.omp_probe?.levels || [];
   if (!pLevels.length) return data?.level_texts?.length || 1;
   const K = pLevels.length;
@@ -1339,7 +1365,7 @@ function renderWmtStep(step, animate) {
   const bleus = w.data.level_bleus || [];
   const levels = w.data.levels || [];
   const K = hasProbe ? pLevels.length : texts.length;
-  const maxStep = hasProbe ? wmtEffectiveMaxSteps(w.data) : K;
+  const maxStep = hasProbe || (w.data._is_fren_v2 && w.data.comparison) ? wmtEffectiveMaxSteps(w.data) : K;
   w.step = Math.max(0, Math.min(step, maxStep - 1));
 
   if (hasProbe) {
@@ -1431,54 +1457,90 @@ function renderWmtStep(step, animate) {
 
     $("wmt-stage-box").innerHTML = `<div style="display:flex;flex-direction:column;gap:14px;">${buildTrack(false)}${buildTrack(true)}</div>`;
   } else {
-    const text = texts[w.step] || "";
-    const prevText = w.step > 0 ? texts[w.step - 1] || "" : "";
-    const prevWords = prevText.trim() ? prevText.trim().split(/\s+/).map(normWord) : [];
-    const words = text.trim() ? text.trim().split(/\s+/) : [];
-    const bleu = bleus[w.step];
-    const levelKinds = w.data.level_kinds || [];
     const isFrenSncm = Boolean(w.data._is_fren_v2);
-    let segsHtml = "";
-    for (let i = 0; i < K; i++) {
-      const kind = levelKinds[i] === "omp" ? "kind-omp" : "kind-ema";
-      const kindTag = isFrenSncm
-        ? levelKinds[i] === "omp"
-          ? `OMP s=${w.data.sparsity || 4}`
-          : i === 0 && w.data.decode_mode === "hard_l0_soft_all"
-            ? "EMA Hard L0"
-            : "EMA"
-        : "EMA";
-      segsHtml += `<button type="button" class="ncm-race__seg ${kind} ${i <= w.step ? "is-complete" : ""} ${i === w.step ? "is-current" : ""}" data-wmt-step="${i}" title="Level ${i + 1}/${K} (${levels[i]} pos · ${kindTag})"></button>`;
-    }
-    const wordsHtml = words.length
-      ? words
-          .map((wd, wi) => {
-            const nw = normWord(wd);
-            const changed = animate && prevWords[wi] !== nw;
-            const isRep = wi > 0 && nw.length > 0 && normWord(words[wi - 1]) === nw;
-            return `<span class="ncm-race__word${changed ? " is-changed" : ""}${isRep ? " is-repeat" : ""}">${esc(wd)}</span>`;
-          })
-          .join("")
-      : `<span class="ncm-race__muted">—</span>`;
-    const scoreHtml = bleu !== null && bleu !== undefined ? `<span><span class="ncm-race__muted">BLEU </span><span class="ncm-race__score">${Number(bleu).toFixed(1)}</span></span>` : "";
-    const devLabel = (w.data.device || "cpu").toUpperCase();
-    const totalGenMs = Math.round(Number(w.data.elapsed_ms || 0));
-    const curGenMs = Math.round(totalGenMs * ((w.step + 1) / K));
-    const genPill = `<span class="ncm-race__speed">${curGenMs} / ${totalGenMs} ms (${esc(devLabel)})</span>`;
-    const meterPct = bleu !== null && bleu !== undefined ? Math.min(100, Math.max(0, Number(bleu))) : Math.round(((w.step + 1) / K) * 100);
-    const curKind = levelKinds[w.step] === "omp" ? `OMP s=${w.data.sparsity || 4}` : (isFrenSncm && w.step === 0 && w.data.decode_mode === "hard_l0_soft_all" ? "EMA Hard L0" : "EMA");
-    const trackTitle = isFrenSncm ? `SNCM Fr→En (K=${K}, ${curKind})` : "Official 264M NCM";
-    $("wmt-stage-box").innerHTML = `
-      <div class="ncm-race__track${isFrenSncm && levelKinds[w.step] === "omp" ? " is-omp" : ""}">
-        <div class="ncm-race__levels" style="grid-template-columns: repeat(${K}, 1fr);">${segsHtml}</div>
-        <div class="ncm-race__status">
-          <div><strong>${trackTitle}</strong> <span class="ncm-race__muted">· Level ${w.step + 1} of ${K} (${levels[w.step]} pos)</span></div>
-          <div class="ncm-race__metrics">${genPill}${scoreHtml}</div>
+    const buildFrenOrSingleTrack = (tr, totalSlots) => {
+      const tTexts = tr.level_texts || [];
+      const tBleus = tr.level_bleus || [];
+      const tLevels = tr.levels || [];
+      const tKinds = tr.level_kinds || [];
+      const tK = tTexts.length || 1;
+      const localIdx = Math.min(w.step, tK - 1);
+      const isWaitingDone = w.step > tK - 1;
+      const text = tTexts[localIdx] || "";
+      const prevText = localIdx > 0 ? tTexts[localIdx - 1] || "" : "";
+      const prevWords = prevText.trim() ? prevText.trim().split(/\s+/).map(normWord) : [];
+      const words = text.trim() ? text.trim().split(/\s+/) : [];
+      const bleu = tBleus[localIdx];
+      const hasOmp = tKinds.includes("omp");
+
+      let segsHtml = "";
+      for (let i = 0; i < tK; i++) {
+        const kind = tKinds[i] === "omp" ? "kind-omp" : "kind-ema";
+        const kindTag = isFrenSncm
+          ? tKinds[i] === "omp"
+            ? `OMP s=${tr.sparsity || 4}`
+            : i === 0 && tr.decode_mode === "hard_l0_soft_all"
+              ? "EMA Hard L0"
+              : "EMA"
+          : "EMA";
+        segsHtml += `<button type="button" class="ncm-race__seg ${kind} ${i <= localIdx ? "is-complete" : ""} ${i === localIdx ? "is-current" : ""}" data-wmt-step="${i}" title="Level ${i + 1}/${tK} (${tLevels[i]} pos · ${kindTag})"></button>`;
+      }
+      if (tK < totalSlots) {
+        const saved = totalSlots - tK;
+        segsHtml += `<div class="ncm-race__saved" style="grid-column: span ${saved};">−${saved} ${saved === 1 ? "pass" : "passes"} saved</div>`;
+      }
+
+      const wordsHtml = words.length
+        ? words
+            .map((wd, wi) => {
+              const nw = normWord(wd);
+              const changed = animate && !isWaitingDone && prevWords[wi] !== nw;
+              const isRep = wi > 0 && nw.length > 0 && normWord(words[wi - 1]) === nw;
+              return `<span class="ncm-race__word${changed ? " is-changed" : ""}${isRep ? " is-repeat" : ""}">${esc(wd)}</span>`;
+            })
+            .join("")
+        : `<span class="ncm-race__muted">—</span>`;
+
+      const scoreHtml = bleu !== null && bleu !== undefined ? `<span><span class="ncm-race__muted">BLEU </span><span class="ncm-race__score">${Number(bleu).toFixed(1)}</span></span>` : "";
+      const devLabel = (tr.device || "cpu").toUpperCase();
+      const totalGenMs = Math.round(Number(tr.elapsed_ms || 0));
+      const curGenMs = Math.round(totalGenMs * ((localIdx + 1) / tK));
+      const genPill = `<span class="ncm-race__speed">${curGenMs} / ${totalGenMs} ms (${esc(devLabel)})</span>`;
+      const meterPct = bleu !== null && bleu !== undefined ? Math.min(100, Math.max(0, Number(bleu))) : Math.round(((localIdx + 1) / tK) * 100);
+      const curKind = tKinds[localIdx] === "omp"
+        ? `OMP s=${tr.sparsity || 4}`
+        : isFrenSncm && localIdx === 0 && tr.decode_mode === "hard_l0_soft_all"
+          ? "EMA Hard L0"
+          : "EMA";
+      const trackTitle = !isFrenSncm
+        ? "Official 264M NCM"
+        : hasOmp
+          ? `SNCM K=${tK} Fr→En (${curKind})`
+          : `EMA K=${tK} Baseline Fr→En (${curKind})`;
+      const doneBadge =
+        tK < totalSlots && w.step >= tK - 1
+          ? `<span class="ncm-race__done-pill">✓ Done @ L${tK} (−${totalSlots - tK} passes)</span>`
+          : "";
+      return `
+        <div class="ncm-race__track${hasOmp ? " is-omp" : ""}">
+          <div class="ncm-race__levels" style="grid-template-columns: repeat(${totalSlots}, 1fr);">${segsHtml}</div>
+          <div class="ncm-race__status">
+            <div><strong>${trackTitle}</strong> <span class="ncm-race__muted">· Level ${localIdx + 1} of ${tK} (${tLevels[localIdx]} pos)</span> ${doneBadge}</div>
+            <div class="ncm-race__metrics">${genPill}${scoreHtml}</div>
+          </div>
+          <div class="ncm-race__meter"><div class="ncm-race__meter-fill" style="width:${meterPct.toFixed(1)}%;"></div></div>
+          <div class="ncm-race__output" aria-live="polite">${wordsHtml}</div>
         </div>
-        <div class="ncm-race__meter"><div class="ncm-race__meter-fill" style="width:${meterPct.toFixed(1)}%;"></div></div>
-        <div class="ncm-race__output" aria-live="polite">${wordsHtml}</div>
-      </div>
-    `;
+      `;
+    };
+
+    if (isFrenSncm && w.data.comparison) {
+      const emaTrack = w.data.variant === "k11_ema" ? w.data : w.data.comparison;
+      const ompTrack = w.data.variant === "k11_ema" ? w.data.comparison : w.data;
+      $("wmt-stage-box").innerHTML = `<div style="display:flex;flex-direction:column;gap:14px;">${buildFrenOrSingleTrack(emaTrack, maxStep)}${buildFrenOrSingleTrack(ompTrack, maxStep)}</div>`;
+    } else {
+      $("wmt-stage-box").innerHTML = buildFrenOrSingleTrack(w.data, K);
+    }
   }
 
   $("wmt-stage-box").querySelectorAll("[data-wmt-step]").forEach((b) => {
@@ -1498,31 +1560,57 @@ function renderWmtStep(step, animate) {
 function renderWmtProbe(data, stepIdx) {
   const box = $("wmt-probe-box");
   if (data?._is_fren_v2) {
-    const s = appState.wmtMeta?.fren_v2_summary || {};
+    const summaries = appState.wmtMeta?.fren_v2_summaries || {};
+    const sK7 = summaries.k7_s4 || appState.wmtMeta?.fren_v2_summary || {};
+    const sK11 = summaries.k11_ema || {};
     const cfgLabel = Number(data.cfg_scale || 0) > 0 ? ` · CFG ${Number(data.cfg_scale).toFixed(2)}` : "";
     const modeLabels = {
-      hard_l0_soft_all: "Hard L0 + Soft All",
+      hard_l0_soft_all: "Hard L0 + Soft",
       soft_all: "Soft All",
       soft_ema: "Soft EMA",
       hard: "Hard Argmax",
     };
-    const modeName = modeLabels[data.decode_mode] || data.decode_mode || "Hard L0 + Soft All";
-    const bleuPill =
-      data.bleu4 !== null && data.bleu4 !== undefined
-        ? `<span class="ncm-race__score">Sent BLEU ${Number(data.bleu4).toFixed(1)}</span>`
-        : "";
-    box.innerHTML = `
-      <div class="ncm-probe__head">
-        <span class="ncm-probe__title">End-to-End SNCM Fr→En (K=7: 5 EMA + 2 Signed Cholesky-OMP s=4 · ${esc(modeName)}${cfgLabel})</span>
-        <span class="ncm-race__metrics">${bleuPill}<span class="ncm-race__done-pill">newstest2014 (N=3,003): ${Number(s.bleu_hard_l0_soft_all || 17.37).toFixed(2)} BLEU (${Number(s.bleu_lc_hard_l0_soft_all || 17.89).toFixed(2)} lc)</span></span>
-      </div>
-      <div class="ncm-probe__card" style="background:#f9fafb;">
-        <div class="ncm-probe__text" style="min-height:auto;font-size:12.5px;color:#374151;">
-          Standalone 197M Option-A translator (139M non-emb, zero external LM, 60k steps on 4.5M WMT14 Fr→En pairs, 2.83 ms/sent on L40S).
-          Making only L0 (1-pos cascade anchor) hard while keeping L1–L4 soft EMA and L5–L6 soft OMP adds +0.89–1.22 BLEU at zero extra latency; CFG 0.50 adds +1.06 chrF++ (${Number(s.chrf_hard_l0_cfg05 || 44.90).toFixed(2)} chrF++ / ${Number(s.bleu_lc_hard_l0_cfg05 || 17.97).toFixed(2)} lc BLEU).
+    const modeName = modeLabels[data.decode_mode] || data.decode_mode || "Hard L0 + Soft";
+    if (data.comparison) {
+      const emaD = data.variant === "k11_ema" ? data : data.comparison;
+      const ompD = data.variant === "k11_ema" ? data.comparison : data;
+      const speedup = ompD.elapsed_ms > 0 ? (emaD.elapsed_ms / ompD.elapsed_ms).toFixed(2) : "1.50";
+      box.innerHTML = `
+        <div class="ncm-probe__head">
+          <span class="ncm-probe__title">Matched WMT14 Fr→En v2 Race (${esc(modeName)}${cfgLabel} · 4.5M pairs, standalone Option A)</span>
+          <span class="ncm-race__metrics"><span class="ncm-race__done-pill">SNCM K=7: ${speedup}× faster (${ompD.elapsed_ms} vs ${emaD.elapsed_ms} ms)</span></span>
         </div>
-      </div>
-    `;
+        <div class="ncm-probe__card" style="background:#f9fafb;">
+          <div class="ncm-probe__text" style="min-height:auto;font-size:12.5px;color:#374151;">
+            <strong>Full newstest2014 (N=3,003):</strong>
+            <strong>EMA K=11</strong> (50k, 179M): <strong>${Number(sK11.bleu_hard_l0_soft_all || 20.96).toFixed(2)} BLEU</strong> (${Number(sK11.bleu_lc_hard_l0_soft_all || 21.58).toFixed(2)} lc · ${Number(sK11.bleu_hard_l0_cfg025 || 21.12).toFixed(2)} w/ CFG 0.25 · 1.8% rep · 4.23 ms/s L40S) vs.
+            <strong>SNCM K=7</strong> (60k, 197M, 5 EMA + 2 OMP s=4): <strong>${Number(sK7.bleu_hard_l0_soft_all || 17.37).toFixed(2)} BLEU</strong> (${Number(sK7.bleu_lc_hard_l0_soft_all || 17.89).toFixed(2)} lc · 44.90 chrF++ w/ CFG 0.50 · 5.3% rep · <strong>2.83 ms/s L40S, 1.49× faster</strong>).
+          </div>
+        </div>
+      `;
+    } else {
+      const isK11 = data.variant === "k11_ema";
+      const s = isK11 ? sK11 : sK7;
+      const bleuPill =
+        data.bleu4 !== null && data.bleu4 !== undefined
+          ? `<span class="ncm-race__score">Sent BLEU ${Number(data.bleu4).toFixed(1)}</span>`
+          : "";
+      const title = isK11
+        ? `Matched EMA K=11 Fr→En Baseline (${esc(modeName)}${cfgLabel})`
+        : `End-to-End SNCM K=7 Fr→En (5 EMA + 2 OMP s=4 · ${esc(modeName)}${cfgLabel})`;
+      const desc = isK11
+        ? `Standalone 179M Option-A baseline (120M non-emb, 50k steps on 4.5M WMT14 Fr→En pairs, 4.23 ms/s L40S): ${Number(s.bleu_hard_l0_soft_all || 20.96).toFixed(2)} BLEU (${Number(s.bleu_lc_hard_l0_soft_all || 21.58).toFixed(2)} lc, 1.8% rep), ${Number(s.bleu_hard_l0_cfg025 || 21.12).toFixed(2)} BLEU / ${Number(s.chrf_hard_l0_cfg025 || 47.78).toFixed(2)} chrF++ with CFG 0.25.`
+        : `Standalone 197M Option-A SNCM (139M non-emb, 60k steps on 4.5M WMT14 Fr→En pairs, 2.83 ms/s L40S = 1.49× faster): ${Number(s.bleu_hard_l0_soft_all || 17.37).toFixed(2)} BLEU (${Number(s.bleu_lc_hard_l0_soft_all || 17.89).toFixed(2)} lc, 5.3% rep), ${Number(s.chrf_hard_l0_cfg05 || 44.90).toFixed(2)} chrF++ with CFG 0.50.`;
+      box.innerHTML = `
+        <div class="ncm-probe__head">
+          <span class="ncm-probe__title">${title}</span>
+          <span class="ncm-race__metrics">${bleuPill}<span class="ncm-race__done-pill">newstest2014 (N=3,003): ${Number(s.bleu_hard_l0_soft_all || 17.37).toFixed(2)} BLEU (${Number(s.bleu_lc_hard_l0_soft_all || 17.89).toFixed(2)} lc)</span></span>
+        </div>
+        <div class="ncm-probe__card" style="background:#f9fafb;">
+          <div class="ncm-probe__text" style="min-height:auto;font-size:12.5px;color:#374151;">${desc}</div>
+        </div>
+      `;
+    }
     box.hidden = false;
     return;
   }
@@ -1595,19 +1683,28 @@ async function runWmtTranslate() {
     <div><strong>${isFren ? "French" : "German"}:</strong> ${esc(srcText)}</div>
     ${ref.trim() ? `<div><strong>Reference:</strong> ${esc(ref)}</div>` : ""}
   `;
+  const frenChoice = appState.wmtFrenVariant || "k7_s4";
+  const isFrenCompare = isFren && frenChoice === "both";
+  const frenVariant = isFrenCompare ? "k7_s4" : frenChoice;
   const firstNote = isFren
-    ? (!(appState.wmtMeta?.fren_v2_loaded) ? " (first run loads 197M SNCM weights)" : "")
+    ? (!(appState.wmtMeta?.fren_v2_loaded) ? " (first run loads Fr→En weights)" : "")
     : (!(appState.wmt.data || appState.wmtMeta?.official_loaded) ? " (first run loads weights)" : "");
   $("wmt-status").textContent = isFren
-    ? "Running end-to-end SNCM K=7 Fr→En translator..."
+    ? isFrenCompare
+      ? "Running side-by-side SNCM K=7 vs. EMA K=11 Fr→En race..."
+      : `Running ${frenVariant === "k11_ema" ? "EMA K=11" : "SNCM K=7"} Fr→En translator...`
     : "Running official 264M NCM translator + frozen OMP probe...";
-  $("wmt-stage-box").innerHTML = `<div class="ncm-race__muted" style="font-size:13px;padding:10px 0;">Translating with ${isFren ? "SNCM K=7 Fr→En" : "Official 264M NCM"}${firstNote}…</div>`;
+  $("wmt-stage-box").innerHTML = `<div class="ncm-race__muted" style="font-size:13px;padding:10px 0;">Translating with ${
+    isFren ? (isFrenCompare ? "SNCM K=7 vs. EMA K=11" : frenVariant === "k11_ema" ? "EMA K=11 Fr→En" : "SNCM K=7 Fr→En") : "Official 264M NCM"
+  }${firstNote}…</div>`;
   try {
     const endpoint = isFren ? "/api/wmt14/fren/translate" : "/api/wmt14/translate";
     const payload = isFren
       ? {
           french: srcText,
           reference: ref,
+          variant: frenVariant,
+          compare: isFrenCompare,
           decode_mode: appState.wmtFrenDecodeMode,
           soft_ema_temp: 1.0,
           soft_omp_temp: 0.5,
@@ -1642,7 +1739,14 @@ async function runWmtTranslate() {
     const p = data.omp_probe;
     if (isFren) {
       const cfgTag = Number(data.cfg_scale || 0) > 0 ? ` · CFG ${Number(data.cfg_scale).toFixed(2)}` : "";
-      $("wmt-status").textContent = `SNCM K=7 Fr→En: ${data.elapsed_ms} ms on ${devLabel} (${data.decode_mode}${cfgTag})`;
+      if (data.comparison) {
+        const emaD = data.variant === "k11_ema" ? data : data.comparison;
+        const ompD = data.variant === "k11_ema" ? data.comparison : data;
+        $("wmt-status").textContent = `SNCM K=7: ${ompD.elapsed_ms} ms vs EMA K=11: ${emaD.elapsed_ms} ms on ${devLabel} (${data.decode_mode}${cfgTag})`;
+      } else {
+        const label = data.variant === "k11_ema" ? "EMA K=11" : "SNCM K=7";
+        $("wmt-status").textContent = `${label} Fr→En: ${data.elapsed_ms} ms on ${devLabel} (${data.decode_mode}${cfgTag})`;
+      }
     } else if (p && p.elapsed_1nn_ms !== undefined && p.elapsed_s4_ms !== undefined) {
       $("wmt-status").textContent = `264M gen ${data.elapsed_ms} ms · 1-NN encode ${p.elapsed_1nn_ms} ms · OMP encode ${p.elapsed_s4_ms} ms (${devLabel})`;
     } else {

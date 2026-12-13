@@ -117,7 +117,7 @@
           <select id="wmt-preset" class="toolbar-select" aria-label="Translation Sentence Preset"></select>
           <div class="seg" id="wmt-mode-seg" hidden aria-label="WMT14 Translation Mode">
             <button type="button" data-wmtmode="deen" class="active">De→En (Official 264M)</button>
-            <button type="button" data-wmtmode="fren">Fr→En (SNCM K=7)</button>
+            <button type="button" data-wmtmode="fren">Fr→En (SNCM vs EMA)</button>
           </div>
           <button type="button" class="btn-ghost" id="wmt-opts-btn" aria-expanded="false" aria-controls="wmt-opts-panel">Settings</button>
         </div>
@@ -141,18 +141,26 @@
             <button class="btn-primary" id="wmt-run-btn">Re-run</button>
           </div>
           <div class="controls-row compact-row" id="wmt-fren-opts" hidden>
+            <div class="field" id="wmt-fren-model-field">
+              <label>Model</label>
+              <div class="seg" id="wmt-fren-model-seg">
+                <button type="button" data-fv="both" class="active" title="Side-by-side race: SNCM K=7 (1.5x faster) vs EMA K=11 (21.1 BLEU)">Race K=7 vs K=11 ★</button>
+                <button type="button" data-fv="k11_ema" title="EMA K=11 Baseline (20.96 BLEU / 21.12 +CFG, 1.8% rep)">EMA K=11</button>
+                <button type="button" data-fv="k7_s4" title="SNCM K=7 (5 EMA + 2 OMP s=4, 1.5x faster, 17.37 BLEU)">SNCM K=7</button>
+              </div>
+            </div>
             <div class="field">
               <label>Decoding</label>
               <div class="seg" id="wmt-fren-decode-seg">
-                <button type="button" data-fmode="hard_l0_soft_all" class="active" title="Hard argmax at L0 + Soft EMA (L1-L4) + Soft OMP (L5-L6): 17.37 BLEU (zero extra compute)">Hard L0 + Soft ★</button>
-                <button type="button" data-fmode="soft_all" title="Soft EMA + Soft OMP across all 7 levels">Soft All</button>
-                <button type="button" data-fmode="soft_ema" title="Soft EMA on L0-L4, Hard OMP on L5-L6">Soft EMA</button>
-                <button type="button" data-fmode="hard" title="Deterministic argmax across all 7 levels">Hard</button>
+                <button type="button" data-fmode="hard_l0_soft_all" class="active" title="Hard argmax at L0 + Soft fine levels (zero extra compute)">Hard L0 + Soft ★</button>
+                <button type="button" data-fmode="soft_all" title="Soft decisions across all levels">Soft All</button>
+                <button type="button" data-fmode="soft_ema" title="Soft EMA levels only (hard OMP)">Soft EMA</button>
+                <button type="button" data-fmode="hard" title="Deterministic argmax across all levels">Hard</button>
               </div>
             </div>
             <div class="field narrow">
               <label for="wmt-fren-cfg">CFG</label>
-              <input id="wmt-fren-cfg" type="number" value="0.0" min="0.0" max="1.0" step="0.25" title="Classifier-Free Guidance scale (0.0 = 1x speed; 0.5 = +1.06 chrF++ / 17.97 lc BLEU)" />
+              <input id="wmt-fren-cfg" type="number" value="0.0" min="0.0" max="1.0" step="0.25" title="Classifier-Free Guidance scale (0.0 = 1x speed; 0.25–0.5 = higher chrF++ & BLEU)" />
             </div>
             <button class="btn-primary" id="wmt-fren-run-btn">Re-run</button>
           </div>

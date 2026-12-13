@@ -225,3 +225,81 @@ def test_wmt14_option_a_generator_forward_and_soft_eval():
     )
     assert ev_cfg["hard_l0"] is True
     assert ev_cfg["cfg_scale"] == pytest.approx(0.5)
+
+
+def test_k8_s2_v2k_mixed_vocab_and_stage1_build():
+    """Verify k8_s2_v2k spec and per-level codebook_vs in WMT14OptionAGenerator."""
+    spec = v2.V2_VARIANTS["k8_s2_v2k"]
+    assert spec["levels"] == [1, 4, 8, 14, 22, 32, 48, 64]
+    assert spec["kinds"] == ["ema"] * 6 + ["omp"] * 2
+    assert spec["sparsity"] == 2
+    assert spec["vocab_sizes"] == [4096] * 6 + [2048] * 2
+
+    # Mixed vocab_sizes end-to-end forward & generation smoke test
+    levels = [1, 4, 8, 16]
+    kinds = ["ema", "ema", "omp", "omp"]
+    vs = [16, 16, 8, 8]
+    vq = HybridMultiscaleQuantizer(
+        vqvae_vocab_size=vs,
+        embed_dim=16,
+        levels=OmegaConf.create({"use_manual_levels": True, "manual_levels": levels}),
+        kinds=kinds,
+        sparsity=2,
+        signed=True,
+        coherence_thresh=0.60,
+        clean_ste=True,
+        quant_resi={"enabled": True, "ratio": 0.5, "share_mode": 0, "learnable_ratio": False},
+        learned_l1_sampling=True,
+        learned_l1_cascade=True,
+        learned_l1_cascade_base=4,
+    ).eval()
+
+    class _MiniS1(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_dim = 16
+            self.vq = vq
+            self.emb = torch.nn.Embedding(32, 16)
+            self.dec = torch.nn.Linear(16, 32)
+
+        def encode_z(self, x):
+            return self.emb(x)
+
+        def decoder(self, z):
+            return self.dec(z)
+
+    s1 = _MiniS1().eval()
+    dicts_norm = v2.get_normalized_dicts(s1.vq)
+    gen = v2.WMT14OptionAGenerator(
+        in_vocab_size=32,
+        vqvae_embed_dim=16,
+        levels=levels,
+        level_kinds=kinds,
+        codebook_v=vs,
+        sparsity=2,
+        head_mode="coupled",
+        prefix_len=8,
+        n_embd=32,
+        n_layer=2,
+        n_head=4,
+        dropout=0.0,
+    ).eval()
+    assert gen.codebook_vs == vs
+    assert gen.level_heads[0].out_features == 16
+    assert gen.level_heads[2].vocab_size == 8
+
+    src = torch.randint(2, 32, (2, 8))
+    tgt = torch.randint(2, 32, (2, 16))
+    with torch.no_grad():
+        targets = v2.vq_encode_targets(s1.vq, s1.encode_z(tgt))
+        ncm_in = v2.vq_targets_to_ncm_input(s1.vq, targets)
+        x_target = torch.cat([gen.l0_query.expand(2, -1, -1), ncm_in], dim=1)
+        outs = gen(src, x_target, targets, dicts_norm, prefix_pad_mask=(src == 0), coherence_thresh=0.60)
+        assert outs[0].shape[-1] == 16
+        assert outs[2][0][0].shape[-1] == 8
+        out_ids, traj = v2.generate_v2_batch(
+            gen, s1, src, 0, torch.device("cpu"), dicts_norm,
+            soft_ema=True, soft_omp=True, hard_l0=True, cfg_scale=0.5, eos_id=1, return_trajectory=True,
+        )
+        assert out_ids.shape == (2, 16)
+        assert len(traj) == 4

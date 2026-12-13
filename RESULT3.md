@@ -410,3 +410,36 @@ Trained both `12L d=768 12H` Stage 2 generators (`~100M` trainable params, `bs=1
 2. Once `K=9 EMA` receives `10×` more training data and `2×` generator depth, it overcomes its under-trained 9-level exposure bias and leads on raw ROUGE (`+1.24` R1) and PPL (`263` vs `442`), whereas **`K=5, s=4` SNCM retains `1.62×` faster end-to-end generation (`2.16×` faster NCM-only rollout: `70.7 ms` vs `152.8 ms` on MPS), `1.21×` faster training, and `1.8×–2.2×` lower repetition (`4.2%` vs `7.5%` greedy; `3.0%` vs `6.6%` sampled)** while reusing the compact `3k`-step Stage 1 tokenizer.
 3. Greedy tail-slot decoding (`tail=0.0`) still slashes sampled external PPL by **`−33.6%`** (`1,163.8 → 772.3`) and lifts sampled ROUGE (`19.43/3.14/15.14 → 20.82/3.66/16.13`) at zero training cost.
 4. **100M `L=128` TinyStories (`K=6, s=4`, `4 EMA + 2 OMP`, `273` vs `641` pos):** Stage 1 (`5,000` steps @ `bs=128` on L40S, `4.9 min`) reaches **`99.97%` content token accuracy** (`val_ce=0.0027`, `rel_mse=0.0620`) at half the hierarchy depth. Stage 2 (`12L d=768`, `100.44M`, `7,500` steps = `4.8` epochs) runs **`1.50×` faster** than Stanford's official `12L K=12` NCM (`69.6 ms` vs `104.7 ms` warm MPS) with `2.6%` word repetition (`H=3.83`), while the deeper official `K=12` EMA model retains better unconditional story grammar — confirming our regime boundary on small-vocab unanchored tasks at `100M` scale and `L=128`.
+
+### E5. Standalone WMT14 Fr→En v2 (`151,680` Qwen3 Vocab, `4.5M` Pairs, `L=64`): Hard-L0 Decoding, Matched `k11_ema` Baseline, and Bottleneck Attribution
+
+Trained standalone Option-A translators (`scripts/train_wmt14_fren_v2.py`: `12L d=768` bidirectional prefix stack with trainable Qwen3 PCA-384 `prefix_wte`, zero external LM, `eff_bs=256`, `prefix_drop_prob=0.10`, `l40sx1`) on `4.5M` deduplicated WMT14 `fr-en` pairs with official WMT14 Stage 1 regularization (`embed_dim=384, V=4096, n_layers=6, dec_layers=1, fine_drop(0.5, min_keep=1), pre_quant_dropout=0.25, learned_l1_cascade(base=4)`).
+
+**Stage 1 (`25,000` steps @ `eff_bs=256`, `newstest2013` val):**
+- `k7_s4` (`K=7` `[1,4,8,16,28,44,64]`, `T=165`, `5 EMA + 2 signed Cholesky-OMP s=4`, `135.94M`): **`97.26%`** content acc, `val_ce=0.0958`, `rel_mse=0.2117`, global util `41.14%` (`97.4%` & `98.6%` on OMP `L5–L6`), per-level acc `[10.7, 16.4, 24.7, 41.0, 58.9, 89.4, 97.3]%`.
+- `k11_ema` (`K=11` `[1,4,8,14,20,26,32,40,48,56,64]`, `T=315`, `11 EMA`, `144.00M`): `93.90%` content acc, `val_ce=0.1851`, `rel_mse=0.3436`, global util `23.20%` (`54.6%` on `L10`), per-level acc `[8.7, 14.1, 21.2, 31.6, 42.7, 54.1, 70.9, 78.1, 84.0, 87.7, 93.9]%`.
+
+**Stage 2 (`newstest2014` cased / lowercase BLEU & `chrF++`):**
+
+| Model / Checkpoint | `N` | `hard` BLEU | `soft_ema` | `soft_all` | `hardL0 + soft` (`+best CFG`) | `chrF++` (best) | `TF_acc` | `rep` | L40S Speed |
+|---|---:|---:|---:|---:|---|---:|---:|---:|---|
+| `k7_s4` step `5,000` | `512` | `4.76` | `6.03` | `5.81` | — | `30.06` | `54.48%` | `12.3%` | **`1.07 s/step`** · **`2.78 ms/s`** |
+| `k11_ema` step `5,000` | `512` | **`7.70`** | **`11.04`** | — | **`11.13`** (`11.38` lc) | **`37.00`** | **`71.23%`** | **`5.0%`** | `1.65 s/step` · `4.42 ms/s` |
+| `k7_s4` step `10,000` | `512` | `8.37` | `8.70` | `8.86` | — | `35.37` | `59.02%` | `9.0%` | **`1.07 s/step`** · **`2.78 ms/s`** |
+| `k11_ema` step `10,000` | `512` | **`11.19`** | **`15.38`** (`15.80` lc) | — | `15.23` (`15.60` lc) | **`42.07`** | **`74.10%`** | **`3.2%`** | `1.66 s/step` · `4.41 ms/s` |
+| `k7_s4` step `50,000` | `3,003` | `15.08` | `15.77` | `16.23` | `—` (`17.30` / `17.87` lc, `CFG=0.5`) | `44.94` | `67.41%` | `5.5%` | **`1.07 s/step`** · **`2.94 ms/s`** |
+| `k7_s4` step `60,000` | `3,003` | `14.84` | `16.03` | `16.48` | `17.37` (`17.89` lc) / `17.38` (`17.97` lc, `CFG=0.5`) | `44.90` | `67.45%` | `5.3%` | **`1.07 s/step`** · **`2.83 ms/s`** |
+| **`k11_ema` step `50,000`** | `3,003` | **`17.72`** | **`20.35`** (`20.94` lc) | — | **`20.96`** (`21.58` lc) / **`21.12`** (`21.79` lc, `CFG=0.25`) | **`47.78`** | **`79.20%`** | **`1.8%`** | `1.66 s/step` · `4.23 ms/s` |
+
+**Decoding & Bottleneck Attribution Findings (`k7_s4` step `60,000`, `N=256` MPS oracle-swap & slot-truncation audit):**
+1. **Hard-L0 anchoring eliminates L0 cascade collapse at zero latency cost:** On `L0=1` (`learned_l1_cascade`), Stage 2 TF accuracy is `9.4%` (`ce=4.27`), so soft-averaging `L0` pushes the single global code off-manifold on rare proper-noun inputs. Keeping only `L0` hard (`argmax`) while keeping `L1–L4` soft EMA (`Te=1.0`) and `L5–L6` soft OMP (`To=0.5`) lifts full `N=3,003` BLEU from `16.48 → 17.37` (`+0.89`, `+1.22` on `N=512` at step `50k`) and cuts repetition (`6.1% → 5.3%`) at zero extra compute (`19.5 ms/s` MPS, `~2.8 ms/s` L40S); adding `CFG=0.50` adds `+1.06` chrF++ (`43.84 → 44.90`, `17.97` lc BLEU).
+2. **`alpha_head` and final `L6` OMP are NOT bottlenecks:**
+   - Stage 1 oracle (`L0..L6` GT): **`89.72` BLEU** (`92.85` chrF++).
+   - Oracle `L0..L4` + GT OMP support + *predicted* `α`: **`89.55` BLEU** (`-0.17` BLEU vs. Stage 1 ceiling — continuous coefficient regression is near-exact).
+   - Oracle `L0..L5` + predicted `L6` (`64`-pos OMP): **`80.28` BLEU** (`1.2%` rep).
+   - Oracle `L0` only + free-run `L1..L6`: `19.81` vs. `19.23` (`+0.58` BLEU — confirming `hardL0` already recovered `L0`).
+3. **Why `k7_s4` trails `k11_ema` (`+6.52` BLEU gap already at step `10,000` despite `k7_s4`'s `1.54×` faster training and `1.59×` faster inference):**
+   - **Cliff 1 — Overloaded `L5` (`44`-pos OMP): `80.28 → 48.04` (`-32.24` BLEU in one level).** `L0..L4` alone carry only `22.29` BLEU (`58.9%` token acc), forcing `L5` to jump `+30.5 pp` in a single pass across `4` coupled slots over a `97.4%`-active `V=4,096` codebook (`L5` TF slot acc `[74.5, 68.8, 56.9, 46.1]%`, `slot_ce=[1.07, 1.17, 1.75, 2.41]`), while equal-per-level CE in `train_wmt14_fren_v2.py` gives `L5` only `1/7 = 14.3%` of total CE (`L0` gets `64×` the per-position gradient of `L6`). Even with LSQ-optimal `α` on `L5`'s predicted support, BLEU is `56.86` vs. `89.55` with GT support (`-32.7` BLEU lost on support selection).
+   - **Cliff 2 — `L1..L4` coarse EMA drift: `48.04 → 19.81` (`-28.23` BLEU)** from aggressive `2×` stride jumps (`4→8→16→28`) and high `L4` utilization (`44.5%`), which compound into the overloaded `L5`.
+   - **Slot 4 is near-useless while slots 2–3 carry `+5.69` BLEU:** truncating `k7_s4` at inference gives `s=1: 13.44 → s=2: 18.16 → s=3: 19.13 → s=4: 19.23` (`+0.10` BLEU for slot 4 despite `2.41` CE). Fully-soft OMP conditioning (`soft_cond=True`) regresses slightly (`18.72–18.97`) due to sub-unit norm mismatch into `slot_conds`.
+4. **Targeted v3 parity design (queued after `k11_ema` completes):** use **`K=8` `[1,4,8,14,22,32,48,64]`** (`6 EMA + 2 OMP`, `T=193` vs. `315` — `1.63×` fewer tokens), **`s=2` or `s=3`** with **`V_omp=2048`** (lower Stage 1 entropy targeting `~94–95%` acc, relieving `L5`), and **position-weighted Stage 2 CE (`lv / sum(levels)`)** so fine OMP levels receive their proportional `~58%` gradient share.
