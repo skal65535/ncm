@@ -122,6 +122,8 @@ def make_handler(
                 self._send_json(ts_large_runtime.metadata())
             elif path == "/api/wmt14/meta":
                 self._send_json(wmt14_runtime.metadata())
+            elif path == "/api/wmt14/fren/random":
+                self._send_json(wmt14_runtime.random_fren_v2_example())
             elif path == "/api/sudoku/meta":
                 self._send_json(
                     sudoku_runtime.metadata() if sudoku_runtime is not None else {"available": False, "presets": []}

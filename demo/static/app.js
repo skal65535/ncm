@@ -1153,8 +1153,14 @@ function syncWmtModeUI() {
   }
   const deenOpts = $("wmt-deen-opts");
   const frenOpts = $("wmt-fren-opts");
+  const frenRandBtn = $("wmt-fren-random-btn");
   if (deenOpts) deenOpts.hidden = isFren;
   if (frenOpts) frenOpts.hidden = !isFren;
+  if (frenRandBtn) {
+    frenRandBtn.hidden = !isFren;
+    const total = appState.wmtMeta?.fren_v2_test_count || 3003;
+    frenRandBtn.title = `Pick a random sentence from all ${total.toLocaleString()} WMT14 newstest2014 Fr→En test pairs`;
+  }
 
   const wSel = $("wmt-preset");
   const presets = activeWmtPresets();
@@ -1281,6 +1287,35 @@ function initWmtTab(wmtMeta) {
   });
   $("wmt-fren-run-btn")?.addEventListener("click", () => {
     if (canRunCurrentWmtMode()) runWmtTranslate();
+  });
+  $("wmt-fren-random-btn")?.addEventListener("click", async () => {
+    if (appState.wmtMode !== "fren") return;
+    const btn = $("wmt-fren-random-btn");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await fetch("/api/wmt14/fren/random");
+      const sample = await res.json();
+      if (!res.ok || !sample?.french) return;
+      let randOpt = wSel.querySelector('option[value="__random__"]');
+      if (!randOpt) {
+        randOpt = document.createElement("option");
+        randOpt.value = "__random__";
+        wSel.appendChild(randOpt);
+      }
+      randOpt.textContent = `🎲 ${sample.title || `newstest2014 #${sample.idx}`}`;
+      wSel.value = "__random__";
+      $("wmt-german").value = sample.french;
+      $("wmt-ref").value = sample.english || "";
+      $("wmt-context").innerHTML = `
+        <div><strong>French (newstest2014 #${esc(String(sample.idx))}):</strong> ${esc(sample.french)}</div>
+        ${sample.english ? `<div><strong>Reference:</strong> ${esc(sample.english)}</div>` : ""}
+      `;
+      if (canRunCurrentWmtMode()) runWmtTranslate();
+    } catch (_err) {
+      // ignore transient errors
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   });
   const clearStaleWmtRef = () => {
     const isFren = appState.wmtMode === "fren";

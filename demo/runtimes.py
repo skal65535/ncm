@@ -18,6 +18,7 @@ import math
 import os
 from pathlib import Path
 import pickle
+import random
 import threading
 import time
 from typing import Any
@@ -2787,6 +2788,7 @@ class WMT14Runtime:
         self._fren_v2_meta: dict[str, Any] = {}
 
         self.presets = self._load_presets()
+        self._fren_v2_test_pool = self._load_fren_v2_test_pool()
         self.fren_v2_presets = self._load_fren_v2_presets()
         self.tier1_n300 = self._load_tier1_json()
         self.domain = SmallCodecLabRuntime(wmt14_art_dir, ckpt_dir, WMT14_DOMAIN_SPECS, self.presets)
@@ -3263,6 +3265,45 @@ class WMT14Runtime:
                 "omp_probe": probe,
             }
 
+    def _load_fren_v2_test_pool(self) -> list[tuple[int, str, str]]:
+        refs_path = self.fren_v2_dir / "newstest2014_fren_refs.json"
+        if not refs_path.exists():
+            return []
+        try:
+            raw = json.loads(refs_path.read_text())
+            srcs = raw.get("test_sources") or []
+            refs = raw.get("test_references") or []
+            pool: list[tuple[int, str, str]] = []
+            for idx, (fr, en) in enumerate(zip(srcs, refs)):
+                fr_s = str(fr).strip()
+                en_s = str(en).strip()
+                if fr_s:
+                    pool.append((idx, fr_s, en_s))
+            return pool
+        except Exception:
+            logger.warning("Failed to load WMT14 Fr->En newstest2014 pool %s", refs_path, exc_info=True)
+            return []
+
+    def random_fren_v2_example(self) -> dict[str, Any]:
+        if self._fren_v2_test_pool:
+            idx, fr, en = random.choice(self._fren_v2_test_pool)
+            short_fr = fr[:64] + ("..." if len(fr) > 64 else "")
+            return {
+                "idx": idx,
+                "total": len(self._fren_v2_test_pool),
+                "title": f"newstest2014 #{idx}: {short_fr}",
+                "french": fr,
+                "english": en,
+            }
+        p = random.choice(self.fren_v2_presets)
+        return {
+            "idx": int(p["idx"]),
+            "total": len(self.fren_v2_presets),
+            "title": str(p["title"]),
+            "french": str(p["french"]),
+            "english": str(p["english"]),
+        }
+
     def _load_fren_v2_presets(self) -> list[dict[str, Any]]:
         return [
             {
@@ -3296,18 +3337,6 @@ class WMT14Runtime:
                 "english": "The federal tax itself, 18.4 cents per gallon, hasn't gone up in 20 years.",
             },
             {
-                "idx": 24,
-                "title": "newstest2014 #24: « Cela s'avère être l'alternative la plus logique... »",
-                "french": "« Cela s'avère être l'alternative la plus logique à long terme », a-t-il dit.",
-                "english": '"This works out as the most logical alternative over the long term," he said.',
-            },
-            {
-                "idx": 35,
-                "title": "newstest2014 #35: Plusieurs États et grandes villes font néanmoins des progrès...",
-                "french": "Plusieurs États et grandes villes font néanmoins des progrès de leur côté.",
-                "english": "Several states and cities are nonetheless moving ahead on their own.",
-            },
-            {
                 "idx": 42,
                 "title": "newstest2014 #42: Le concept n'est pas un succès universel.",
                 "french": "Le concept n'est pas un succès universel.",
@@ -3320,10 +3349,28 @@ class WMT14Runtime:
                 "english": "The hunt for that technology has led some state agencies to a small California startup called True Mileage.",
             },
             {
-                "idx": 60,
-                "title": "newstest2014 #60: D'autres États espèrent vendre le concept à des citoyens...",
-                "french": "D'autres États espèrent vendre le concept à des citoyens méfiants en permettant aux appareils d'en faire plus, plutôt que pas assez.",
-                "english": "Other places are hoping to sell the concept to a wary public by having the devices do more, not less.",
+                "idx": 90,
+                "title": "newstest2014 #90: Space Oddity, à côté, était beaucoup plus grave.",
+                "french": "Space Oddity, à côté, était beaucoup plus grave.",
+                "english": "Space Oddity, by comparison, was much more solemn.",
+            },
+            {
+                "idx": 135,
+                "title": "newstest2014 #135: M. Snowden a écrit dans sa lettre qu'il avait fait l'objet...",
+                "french": "M. Snowden a écrit dans sa lettre qu'il avait fait l'objet d'une campagne de persécution « grave et soutenue » qui l'avait forcé à quitter son pays.",
+                "english": 'Mr Snowden said in his letter that he had faced a "severe and sustained" campaign of persecution that forced him from his home.',
+            },
+            {
+                "idx": 180,
+                "title": "newstest2014 #180: Frontier Airlines envisage de faire payer jusqu'à 100 $...",
+                "french": "Frontier Airlines envisage de faire payer jusqu'à 100 $ aux passagers qui transportent des bagages à main sur ses vols.",
+                "english": "Frontier Airlines plans to charge up to $100 for passengers to store carry-on luggage on board their flight.",
+            },
+            {
+                "idx": 225,
+                "title": "newstest2014 #225: Les allégations selon lesquelles la panne était due à une attaque...",
+                "french": "Les allégations selon lesquelles la panne était due à une attaque de déni de service distribué [DSD] sont fausses.",
+                "english": "Claims that the outage was caused by a distributed denial of service [DDoS] attack are not true.",
             },
             {
                 "idx": 250,
@@ -3332,10 +3379,124 @@ class WMT14Runtime:
                 "english": "Arnaud Montebourg, Minister of Industrial Recovery, had already announced this on Monday October 21.",
             },
             {
+                "idx": 270,
+                "title": "newstest2014 #270: Maintenant, imaginons que Titan achète à Goodyear...",
+                "french": "Maintenant, imaginons que Titan achète à Goodyear l'usine fermée.",
+                "english": "Now, let's imagine that Titan buys a closed factory from Goodyear.",
+            },
+            {
                 "idx": 300,
                 "title": "newstest2014 #300: Les dirigeants ont également rassurés les analystes...",
                 "french": "Les dirigeants ont également rassurés les analystes et les médias jeudi en leur indiquant que le programme avançait conformément au calendrier.",
                 "english": "Executives also reassured analysts and media on Thursday the program was progressing according to schedule.",
+            },
+            {
+                "idx": 315,
+                "title": "newstest2014 #315: Le retard dans la division Aéronautique représentait 32,9 Md$...",
+                "french": "Le retard dans la division Aéronautique représentait 32,9 Md$ au 30 septembre, chiffre inchangé par rapport au 31 décembre de l'année précédente.",
+                "english": "The backlog in the aerospace division was $32.9 billion as of September 30, unchanged from December 31.",
+            },
+            {
+                "idx": 360,
+                "title": "newstest2014 #360: Ils peuvent ainsi acquérir un écouteur, un chargeur...",
+                "french": "Ils peuvent ainsi acquérir un écouteur, un chargeur ou bien encore un étui de rangement.",
+                "english": "It means they can now get headphones, a charger or even a storage case.",
+            },
+            {
+                "idx": 495,
+                "title": "newstest2014 #495: Il a entravé l'enquête de la police autant qu'il a pu...",
+                "french": "Il a entravé l'enquête de la police autant qu'il a pu pour lui permettre de poursuivre ses activités criminelles.",
+                "english": "He thwarted the police's investigation as much as possible to enable them to continue in their criminal activities.",
+            },
+            {
+                "idx": 765,
+                "title": "newstest2014 #765: La Commission sénatoriale du renseignement a approuvé...",
+                "french": "Dans ce contexte, la Commission sénatoriale du renseignement a approuvé jeudi un renforcement des contrôles sur les programmes gouvernementaux de surveillance mais a autorisé leur poursuite.",
+                "english": "In this regard, the Senate Intelligence Committee approved strengthening of the controls on government surveillance programmes on Thursday, but still authorised them to proceed.",
+            },
+            {
+                "idx": 810,
+                "title": "newstest2014 #810: Omar Sultuane, un manifestant, a dit que les gens...",
+                "french": "Omar Sultuane, un manifestant, a dit que les gens voulaient seulement de la stabilité.",
+                "english": "Omar Sultuane, a demonstrator, said people just wanted stability.",
+            },
+            {
+                "idx": 855,
+                "title": "newstest2014 #855: Anne Hidalgo, candidate socialiste à la mairie de Paris...",
+                "french": "Anne Hidalgo, candidate socialiste à la mairie de Paris doit y assister, et expliquera ensuite, lors d'une conférence de presse ses propositions en matière de funéraire.",
+                "english": "Anne Hidalgo, socialist candidate for Paris mayorship, is expected to attend and will later explain her proposals on funerary matters at a press conference.",
+            },
+            {
+                "idx": 900,
+                "title": "newstest2014 #900: Les flammes se sont déclarées dans une maison...",
+                "french": "Les flammes se sont déclarées dans une maison de trois logements répartis sur quatre étages située derrière la cour du Séminaire de Québec.",
+                "english": "The fire started in a three-apartment house on four floors, situated behind the yard of the Quebec Seminary.",
+            },
+            {
+                "idx": 1125,
+                "title": "newstest2014 #1125: Stage Entertainment popularise des comédies musicales...",
+                "french": "Stage Entertainment popularise des comédies musicales anglo-saxonnes de variété en les adaptant en français.",
+                "english": "Stage Entertainment popularizes variety English musicals by adapting them into French.",
+            },
+            {
+                "idx": 1350,
+                "title": "newstest2014 #1350: Vous n'avez pas à vous précipiter pour une intervention...",
+                "french": "Vous n'avez pas à vous précipiter pour une intervention chirurgicale qui est irréversible.",
+                "english": "We don't have to rush into surgery that is irreversible.",
+            },
+            {
+                "idx": 1395,
+                "title": "newstest2014 #1395: Il en a eu l'idée après avoir lu une étude sur les méduses...",
+                "french": "Il en a eu l'idée après avoir lu une étude sur les méduses et a convaincu des scientifiques chinois de recréer chimiquement la protéine brillante.",
+                "english": "He came up with the idea after reading a research paper on jellyfish and convinced scientists in China to chemically recreate the glowing protein.",
+            },
+            {
+                "idx": 1530,
+                "title": "newstest2014 #1530: Il y a toujours eu une opposition nationale au projet...",
+                "french": "Il y a toujours eu une opposition nationale au projet de création d'une Europe fédérale.",
+                "english": "There has always been domestic opposition to the plan to create a federal Europe.",
+            },
+            {
+                "idx": 1710,
+                "title": "newstest2014 #1710: Le virus infecte de manière sélective les cellules du foie...",
+                "french": "Le virus infecte de manière sélective les cellules du foie, qui commence alors à produire un flux régulier d'anticorps.",
+                "english": "The virus selectively infects liver cells, which then start to make a steady stream of the antibodies.",
+            },
+            {
+                "idx": 1935,
+                "title": "newstest2014 #1935: FAA : Les passagers aériens peuvent désormais utiliser...",
+                "french": "FAA : Les passagers aériens peuvent désormais utiliser des gadgets à bord des avions (mais pas passer un appel avec leur téléphone portable)",
+                "english": "FAA: Air passengers can now use gadgets on planes (but not make cell phone calls)",
+            },
+            {
+                "idx": 2025,
+                "title": "newstest2014 #2025: Gazprom a indiqué que la construction devrait démarrer...",
+                "french": "Gazprom a indiqué que la construction devrait démarrer dans d'autres pays situés en aval d'ici la fin de l'année.",
+                "english": "Gazprom said construction should begin in other downstream countries by year's end.",
+            },
+            {
+                "idx": 2205,
+                "title": "newstest2014 #2205: NEC propose ainsi la reconnaissance de VIP...",
+                "french": "NEC propose ainsi la reconnaissance de VIP à l'entrée d'un hôtel ou d'un magasin.",
+                "english": "NEC is therefore proposing VIP recognition at the entrance of a hotel or store.",
+            },
+            {
+                "idx": 2425,
+                "title": "newstest2014 #2425: Les banques épluchent les messages instantanés...",
+                "french": "Les banques épluchent les messages instantanés et les emails envoyés depuis des années pour trouver des cas d'actes répréhensibles.",
+                "english": 'Banks are scouring through years" worth of instant messages and emails to search for instances of wrongdoing.',
+            },
+            {
+                "idx": 2590,
+                "title": "newstest2014 #2590: Plusieurs traders ont rapporté que l'action Renault...",
+                "french": 'Plusieurs traders ont rapporté que l\'action Renault était affectée ce matin par le "warning".',
+                "english": "Several traders reported that Renault shares had been affected by the warning this morning.",
+            },
+            {
+                "idx": 2920,
+                "title": "newstest2014 #2920: Il est probable qu'il aura un autre casque spécial dimanche...",
+                "french": "Il est probable qu'il aura un autre casque spécial dimanche, pour la course, destiné à marquer son 4e titre mondial consécutif.",
+                "english": "He will probably have another special helmet for the race on Sunday designed to mark his fourth consecutive world title.",
             },
         ]
 
@@ -3600,6 +3761,7 @@ class WMT14Runtime:
             "fren_v2_variants": list(self.fren_v2_variants),
             "fren_v2_device": self.fren_v2_device_name,
             "fren_v2_presets": self.fren_v2_presets,
+            "fren_v2_test_count": len(self._fren_v2_test_pool) or len(self.fren_v2_presets),
             "fren_v2_summary": fren_summaries["k7_s4"],
             "fren_v2_summaries": fren_summaries,
             "domain_available": self.domain_available,

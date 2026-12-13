@@ -428,8 +428,20 @@ def test_wmt14_fren_v2_runtime_and_http_route(tmp_path: Path, monkeypatch):
     assert wmt_rt.fren_v2_available is False
     meta = wmt_rt.metadata()
     assert meta["fren_v2_available"] is False
-    assert len(meta["fren_v2_presets"]) >= 10
+    assert len(meta["fren_v2_presets"]) >= 30
+    assert meta["fren_v2_test_count"] == len(meta["fren_v2_presets"])
     assert meta["fren_v2_summary"]["bleu_hard_l0_soft_all"] == pytest.approx(17.37)
+
+    # Also verify full 3,003-pool loader when newstest2014_fren_refs.json is present
+    fren_dir = tmp_path / "fren_pool"
+    fren_dir.mkdir()
+    (fren_dir / "newstest2014_fren_refs.json").write_text(
+        json.dumps({"test_sources": ["Bonjour le monde.", "Le chat dort."], "test_references": ["Hello world.", "The cat sleeps."]})
+    )
+    wmt_pool_rt = WMT14Runtime(empty, empty, empty, fren_v2_dir=fren_dir)
+    assert wmt_pool_rt.metadata()["fren_v2_test_count"] == 2
+    rnd = wmt_pool_rt.random_fren_v2_example()
+    assert rnd["total"] == 2 and rnd["french"] in {"Bonjour le monde.", "Le chat dort."}
 
     with pytest.raises(ValueError, match="must not be empty"):
         wmt_rt.translate_fren_v2("   ")
@@ -585,6 +597,13 @@ def test_wmt14_fren_v2_runtime_and_http_route(tmp_path: Path, monkeypatch):
         with pytest.raises(urllib.error.HTTPError) as exc_info:
             urllib.request.urlopen(req_bad)
         assert exc_info.value.code == 400
+
+        # GET /api/wmt14/fren/random returns a valid newstest2014 example
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/wmt14/fren/random") as resp:
+            assert resp.status == 200
+            rand_sample = json.loads(resp.read().decode("utf-8"))
+        assert rand_sample["french"] and rand_sample["english"]
+        assert "newstest2014 #" in rand_sample["title"]
     finally:
         server.shutdown()
         server.server_close()
