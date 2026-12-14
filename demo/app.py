@@ -217,7 +217,7 @@ def make_handler(
                         wmt14_runtime.translate_fren_v2(
                             str(body.get("french", "")),
                             reference=str(body.get("reference", "")),
-                            variant=str(body.get("variant", "k7_s4")),
+                            variant=str(body.get("variant") or ""),
                             decode_mode=str(body.get("decode_mode", "hard_l0_soft_all")),
                             soft_ema_temp=float(body.get("soft_ema_temp", 1.0)),
                             soft_omp_temp=float(body.get("soft_omp_temp", 0.5)),

@@ -2803,7 +2803,7 @@ class WMT14Runtime:
             self.official_available = True
 
         if _WMT14_FREN_V2_DEPS_OK:
-            for cand in ("k7_s4", "k11_ema", "k8_s2_v2k"):
+            for cand in ("k8_s2_v2k", "k11_ema", "k7_s4"):
                 if (
                     (self.fren_v2_dir / f"stage1_{cand}.pt").exists()
                     and (self.fren_v2_dir / f"stage2_v2_{cand}.pt").exists()
@@ -3661,7 +3661,7 @@ class WMT14Runtime:
         self,
         french: str,
         reference: str = "",
-        variant: str = "k7_s4",
+        variant: str = "",
         decode_mode: str = "hard_l0_soft_all",
         soft_ema_temp: float = 1.0,
         soft_omp_temp: float = 0.5,
@@ -3670,6 +3670,8 @@ class WMT14Runtime:
     ) -> dict[str, Any]:
         if not french.strip():
             raise ValueError("French source text must not be empty.")
+        if not variant:
+            variant = self.fren_v2_variants[0] if self.fren_v2_variants else "k8_s2_v2k"
         if variant not in ("k7_s4", "k11_ema", "k8_s2_v2k"):
             raise ValueError(f"Unsupported Fr->En v2 variant: {variant!r}")
         mode_map = {
@@ -3692,7 +3694,10 @@ class WMT14Runtime:
                 soft_ema, soft_omp, hard_l0, soft_ema_temp, soft_omp_temp, cfg_scale,
             )
             if compare:
-                partner = "k11_ema" if variant != "k11_ema" else "k7_s4"
+                if variant == "k11_ema":
+                    partner = "k8_s2_v2k" if "k8_s2_v2k" in self.fren_v2_variants else "k7_s4"
+                else:
+                    partner = "k11_ema"
                 if partner in self.fren_v2_variants:
                     primary["comparison"] = self._run_fren_v2_single(
                         partner, french, ref_clean, decode_mode,
@@ -3711,9 +3716,36 @@ class WMT14Runtime:
 
     def metadata(self) -> dict[str, Any]:
         fren_summaries = {
+            "k8_s2_v2k": {
+                "variant": "k8_s2_v2k",
+                "label": "SNCM K=8 v3 (6 EMA + 2 OMP s=2, V_omp=2048)",
+                "levels": [1, 4, 8, 14, 22, 32, 48, 64],
+                "level_kinds": ["ema", "ema", "ema", "ema", "ema", "ema", "omp", "omp"],
+                "sparsity": 2,
+                "steps": 50000,
+                "total_params_M": 173.25,
+                "non_emb_params_M": 115.00,
+                "bleu_hard": 17.81,
+                "bleu_soft_ema": 21.02,
+                "bleu_soft_all": 21.25,
+                "bleu_lc_soft_all": 21.94,
+                "bleu_hard_l0_soft_all": 21.11,
+                "bleu_lc_hard_l0_soft_all": 21.80,
+                "bleu_soft_all_cfg025": 21.79,
+                "bleu_lc_soft_all_cfg025": 22.51,
+                "bleu_hard_l0_cfg025": 21.50,
+                "bleu_lc_hard_l0_cfg025": 22.26,
+                "chrf_soft_all": 48.55,
+                "chrf_soft_all_cfg025": 49.19,
+                "chrf_hard_l0_soft_all": 48.23,
+                "chrf_hard_l0_cfg025": 48.85,
+                "rep_pct": 2.4,
+                "rep_hard_l0_pct": 2.1,
+                "l40s_ms_per_sent": 3.14,
+            },
             "k7_s4": {
                 "variant": "k7_s4",
-                "label": "SNCM K=7 (5 EMA + 2 OMP s=4)",
+                "label": "SNCM K=7 v2 (5 EMA + 2 OMP s=4)",
                 "levels": [1, 4, 8, 16, 28, 44, 64],
                 "level_kinds": ["ema", "ema", "ema", "ema", "ema", "omp", "omp"],
                 "sparsity": 4,
@@ -3752,6 +3784,7 @@ class WMT14Runtime:
                 "l40s_ms_per_sent": 4.23,
             },
         }
+        primary_key = "k8_s2_v2k" if "k8_s2_v2k" in self.fren_v2_variants else "k7_s4"
         return {
             "official_available": self.official_available,
             "official_loaded": self.official_loaded,
@@ -3762,7 +3795,7 @@ class WMT14Runtime:
             "fren_v2_device": self.fren_v2_device_name,
             "fren_v2_presets": self.fren_v2_presets,
             "fren_v2_test_count": len(self._fren_v2_test_pool) or len(self.fren_v2_presets),
-            "fren_v2_summary": fren_summaries["k7_s4"],
+            "fren_v2_summary": fren_summaries[primary_key],
             "fren_v2_summaries": fren_summaries,
             "domain_available": self.domain_available,
             "domain_variants": self.active_domain_specs,

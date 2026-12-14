@@ -1211,15 +1211,22 @@ function initWmtTab(wmtMeta) {
   }
 
   const availFren = wmtMeta.fren_v2_variants || [];
-  const hasBothFren = availFren.includes("k7_s4") && availFren.includes("k11_ema");
-  appState.wmtFrenVariant = hasBothFren ? "both" : (availFren[0] || "k7_s4");
+  const primarySncm = availFren.includes("k8_s2_v2k") ? "k8_s2_v2k" : "k7_s4";
+  const hasBothFren = availFren.includes(primarySncm) && availFren.includes("k11_ema");
+  appState.wmtFrenPrimarySncm = primarySncm;
+  appState.wmtFrenVariant = hasBothFren ? "both" : (availFren[0] || primarySncm);
   const frenModelField = $("wmt-fren-model-field");
   const frenModelSeg = $("wmt-fren-model-seg");
   if (frenModelField) frenModelField.hidden = availFren.length <= 1;
   if (frenModelSeg) {
     frenModelSeg.querySelectorAll("button").forEach((btn) => {
       const fv = btn.dataset.fv;
-      btn.hidden = fv === "both" ? !hasBothFren : !availFren.includes(fv);
+      if (fv === "both") {
+        btn.hidden = !hasBothFren;
+        btn.textContent = primarySncm === "k8_s2_v2k" ? "Race K=8 vs K=11 ★" : "Race K=7 vs K=11 ★";
+      } else {
+        btn.hidden = !availFren.includes(fv);
+      }
       btn.classList.toggle("active", fv === appState.wmtFrenVariant);
       btn.addEventListener("click", () => {
         if (fv === appState.wmtFrenVariant) return;
@@ -1596,6 +1603,7 @@ function renderWmtProbe(data, stepIdx) {
   const box = $("wmt-probe-box");
   if (data?._is_fren_v2) {
     const summaries = appState.wmtMeta?.fren_v2_summaries || {};
+    const sK8 = summaries.k8_s2_v2k || {};
     const sK7 = summaries.k7_s4 || appState.wmtMeta?.fren_v2_summary || {};
     const sK11 = summaries.k11_ema || {};
     const cfgLabel = Number(data.cfg_scale || 0) > 0 ? ` · CFG ${Number(data.cfg_scale).toFixed(2)}` : "";
@@ -1609,37 +1617,49 @@ function renderWmtProbe(data, stepIdx) {
     if (data.comparison) {
       const emaD = data.variant === "k11_ema" ? data : data.comparison;
       const ompD = data.variant === "k11_ema" ? data.comparison : data;
-      const speedup = ompD.elapsed_ms > 0 ? (emaD.elapsed_ms / ompD.elapsed_ms).toFixed(2) : "1.50";
+      const isK8 = ompD.variant === "k8_s2_v2k";
+      const ompTag = isK8 ? "SNCM K=8" : "SNCM K=7";
+      const speedup = ompD.elapsed_ms > 0 ? (emaD.elapsed_ms / ompD.elapsed_ms).toFixed(2) : (isK8 ? "1.35" : "1.49");
+      const ompLine = isK8
+        ? `<strong>SNCM K=8 v3</strong> (50k, 173M, 6 EMA + 2 OMP s=2): <strong>${Number(sK8.bleu_soft_all || 21.25).toFixed(2)} BLEU</strong> (${Number(sK8.bleu_lc_soft_all || 21.94).toFixed(2)} lc · <strong>${Number(sK8.bleu_soft_all_cfg025 || 21.79).toFixed(2)} w/ CFG 0.25</strong> · <strong>49.19 chrF++</strong> · 2.1–2.4% rep · <strong>3.14 ms/s L40S, 1.35× faster</strong>)`
+        : `<strong>SNCM K=7 v2</strong> (60k, 197M, 5 EMA + 2 OMP s=4): <strong>${Number(sK7.bleu_hard_l0_soft_all || 17.37).toFixed(2)} BLEU</strong> (${Number(sK7.bleu_lc_hard_l0_soft_all || 17.89).toFixed(2)} lc · 44.90 chrF++ w/ CFG 0.50 · 5.3% rep · <strong>2.83 ms/s L40S, 1.49× faster</strong>)`;
       box.innerHTML = `
         <div class="ncm-probe__head">
-          <span class="ncm-probe__title">Matched WMT14 Fr→En v2 Race (${esc(modeName)}${cfgLabel} · 4.5M pairs, standalone Option A)</span>
-          <span class="ncm-race__metrics"><span class="ncm-race__done-pill">SNCM K=7: ${speedup}× faster (${ompD.elapsed_ms} vs ${emaD.elapsed_ms} ms)</span></span>
+          <span class="ncm-probe__title">Matched WMT14 Fr→En Race (${esc(modeName)}${cfgLabel} · 4.5M pairs, standalone Option A)</span>
+          <span class="ncm-race__metrics"><span class="ncm-race__done-pill">${ompTag}: ${speedup}× faster (${ompD.elapsed_ms} vs ${emaD.elapsed_ms} ms)</span></span>
         </div>
         <div class="ncm-probe__card" style="background:#f9fafb;">
           <div class="ncm-probe__text" style="min-height:auto;font-size:12.5px;color:#374151;">
             <strong>Full newstest2014 (N=3,003):</strong>
-            <strong>EMA K=11</strong> (50k, 179M): <strong>${Number(sK11.bleu_hard_l0_soft_all || 20.96).toFixed(2)} BLEU</strong> (${Number(sK11.bleu_lc_hard_l0_soft_all || 21.58).toFixed(2)} lc · ${Number(sK11.bleu_hard_l0_cfg025 || 21.12).toFixed(2)} w/ CFG 0.25 · 1.8% rep · 4.23 ms/s L40S) vs.
-            <strong>SNCM K=7</strong> (60k, 197M, 5 EMA + 2 OMP s=4): <strong>${Number(sK7.bleu_hard_l0_soft_all || 17.37).toFixed(2)} BLEU</strong> (${Number(sK7.bleu_lc_hard_l0_soft_all || 17.89).toFixed(2)} lc · 44.90 chrF++ w/ CFG 0.50 · 5.3% rep · <strong>2.83 ms/s L40S, 1.49× faster</strong>).
+            ${ompLine} vs.
+            <strong>EMA K=11</strong> (50k, 179M): <strong>${Number(sK11.bleu_hard_l0_soft_all || 20.96).toFixed(2)} BLEU</strong> (${Number(sK11.bleu_lc_hard_l0_soft_all || 21.58).toFixed(2)} lc · ${Number(sK11.bleu_hard_l0_cfg025 || 21.12).toFixed(2)} w/ CFG 0.25 · 47.78 chrF++ · 1.8% rep · 4.23 ms/s L40S).
           </div>
         </div>
       `;
     } else {
       const isK11 = data.variant === "k11_ema";
-      const s = isK11 ? sK11 : sK7;
+      const isK8 = data.variant === "k8_s2_v2k";
+      const s = isK11 ? sK11 : isK8 ? sK8 : sK7;
       const bleuPill =
         data.bleu4 !== null && data.bleu4 !== undefined
           ? `<span class="ncm-race__score">Sent BLEU ${Number(data.bleu4).toFixed(1)}</span>`
           : "";
       const title = isK11
         ? `Matched EMA K=11 Fr→En Baseline (${esc(modeName)}${cfgLabel})`
-        : `End-to-End SNCM K=7 Fr→En (5 EMA + 2 OMP s=4 · ${esc(modeName)}${cfgLabel})`;
+        : isK8
+          ? `End-to-End SNCM K=8 v3 Fr→En (6 EMA + 2 OMP s=2 · ${esc(modeName)}${cfgLabel})`
+          : `End-to-End SNCM K=7 v2 Fr→En (5 EMA + 2 OMP s=4 · ${esc(modeName)}${cfgLabel})`;
+      const headlineBleu = isK8 ? Number(s.bleu_soft_all || 21.25) : Number(s.bleu_hard_l0_soft_all || 17.37);
+      const headlineLc = isK8 ? Number(s.bleu_lc_soft_all || 21.94) : Number(s.bleu_lc_hard_l0_soft_all || 17.89);
       const desc = isK11
         ? `Standalone 179M Option-A baseline (120M non-emb, 50k steps on 4.5M WMT14 Fr→En pairs, 4.23 ms/s L40S): ${Number(s.bleu_hard_l0_soft_all || 20.96).toFixed(2)} BLEU (${Number(s.bleu_lc_hard_l0_soft_all || 21.58).toFixed(2)} lc, 1.8% rep), ${Number(s.bleu_hard_l0_cfg025 || 21.12).toFixed(2)} BLEU / ${Number(s.chrf_hard_l0_cfg025 || 47.78).toFixed(2)} chrF++ with CFG 0.25.`
-        : `Standalone 197M Option-A SNCM (139M non-emb, 60k steps on 4.5M WMT14 Fr→En pairs, 2.83 ms/s L40S = 1.49× faster): ${Number(s.bleu_hard_l0_soft_all || 17.37).toFixed(2)} BLEU (${Number(s.bleu_lc_hard_l0_soft_all || 17.89).toFixed(2)} lc, 5.3% rep), ${Number(s.chrf_hard_l0_cfg05 || 44.90).toFixed(2)} chrF++ with CFG 0.50.`;
+        : isK8
+          ? `Standalone 173M Option-A SNCM v3 (115M non-emb, 50k steps on 4.5M WMT14 Fr→En pairs, 3.14 ms/s L40S = 1.35× faster, 1.44× faster training): ${Number(s.bleu_soft_all || 21.25).toFixed(2)} BLEU (${Number(s.bleu_lc_soft_all || 21.94).toFixed(2)} lc, 48.55 chrF++) at CFG 0, climbing to ${Number(s.bleu_soft_all_cfg025 || 21.79).toFixed(2)} BLEU (${Number(s.bleu_lc_soft_all_cfg025 || 22.51).toFixed(2)} lc, 49.19 chrF++) with CFG 0.25 — beating EMA K=11 on every metric.`
+          : `Standalone 197M Option-A SNCM v2 (139M non-emb, 60k steps on 4.5M WMT14 Fr→En pairs, 2.83 ms/s L40S = 1.49× faster): ${Number(s.bleu_hard_l0_soft_all || 17.37).toFixed(2)} BLEU (${Number(s.bleu_lc_hard_l0_soft_all || 17.89).toFixed(2)} lc, 5.3% rep), ${Number(s.chrf_hard_l0_cfg05 || 44.90).toFixed(2)} chrF++ with CFG 0.50.`;
       box.innerHTML = `
         <div class="ncm-probe__head">
           <span class="ncm-probe__title">${title}</span>
-          <span class="ncm-race__metrics">${bleuPill}<span class="ncm-race__done-pill">newstest2014 (N=3,003): ${Number(s.bleu_hard_l0_soft_all || 17.37).toFixed(2)} BLEU (${Number(s.bleu_lc_hard_l0_soft_all || 17.89).toFixed(2)} lc)</span></span>
+          <span class="ncm-race__metrics">${bleuPill}<span class="ncm-race__done-pill">newstest2014 (N=3,003): ${headlineBleu.toFixed(2)} BLEU (${headlineLc.toFixed(2)} lc)</span></span>
         </div>
         <div class="ncm-probe__card" style="background:#f9fafb;">
           <div class="ncm-probe__text" style="min-height:auto;font-size:12.5px;color:#374151;">${desc}</div>
@@ -1718,19 +1738,21 @@ async function runWmtTranslate() {
     <div><strong>${isFren ? "French" : "German"}:</strong> ${esc(srcText)}</div>
     ${ref.trim() ? `<div><strong>Reference:</strong> ${esc(ref)}</div>` : ""}
   `;
-  const frenChoice = appState.wmtFrenVariant || "k7_s4";
+  const primarySncm = appState.wmtFrenPrimarySncm || "k8_s2_v2k";
+  const frenChoice = appState.wmtFrenVariant || primarySncm;
   const isFrenCompare = isFren && frenChoice === "both";
-  const frenVariant = isFrenCompare ? "k7_s4" : frenChoice;
+  const frenVariant = isFrenCompare ? primarySncm : frenChoice;
+  const variantLabel = (v) => (v === "k11_ema" ? "EMA K=11" : v === "k8_s2_v2k" ? "SNCM K=8" : "SNCM K=7");
   const firstNote = isFren
     ? (!(appState.wmtMeta?.fren_v2_loaded) ? " (first run loads Fr→En weights)" : "")
     : (!(appState.wmt.data || appState.wmtMeta?.official_loaded) ? " (first run loads weights)" : "");
   $("wmt-status").textContent = isFren
     ? isFrenCompare
-      ? "Running side-by-side SNCM K=7 vs. EMA K=11 Fr→En race..."
-      : `Running ${frenVariant === "k11_ema" ? "EMA K=11" : "SNCM K=7"} Fr→En translator...`
+      ? `Running side-by-side ${variantLabel(frenVariant)} vs. EMA K=11 Fr→En race...`
+      : `Running ${variantLabel(frenVariant)} Fr→En translator...`
     : "Running official 264M NCM translator + frozen OMP probe...";
   $("wmt-stage-box").innerHTML = `<div class="ncm-race__muted" style="font-size:13px;padding:10px 0;">Translating with ${
-    isFren ? (isFrenCompare ? "SNCM K=7 vs. EMA K=11" : frenVariant === "k11_ema" ? "EMA K=11 Fr→En" : "SNCM K=7 Fr→En") : "Official 264M NCM"
+    isFren ? (isFrenCompare ? `${variantLabel(frenVariant)} vs. EMA K=11` : `${variantLabel(frenVariant)} Fr→En`) : "Official 264M NCM"
   }${firstNote}…</div>`;
   try {
     const endpoint = isFren ? "/api/wmt14/fren/translate" : "/api/wmt14/translate";
@@ -1777,9 +1799,10 @@ async function runWmtTranslate() {
       if (data.comparison) {
         const emaD = data.variant === "k11_ema" ? data : data.comparison;
         const ompD = data.variant === "k11_ema" ? data.comparison : data;
-        $("wmt-status").textContent = `SNCM K=7: ${ompD.elapsed_ms} ms vs EMA K=11: ${emaD.elapsed_ms} ms on ${devLabel} (${data.decode_mode}${cfgTag})`;
+        const ompTag = ompD.variant === "k8_s2_v2k" ? "SNCM K=8" : "SNCM K=7";
+        $("wmt-status").textContent = `${ompTag}: ${ompD.elapsed_ms} ms vs EMA K=11: ${emaD.elapsed_ms} ms on ${devLabel} (${data.decode_mode}${cfgTag})`;
       } else {
-        const label = data.variant === "k11_ema" ? "EMA K=11" : "SNCM K=7";
+        const label = data.variant === "k11_ema" ? "EMA K=11" : data.variant === "k8_s2_v2k" ? "SNCM K=8" : "SNCM K=7";
         $("wmt-status").textContent = `${label} Fr→En: ${data.elapsed_ms} ms on ${devLabel} (${data.decode_mode}${cfgTag})`;
       }
     } else if (p && p.elapsed_1nn_ms !== undefined && p.elapsed_s4_ms !== undefined) {

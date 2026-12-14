@@ -145,16 +145,17 @@
             <div class="field" id="wmt-fren-model-field">
               <label>Model</label>
               <div class="seg" id="wmt-fren-model-seg">
-                <button type="button" data-fv="both" class="active" title="Side-by-side race: SNCM K=7 (1.5x faster) vs EMA K=11 (21.1 BLEU)">Race K=7 vs K=11 ★</button>
-                <button type="button" data-fv="k11_ema" title="EMA K=11 Baseline (20.96 BLEU / 21.12 +CFG, 1.8% rep)">EMA K=11</button>
-                <button type="button" data-fv="k7_s4" title="SNCM K=7 (5 EMA + 2 OMP s=4, 1.5x faster, 17.37 BLEU)">SNCM K=7</button>
+                <button type="button" data-fv="both" class="active" title="Side-by-side race: SNCM K=8 v3 (21.25 / 21.79 +CFG BLEU, 1.35x faster) vs EMA K=11 (20.96 / 21.12 +CFG BLEU)">Race K=8 vs K=11 ★</button>
+                <button type="button" data-fv="k8_s2_v2k" title="SNCM K=8 v3 (6 EMA + 2 OMP s=2, V_omp=2048: 21.25 BLEU / 21.79 +CFG, 49.19 chrF++, 1.35x faster)">SNCM K=8 ★</button>
+                <button type="button" data-fv="k11_ema" title="EMA K=11 Baseline (20.96 BLEU / 21.12 +CFG, 47.78 chrF++, 1.8% rep)">EMA K=11</button>
+                <button type="button" data-fv="k7_s4" title="SNCM K=7 v2 (5 EMA + 2 OMP s=4, 1.49x faster, 17.37 BLEU)">SNCM K=7</button>
               </div>
             </div>
             <div class="field">
               <label>Decoding</label>
               <div class="seg" id="wmt-fren-decode-seg">
-                <button type="button" data-fmode="hard_l0_soft_all" class="active" title="Hard argmax at L0 + Soft fine levels (zero extra compute)">Hard L0 + Soft ★</button>
-                <button type="button" data-fmode="soft_all" title="Soft decisions across all levels">Soft All</button>
+                <button type="button" data-fmode="hard_l0_soft_all" class="active" title="Hard argmax at L0 + Soft fine levels (EMA K=11: 20.96; SNCM K=8: 21.11 / 21.50 +CFG)">Hard L0 + Soft ★</button>
+                <button type="button" data-fmode="soft_all" title="Soft decisions across all levels (SNCM K=8 peak: 21.25 BLEU / 21.79 +CFG, 49.19 chrF++)">Soft All</button>
                 <button type="button" data-fmode="soft_ema" title="Soft EMA levels only (hard OMP)">Soft EMA</button>
                 <button type="button" data-fmode="hard" title="Deterministic argmax across all levels">Hard</button>
               </div>

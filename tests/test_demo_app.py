@@ -562,6 +562,8 @@ def test_wmt14_fren_v2_runtime_and_http_route(tmp_path: Path, monkeypatch):
             },
         }
         assert wmt_rt.metadata()["fren_v2_summaries"]["k11_ema"]["bleu_hard_l0_soft_all"] == pytest.approx(20.96)
+        assert wmt_rt.metadata()["fren_v2_summaries"]["k8_s2_v2k"]["bleu_soft_all"] == pytest.approx(21.25)
+        assert wmt_rt.metadata()["fren_v2_summaries"]["k8_s2_v2k"]["bleu_soft_all_cfg025"] == pytest.approx(21.79)
 
         req_cmp = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/wmt14/fren/translate",
@@ -586,6 +588,40 @@ def test_wmt14_fren_v2_runtime_and_http_route(tmp_path: Path, monkeypatch):
         assert len(calls) == 2
         assert calls[0][0] == "gen_k7" and calls[0][1]["soft_omp"] is True and calls[0][1]["hard_l0"] is True
         assert calls[1][0] == "gen_k11" and calls[1][1]["soft_omp"] is False and calls[1][1]["hard_l0"] is True
+
+        # Promote k8_s2_v2k as default compare partner when present
+        calls.clear()
+        wmt_rt.fren_v2_variants = ["k8_s2_v2k", "k11_ema", "k7_s4"]
+        wmt_rt._fren_v2_models["k8_s2_v2k"] = {
+            "s1": "s1_k8",
+            "gen": "gen_k8",
+            "dicts": None,
+            "eos_id": 1,
+            "pad_id": 0,
+            "device": torch.device("cpu"),
+            "meta": dict(wmt_rt._fren_v2_meta, variant="k8_s2_v2k", sparsity=2),
+        }
+        assert wmt_rt.metadata()["fren_v2_summary"]["variant"] == "k8_s2_v2k"
+        req_k8_cmp = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/wmt14/fren/translate",
+            data=json.dumps({
+                "french": "Bonjour le monde",
+                "reference": "hello world",
+                "variant": "k11_ema",
+                "compare": True,
+                "decode_mode": "soft_all",
+                "cfg_scale": 0.25,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_k8_cmp) as resp:
+            assert resp.status == 200
+            out_k8_cmp = json.loads(resp.read().decode("utf-8"))
+        assert out_k8_cmp["variant"] == "k11_ema"
+        assert out_k8_cmp["comparison"]["variant"] == "k8_s2_v2k"
+        assert calls[0][0] == "gen_k11" and calls[0][1]["soft_omp"] is False
+        assert calls[1][0] == "gen_k8" and calls[1][1]["soft_omp"] is True
 
         # Invalid variant -> 400
         req_bad = urllib.request.Request(
