@@ -645,5 +645,24 @@ def test_wmt14_fren_v2_runtime_and_http_route(tmp_path: Path, monkeypatch):
         server.server_close()
 
 
+def test_demo_tab_hash_anchors():
+    js_path = Path(__file__).resolve().parent.parent / "demo" / "static" / "app.js"
+    src = js_path.read_text(encoding="utf-8")
+    for slug in (
+        "bbc-summarization",
+        "bbc-race",
+        "de-en-demo",
+        "fr-en-demo",
+        "tinystories",
+        "sudoku",
+        "benchmarks",
+        "why-omp-fails",
+    ):
+        assert f'"{slug}"' in src or f"{slug}:" in src
+    assert 'addEventListener("hashchange"' in src
+    assert 'URLSearchParams(window.location.search).get("tab")' in src
+
+
+
 
 

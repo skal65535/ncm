@@ -106,43 +106,176 @@ function esc(s) {
     .replace(/"/g, "&quot;");
 }
 
+const HASH_ROUTES = {
+  xsum: { tab: "xsum" },
+  bbc: { tab: "xsum" },
+  "bbc-summarization": { tab: "xsum" },
+  summarization: { tab: "xsum" },
+  "xsum-demo": { tab: "xsum" },
+  "bbc-race": { tab: "xsum", xsumMode: "e2e" },
+  "xsum-race": { tab: "xsum", xsumMode: "e2e" },
+  wmt14: { tab: "wmt14" },
+  translation: { tab: "wmt14" },
+  "de-en": { tab: "wmt14", wmtMode: "deen" },
+  "de-en-demo": { tab: "wmt14", wmtMode: "deen" },
+  deen: { tab: "wmt14", wmtMode: "deen" },
+  "fr-en-demo": { tab: "wmt14", wmtMode: "fren" },
+  "fr-en": { tab: "wmt14", wmtMode: "fren" },
+  fren: { tab: "wmt14", wmtMode: "fren" },
+  "fren-demo": { tab: "wmt14", wmtMode: "fren" },
+  french: { tab: "wmt14", wmtMode: "fren" },
+  tinystories: { tab: "tsl" },
+  tsl: { tab: "tsl" },
+  stories: { tab: "tsl" },
+  "tinystories-demo": { tab: "tsl" },
+  sudoku: { tab: "sudoku" },
+  "sudoku-demo": { tab: "sudoku" },
+  benchmarks: { tab: "pareto" },
+  pareto: { tab: "pareto" },
+  "why-omp-fails": { tab: "flip" },
+  "why-naive-omp-fails": { tab: "flip" },
+  flip: { tab: "flip" },
+};
+
+function canonicalHashForTab(tab) {
+  if (tab === "xsum") return appState.xsumMode === "e2e" ? "bbc-race" : "bbc-summarization";
+  if (tab === "wmt14") return appState.wmtMode === "fren" ? "fr-en-demo" : "de-en-demo";
+  if (tab === "tsl") return "tinystories";
+  if (tab === "sudoku") return "sudoku";
+  if (tab === "pareto") return "benchmarks";
+  if (tab === "flip") return "why-omp-fails";
+  return "bbc-summarization";
+}
+
+function syncUrlHash(hashSlug) {
+  if (!hashSlug || !window.history || !window.history.replaceState) return;
+  const target = `#${hashSlug}`;
+  if (window.location.hash !== target) {
+    try {
+      window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${target}`);
+    } catch (_) {
+      // Ignore restricted cross-origin iframe history environments
+    }
+  }
+}
+
+function parseRouteFromLocation() {
+  const rawHash = (window.location.hash || "").replace(/^#/, "").trim().toLowerCase();
+  if (rawHash && HASH_ROUTES[rawHash]) {
+    return { ...HASH_ROUTES[rawHash], explicit: true };
+  }
+  try {
+    const qTab = (new URLSearchParams(window.location.search).get("tab") || "").trim().toLowerCase();
+    if (qTab && HASH_ROUTES[qTab]) {
+      return { ...HASH_ROUTES[qTab], explicit: true };
+    }
+  } catch (_) {
+    // Ignore malformed query strings
+  }
+  return { tab: "xsum", explicit: false };
+}
+
+function activateTab(targetTab, opts = {}) {
+  const tabsEl = $("main-tabs");
+  if (!tabsEl) return;
+  let btn = tabsEl.querySelector(`.tab[data-tab="${targetTab}"]`);
+  if (!btn || btn.hidden) {
+    targetTab = "xsum";
+    btn = tabsEl.querySelector('.tab[data-tab="xsum"]');
+  }
+  if (!btn) return;
+
+  let xsumModeChanged = false;
+  if (targetTab === "xsum" && opts.xsumMode) {
+    const want = opts.xsumMode;
+    const ok = want === "official" ? Boolean(appState.xsumMeta?.official_available) : Boolean(appState.xsumMeta?.available);
+    if (ok && appState.xsumMode !== want) {
+      appState.xsumMode = want;
+      xsumModeChanged = true;
+      syncXSumModeUi();
+    }
+  }
+
+  let wmtModeChanged = false;
+  if (targetTab === "wmt14" && opts.wmtMode) {
+    const want = opts.wmtMode;
+    const ok = want === "fren" ? Boolean(appState.wmtMeta?.fren_v2_available) : Boolean(appState.wmtMeta?.official_available);
+    if (ok && appState.wmtMode !== want) {
+      appState.wmtMode = want;
+      wmtModeChanged = true;
+      const modeSeg = $("wmt-mode-seg");
+      if (modeSeg) {
+        modeSeg.querySelectorAll("button").forEach((b) => {
+          b.classList.toggle("active", b.dataset.wmtmode === appState.wmtMode);
+        });
+      }
+      setWmtPlaying(false);
+      appState.wmt.data = null;
+      syncWmtModeUI();
+    }
+  }
+
+  tabsEl.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+  document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+  btn.classList.add("active");
+  $(`tab-${targetTab}`).classList.add("active");
+
+  if (opts.updateHash !== false) {
+    syncUrlHash(canonicalHashForTab(targetTab));
+  }
+
+  if (targetTab !== "xsum") setRacePlaying(false);
+  if (targetTab !== "wmt14") setWmtPlaying(false);
+  if (targetTab !== "tsl") setTslPlaying(false);
+  if (targetTab !== "sudoku") setSudokuPlaying(false);
+
+  if (
+    targetTab === "xsum" &&
+    (xsumModeChanged || (!appState.race.data && !appState.race.officialData && !tabRequests.xsum.controller)) &&
+    canRunCurrentXSumMode()
+  ) {
+    runXSum();
+  }
+  if (
+    targetTab === "wmt14" &&
+    (wmtModeChanged || (!appState.wmt.data && !tabRequests.wmt.controller)) &&
+    canRunCurrentWmtMode()
+  ) {
+    runWmtTranslate();
+  }
+  if (
+    targetTab === "tsl" &&
+    !appState.tsl.data &&
+    !tabRequests.tsl.controller &&
+    appState.tslMeta?.available
+  ) {
+    runTsLarge();
+  }
+  if (
+    targetTab === "sudoku" &&
+    !appState.sudoku.data &&
+    !tabRequests.sudoku.controller &&
+    appState.sudokuMeta?.available
+  ) {
+    runSudoku();
+  }
+}
+
 function setupTabs() {
   $("main-tabs").querySelectorAll(".tab").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const targetTab = btn.dataset.tab;
-      $("main-tabs").querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
-      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
-      btn.classList.add("active");
-      $(`tab-${targetTab}`).classList.add("active");
-      if (targetTab !== "xsum") setRacePlaying(false);
-      if (targetTab !== "wmt14") setWmtPlaying(false);
-      if (targetTab !== "tsl") setTslPlaying(false);
-      if (targetTab !== "sudoku") setSudokuPlaying(false);
-      if (
-        targetTab === "wmt14" &&
-        !appState.wmt.data &&
-        !tabRequests.wmt.controller &&
-        canRunCurrentWmtMode()
-      ) {
-        runWmtTranslate();
-      }
-      if (
-        targetTab === "tsl" &&
-        !appState.tsl.data &&
-        !tabRequests.tsl.controller &&
-        appState.tslMeta?.available
-      ) {
-        runTsLarge();
-      }
-      if (
-        targetTab === "sudoku" &&
-        !appState.sudoku.data &&
-        !tabRequests.sudoku.controller &&
-        appState.sudokuMeta?.available
-      ) {
-        runSudoku();
-      }
+      activateTab(btn.dataset.tab, { updateHash: true });
     });
+  });
+  window.addEventListener("hashchange", () => {
+    const route = parseRouteFromLocation();
+    if (route.explicit) {
+      activateTab(route.tab, {
+        wmtMode: route.wmtMode,
+        xsumMode: route.xsumMode,
+        updateHash: false,
+      });
+    }
   });
 }
 
@@ -217,6 +350,13 @@ async function init() {
   initFlipTab(demoMeta);
   initTslTab(tslMeta);
   initSudokuTab(sudokuMeta);
+
+  const initialRoute = parseRouteFromLocation();
+  activateTab(initialRoute.tab, {
+    wmtMode: initialRoute.wmtMode,
+    xsumMode: initialRoute.xsumMode,
+    updateHash: initialRoute.explicit,
+  });
 }
 
 /* ==================== TAB 1: BBC NEWS (XSUM) ==================== */
@@ -251,6 +391,7 @@ function initXSumTab(meta) {
         if (nextMode === appState.xsumMode) return;
         appState.xsumMode = nextMode;
         syncXSumModeUi();
+        syncUrlHash(canonicalHashForTab("xsum"));
         if (canRunCurrentXSumMode()) runXSum();
       });
     });
@@ -313,9 +454,7 @@ function initXSumTab(meta) {
     }
   });
   $("xsum-run-btn").addEventListener("click", () => runXSum());
-  if (canRunCurrentXSumMode()) {
-    runXSum();
-  } else {
+  if (!canRunCurrentXSumMode()) {
     $("xsum-status").textContent = "XSum checkpoints not loaded on this server.";
   }
 }
@@ -1205,6 +1344,7 @@ function initWmtTab(wmtMeta) {
         setWmtPlaying(false);
         appState.wmt.data = null;
         syncWmtModeUI();
+        syncUrlHash(canonicalHashForTab("wmt14"));
         if (canRunCurrentWmtMode()) runWmtTranslate();
       });
     });
