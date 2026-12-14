@@ -2,21 +2,21 @@
 
 > **Branch `sncm`** — Sparse Next-Concept Modeling extension of [Next-Concept Modeling (NCM)](#next-concept-modeling) using coherence-bounded dictionaries and batched Cholesky Orthogonal Matching Pursuit (OMP).
 
-- **Paper (PDF):** [sncm.pdf](https://huggingface.co/skal65535/ncm-omp-xsum/resolve/main/sncm.pdf) (source: [`main.tex`](main.tex) / [`sncm.pdf`](sncm.pdf))
-- **Live Interactive Demo:** [huggingface.co/spaces/skal65535/sncm-demo](https://huggingface.co/spaces/skal65535/sncm-demo)
+- **Paper (PDF):** [sncm.pdf](https://huggingface.co/skal65535/ncm-omp-xsum/resolve/main/sncm.pdf) (v2; source: [`main.tex`](main.tex) / [`sncm.pdf`](sncm.pdf))
+- **Live Interactive Demo:** [huggingface.co/spaces/skal65535/sncm-demo](https://huggingface.co/spaces/skal65535/sncm-demo) (direct Fr→En race: [#fr-en-demo](https://skal65535-sncm-demo.hf.space/#fr-en-demo))
 - **Checkpoints:** [huggingface.co/skal65535/ncm-omp-xsum](https://huggingface.co/skal65535/ncm-omp-xsum)
 
 ### Key Results
-- **44–56% shallower decoding (`K=9 → 5` or `4`):** placing 4-atom coherence-bounded Cholesky-OMP (`τ=0.60`, signed selection, decoupled STE, coupled shared slot head) on just two fine levels delivers **`1.7–2.1×` faster** NCM rollout (`1.62×` E2E / `2.16×` NCM-only at 100M 12L scale), **`13–17%` smaller** fp32 model footprint, and **`21–27%` lower** Stage 2 training peak memory.
-- **Quality & fluency:** beats `K=9` EMA on 3-seed XSum ROUGE-1/2/L (`16.83/1.82/13.57`), cuts word repetition `1.8–2.9×`, and lowers sampled GPT-2-Medium perplexity `17–41%` below EMA via zero-training greedy tail-slot decoding (`T_tail=0`).
-- **Clear regime boundary:** verified across XSum, CNN/DailyMail, 50k vs. 8k WMT14 De→En, Python CodeSearchNet, and 100M `L=128` TinyStories — sparse coding wins on large-vocabulary conditional tasks with a pretrained encoder, while EMA stays ahead on small, near-saturated unanchored vocabularies.
+- **44–56% shallower decoding on XSum (`K=9 → 5` or `4`):** placing 4-atom coherence-bounded Cholesky-OMP (`τ=0.60`, signed selection, decoupled STE, coupled shared slot head) on just two fine levels delivers **`1.7–2.1×` faster** NCM rollout (`1.62×` E2E / `2.16×` NCM-only at 100M 12L scale), **`13–17%` smaller** fp32 model footprint, and **`21–27%` lower** Stage 2 training peak memory — beating `K=9` EMA on 3-seed XSum ROUGE-1/2/L (`16.83/1.82/13.57`), cutting word repetition `1.8–2.9×`, and lowering sampled GPT-2-Medium perplexity `17–41%` via zero-training greedy tail-slot decoding (`T_tail=0`).
+- **Standalone `173M` WMT14 Fr→En (`k8_s2_v2k`, zero external LLM):** on `4.5M` pairs (`151,680` Qwen3 BPE vocab, `L=64`, full `newstest2014` `N=3,003`), `K=8` (`6 EMA + 2` signed Cholesky-OMP `s=2, V=2,048`) with position-weighted Stage 2 loss beats the matched `178.6M` `K=11` EMA baseline across every decoding mode — reaching **`21.25` BLEU (`48.55` chrF++)** at `CFG=0` and **`21.79` BLEU (`22.51` lc, `49.19` chrF++)** at `CFG=0.25` (vs. `20.96` / `21.12` BLEU and `47.09` / `47.78` chrF++ for `K=11` EMA) while running **`1.35×` faster at inference** (`3.14` vs. `4.23 ms/s` L40S), **`1.44×` faster in Stage 2 training** (`15.9h` vs. `23.0h`), and using **`5.3M` fewer non-embedding parameters** (`115.0M` vs. `120.3M`).
+- **Clear regime boundary:** verified across XSum, CNN/DailyMail, 50k vs. 8k WMT14 De→En, 151k standalone WMT14 Fr→En, Python CodeSearchNet, and 100M `L=128` TinyStories — sparse coding wins on large-vocabulary conditional tasks (both pretrained-encoder and standalone), while EMA stays ahead on small, near-saturated unanchored vocabularies.
 
 ### Local Interactive Demo & Tests
 ```bash
-# Run the interactive SNCM playground (BBC Summarization, WMT14 264M, TinyStories 12L, Neural X-Ray)
+# Run the interactive SNCM playground (BBC Summarization, WMT14 De→En & Fr→En K=8 vs K=11, TinyStories 12L, Sudoku 40M, Neural X-Ray)
 python demo/app.py --host 127.0.0.1 --port 8765
 
-# Run the unit test suite (139 tests)
+# Run the unit test suite (158 tests)
 pytest -q tests/
 ```
 
