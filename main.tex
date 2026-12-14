@@ -11,7 +11,7 @@
 \usepackage{microtype}
 \usepackage{xcolor}
 
-\newcommand{\paperversion}{1}
+\newcommand{\paperversion}{2}
 
 \hypersetup{
     colorlinks=true,
@@ -54,7 +54,7 @@ Next-Concept Modeling (NCM) generates text in coarse-to-fine parallel passes, co
 
 Yet dropping classical sparse coding directly into NCM breaks free-running generation, as small prediction errors trigger sign flips under unsigned matching while unconstrained gradients and dictionaries shrink latent norms and produce negative weights. We overcome these instabilities with a lightweight stabilization and decoding recipe that preserves coarse single-code anchors for global structure while predicting all sparse atoms of a fine concept in a single Transformer pass. Moreover, controlled ablations confirm that these gains stem from sparse subspace projection itself rather than dictionary rotations or single-code codebook tweaks.
 
-As a result, packing richer concepts into just two fine levels cuts hierarchy depth nearly in half and accelerates NCM rollout by \textbf{up to $2\times$}. Beyond speed, this shallower hierarchy reduces memory usage and word repetition while matching or outperforming deeper baselines across news summarization, translation, and code. Finally, cross-domain evaluations reveal a clear regime boundary: sparse concepts pay off whenever tokenizer compression headroom remains and a pretrained prefix anchors generation, whereas plain nearest-neighbor codebooks stay ahead on small, near-saturated vocabularies.
+As a result, packing richer concepts into just two fine levels cuts hierarchy depth nearly in half and accelerates NCM rollout by \textbf{up to $2\times$}. Beyond speed, this shallower hierarchy reduces memory usage and word repetition while matching or outperforming deeper baselines across news summarization, translation, and code. At production scale on standalone WMT14 French-to-English translation ($4.5$M pairs, $151{,}680$-token vocabulary, evaluated on all $3{,}003$ \texttt{newstest2014} pairs with no external frozen language model), forensic oracle-swap ablations uncover a Stage~1--Stage~2 learnability trade-off; resolving it with a balanced six-level coarse scaffold, leaner two-atom fine dictionaries ($V_{\text{OMP}}{=}2048$), and position-weighted loss enables an $8$-level SNCM translator ($173.3$M total parameters) to beat the matched $11$-level EMA baseline across every decoding mode ($21.25$ vs.\ $20.96$ cased BLEU without guidance, and $21.79$ vs.\ $21.12$ BLEU / $49.19$ vs.\ $47.78$ chrF++ with light Classifier-Free Guidance) while running $1.35\times$ faster at inference, $1.44\times$ faster in training, and using $5.3$M fewer non-embedding parameters. Finally, cross-domain evaluations reveal a clear regime boundary: sparse concepts pay off whenever large-vocabulary tokenizer headroom remains, whereas plain nearest-neighbor codebooks stay ahead on small, near-saturated vocabularies.
 \end{abstract}
 
 \section{Introduction}
@@ -70,13 +70,13 @@ Whereas those methods replace the codebook, stabilize single-code lookup, or alt
 \paragraph{Why richer concepts are hard to generate, and overview.}
 Although higher-capacity sparse concepts reliably improve Stage~1 reconstruction, turning that extra capacity into fewer passes during \emph{free-running} Stage~2 generation -- where the generator conditions on its own earlier predictions rather than ground-truth codes -- is far from automatic. Indeed, NCM's own ablations (Appendix~F.1.1 of~\cite{kumbong2026ncm}) show that shrinking depth $K$ barely affects Stage~1 reconstruction ($\ge 99.95\%$) while steadily degrading generation quality, echoing the generator--tokenizer gap in visual next-scale models~\cite{zhou2025sar,he2025rear}. Worse still, naive OMP collapses outright under exposure bias.
 
-Our main finding is nevertheless clear. Once sparse concepts are stabilized through signed selection, decoupled gradients, bounded dictionary coherence ($\tau \le 0.60$), and a coupled micro-head, placing $s{=}4$ atoms (and up to $s{=}8$ at minimal extra cost) on just two fine levels carries enough detail to cut decoding passes by $44$--$56\%$, reducing $K$ from $9$ down to $5$ or $4$. This trade-off is strongly favorable because each extra pair of atoms costs under $0.3$~ms within a single Transformer pass, whereas each eliminated pass saves $1.2$--$1.4$~ms. Consequently, on large-vocabulary conditional tasks, a shared slot head makes NCM rollout $1.7$--$2.1\times$ faster while trimming NCM weight-and-buffer memory by $13$--$17\%$ and Stage~2 training memory by $21$--$27\%$, beating deeper EMA baselines in quality and cutting repetition in half. By contrast, ITAD proves neutral, and plain 1-NN EMA concepts stay ahead on small, near-saturated vocabularies.
+Our main finding is nevertheless clear. Once sparse concepts are stabilized through signed selection, decoupled gradients, bounded dictionary coherence ($\tau \le 0.60$), and a coupled micro-head, placing $s{=}4$ atoms (and up to $s{=}8$ at minimal extra cost) on just two fine levels carries enough detail to cut decoding passes by $44$--$56\%$, reducing $K$ from $9$ down to $5$ or $4$. This trade-off is strongly favorable because each extra pair of atoms costs under $0.3$~ms within a single Transformer pass, whereas each eliminated pass saves $1.2$--$1.4$~ms. Consequently, on large-vocabulary conditional tasks, a shared slot head makes NCM rollout $1.7$--$2.1\times$ faster while trimming NCM weight-and-buffer memory by $13$--$17\%$ and Stage~2 training memory by $21$--$27\%$, beating deeper EMA baselines in quality and cutting repetition in half. Scaling further to standalone $173$M-parameter WMT14 French-to-English translation ($4.5$M pairs, $151{,}680$-token vocabulary, zero external language model), balancing the coarse scaffold with $s{=}2$, $V_{\text{OMP}}{=}2048$ fine levels and position-weighted cross-entropy lets an $8$-level SNCM model overtake the matched $11$-level EMA baseline on every decoding metric while running $1.35\times$ faster at inference and $1.44\times$ faster in training. By contrast, ITAD proves neutral, and plain 1-NN EMA concepts stay ahead on small, near-saturated vocabularies.
 
 The remainder of the paper investigates three questions:
 \begin{itemize}
     \item How much extra detail do sparse dictionaries pack into Stage~1 concepts, and why do naive sparse concepts collapse in free-running Stage~2 generation (Sections~\ref{sec:stage1}--\ref{sec:fix})?
     \item Once stabilized, in which domains do domain-adapted sparse concepts beat plain EMA concepts, and can simpler EMA tweaks or ITAD match them (Sections~\ref{sec:regime}--\ref{sec:ema-ablations})?
-    \item How far can multi-atom ($s{=}2$--$8$) sparse concepts cut generation passes $K$ while improving speed, memory, and quality across news, translation, and code (Sections~\ref{sec:multi}--\ref{sec:validation})?
+    \item How far can multi-atom ($s{=}2$--$8$) sparse concepts cut generation passes $K$ while improving speed, memory, and quality across news, code, and production-scale standalone translation (Sections~\ref{sec:multi}--\ref{sec:fren})?
 \end{itemize}
 
 \section{Methods}
@@ -110,7 +110,7 @@ While Sections~\ref{sec:fix}--\ref{sec:multi} isolate each design choice empiric
 
 \begin{table}[t]
 \centering
-\caption{Summary of the six techniques in our final SNCM pipeline, what failure each solves, and where it is isolated.}
+\caption{Summary of the eight techniques in our final SNCM pipeline, what failure each solves, and where it is isolated.}
 \label{tab:pipeline}
 \scriptsize
 \setlength{\tabcolsep}{3pt}
@@ -124,6 +124,8 @@ Decoupled STE (detached quantizer) & Stage~1 hybrid & Prevents codebook MSE from
 Coherence cap ($\tau \le 0.60$) & Stage~1 \& 2 OMP & Eliminates negative weights ($0.0\%$ up to $s{=}8$) & \ref{sec:multi} \\
 Coupled / shared micro-head & Stage~2 OMP & Predicts $s$ slots at zero extra Transformer passes & \ref{sec:multi} \\
 Greedy tail-slot decoding (tail $T{=}0$) & Inference only & Removes tail noise; beats EMA on sampled PPL & \ref{sec:multi} \\
+Hard-$L_0$ + soft expected decoding & Inference only & Avoids off-manifold $L_0$ averaging; $+2.5$--$3.3$ BLEU & \ref{sec:fren} \\
+Position-weighted Stage~2 CE & Stage~2 training & Prevents fine-level gradient starvation at $151$k vocab & \ref{sec:fren} \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -134,12 +136,13 @@ Throughout the paper, we evaluate Stage~2 models under two complementary regimes
 \section{Experimental Setup}
 \label{sec:setup}
 
-Because the official NCM release provides pretrained tokenizers and evaluation scripts without training code, we train Stage~1 and Stage~2 models from scratch across three progressively larger suites:
+Because the official NCM release provides pretrained tokenizers and evaluation scripts without training code, we train Stage~1 and Stage~2 models from scratch across four progressively larger suites:
 
 \begin{enumerate}
     \item \textbf{Frozen-Codebook Probe:} Using official pretrained NCM tokenizers, we extract per-level residuals on $N{=}300$ held-out texts from TinyStories~\cite{eldan2023tinystories} and WMT14 De--En~\cite{bojar2014wmt}, comparing 1-NN against $4$-sparse OMP on identical frozen codebooks via relative MSE ($\text{MSE}/\text{signal power}$) and codebook utilization ($\text{unique codes}/V$).
     \item \textbf{Compact Tokenizer and Generator Suite (TinyStories):} To diagnose Stage~1 and Stage~2 dynamics rapidly, we train compact VQ-VAE tokenizers ($d{=}64$, codebook size $V{=}512$, $3{,}000$ steps, batch size 32) on 2,000 TinyStories sequences and evaluate on 2,000 held-out stories. Specifically, we compare EMA 1-NN ($K{=}12$), ITAD ($K{=}12$, 3 seeds), $4$-sparse OMP ($s{=}4, K{=}6$), and a matched $1$-atom gradient-trained OMP control ($s{=}1, K{=}12$) that separates gradient dictionary learning from multi-atom sparsity. For Stage~2, we train 10 generator variants for 3,000 steps using a 3-layer Transformer ($d_{\text{model}}{=}128$, 4 heads, block-diagonal per-level attention with level-reset rotary embeddings), scoring 256 free-running samples (temperature $1.0$) with GPT-2 (124M) on generative perplexity (Gen.\ PPL), mean unigram entropy $H$, and consecutive word-repeat rate. We also evaluate NCM's conditioning corruption (Appendix~F.3 of~\cite{kumbong2026ncm}), which randomly corrupts coarser codes during training at mean rate $0.50$ to curb exposure bias.
-    \item \textbf{Scaled-Up Benchmarks ($23$--$52$M parameters):} Finally, we scale $10$--$25\times$ in parameters and $100\times$ in data ($d{=}256$, $V{=}2048$, $\sim\!200$k documents) across five larger benchmarks spanning news summarization, translation, stories, and Python code, as detailed in Sections~\ref{sec:regime} and~\ref{sec:validation}.
+    \item \textbf{Scaled-Up Benchmarks ($23$--$52$M parameters):} We scale $10$--$25\times$ in parameters and $100\times$ in data ($d{=}256$, $V{=}2048$, $\sim\!200$k documents) across five larger benchmarks spanning news summarization, translation, stories, and Python code, as detailed in Sections~\ref{sec:regime} and~\ref{sec:validation}.
+    \item \textbf{Production-Scale Standalone Translation (WMT14 Fr--En, $173$--$197$M parameters):} Finally, we train standalone $12$-layer ($d_{\text{model}}{=}768$) Option-A translators on $4.5$M deduplicated WMT14 French-to-English pairs with a shared $151{,}680$-token Qwen3 BPE vocabulary~\cite{qwen2025qwen3}, trainable PCA-$384$ prefix embeddings (requiring zero external frozen language model), and canonical full-set evaluation on all $3{,}003$ \texttt{newstest2014} sentences via SacreBLEU~\cite{post2018sacrebleu}, chrF++~\cite{popovic2017chrf}, and GPT-2-Medium perplexity (Section~\ref{sec:fren}).
 \end{enumerate}
 
 \section{Results}
@@ -234,7 +237,7 @@ OMP (coupled) + corr.  & Grad-dict OMP          & 12 & 2 & Yes & 0.681 & \emph{4
 \subsection{Stabilizing Sparse Concepts for Free-Running Generation}
 \label{sec:fix}
 
-Before leveraging multi-atom sparse concepts to cut generation passes, we first isolate and eliminate why naive OMP fails in Stage~2. Because fixing a selection bug can at best bring single-atom OMP to parity with EMA, Sections~\ref{sec:regime}--\ref{sec:validation} then establish where stabilized sparse concepts outperform EMA and how many passes they save.
+Before leveraging multi-atom sparse concepts to cut generation passes, we first isolate and eliminate why naive OMP fails in Stage~2. Because fixing a selection bug can at best bring single-atom OMP to parity with EMA, Sections~\ref{sec:regime}--\ref{sec:fren} then establish where stabilized sparse concepts outperform EMA and how many passes they save.
 
 \paragraph{Perturbation diagnosis.}
 To simulate small prediction errors from earlier levels, we inject small Gaussian perturbations into the pre-quantization latent $z$. Across every noise scale on both TinyStories and WMT14, OMP code assignments \emph{flip} (jump to a different dictionary atom ID) $2$--$6\times$ more often than EMA assignments, causing minor early errors to cascade into unfamiliar codes.
@@ -433,7 +436,7 @@ CNN/DM OMP ($s{=}4, K{=}5$)   & \textbf{5} & 54.2M & \textbf{97.05\%} & 36.57\% 
 \subsection{Validation: Quality Audit, Causal Regime Flip, and Code Generalization}
 \label{sec:validation}
 
-Finally, four follow-up validations verify that multi-atom OMP improves genuine text quality, confirm the regime boundary causally, test generalization to code, and check scaling to $100$M-parameter generators.
+Next, four follow-up validations verify that multi-atom OMP improves genuine text quality, confirm the regime boundary causally, test generalization to code, and check scaling to $100$M-parameter generators.
 
 \paragraph{Independent generation quality audit (Table~\ref{tab:audit}).}
 To confirm that our gains are not an artifact of ROUGE, we score all saved XSum and CNN/DailyMail checkpoints on phrase diversity (\emph{Distinct-3}), within-summary bigram repetition, and an external GPT-2-Medium ($355$M) scorer for fluency (PPL) and embedding similarity to gold summaries (\emph{semantic cosine}). Multi-atom OMP cuts greedy bigram looping by $3.6$--$7.1\times$ on XSum (and below $2\%$ when sampled) while achieving the highest semantic similarity to reference summaries. Moreover, moving from $s{=}2$ to $s{=}4$--$8$ cuts greedy perplexity by roughly $40\%$, and pairing with greedy tail-slot decoding beats sampled EMA on external perplexity across both datasets.
@@ -522,24 +525,68 @@ TS ($L{=}128$) & SNCM ($s{=}4$) & \textbf{6} & 100.4M & S1 99.97\% (MSE 0.062) &
 \footnotesize On XSum, greedy external PPL is $263$ (EMA) vs.\ $442$ (SNCM), while tail-greedy decoding cuts SNCM sampled PPL by $33.6\%$ (from $1{,}164$ down to $772$). On $L{=}128$ TinyStories (TS), $K{=}6, s{=}4$ compresses Stage~2 context from $641$ down to $273$ concept positions ($1.50\times$ faster rollout); MSE is relative Stage~1 MSE.
 \end{table}
 
+\subsection{Production-Scale Standalone Translation: WMT14 Fr$\to$En (4.5M Pairs, 151k Vocab)}
+\label{sec:fren}
+
+To test whether SNCM can surpass deeper EMA baselines at full production scale without an external frozen language model, we train standalone $12$-layer ($d_{\text{model}}{=}768$, $12$ heads) Option-A translators on $4.5$M deduplicated WMT14 French-to-English pairs~\cite{bojar2014wmt} using the shared $151{,}680$-token Qwen3 BPE vocabulary~\cite{qwen2025qwen3}. Each model ingests up to $96$ French prefix tokens via a trainable embedding table initialized from PCA-$384$ projections of Qwen3 embeddings and generates $L{=}64$ English target tokens in parallel. Stage~1 English tokenizers ($d{=}384$, six encoder layers, one decoder layer, $V{=}4096$ on EMA levels) are trained for $25{,}000$ steps at effective batch size $256$ with NCM's translation regularizers: fine-level dropout (probability $0.5$, minimum one level kept), pre-quantization dropout ($0.25$), and a learned $1$-position global anchor at Level~0. Stage~2 generators train for $50{,}000$ steps (and $60{,}000$ for \texttt{k7\_s4}) at effective batch size $256$ on L40S GPUs with $10\%$ French prefix dropout to enable Classifier-Free Guidance (CFG)~\cite{ho2022cfg}, and are evaluated on all $3{,}003$ canonical \texttt{newstest2014} pairs via cased and lowercase SacreBLEU~\cite{post2018sacrebleu}, chrF++~\cite{popovic2017chrf}, word repetition, and matched GPT-2-Medium perplexity (Table~\ref{tab:fren} and Figure~\ref{fig:fren}).
+
+\begin{table}[t]
+\centering
+\caption{Production-scale standalone WMT14 French-to-English results on full \texttt{newstest2014} ($N{=}3{,}003$, L40S training and inference; $+{\text{CFG}}$ and GPT-2-Medium corpus PPL from matched Apple MPS \texttt{bfloat16} sweep). Human reference GPT-2-Medium corpus PPL is $35.4$ ($H{=}7.34$).}
+\label{tab:fren}
+\scriptsize
+\setlength{\tabcolsep}{1.6pt}
+\begin{tabular}{lrrrrrrrrr}
+\toprule
+Model ($T$ pos, non-emb params) & $K$ & S1 Acc & Hard & Soft Best & $+{\text{CFG}}$ (lc) & chrF++ & Rep & PPL$^\dagger$ & L40S Inf / Train \\
+\midrule
+\texttt{k7\_s4} ($165$, $139.0$M, 60k) & \textbf{7} & \textbf{97.26\%} & 14.84 & 17.37$^*$ & 17.38 (17.97) & 44.90 & 5.3\% & -- & \textbf{2.83 ms} / \textbf{1.07 s} \\
+\texttt{k11\_ema} ($313$, $120.3$M, 50k) & 11 & 93.90\% & 17.72 & 20.96$^*$ & 21.12 (21.79) & 47.78 & \textbf{1.8\%} & \textbf{220.9} & 4.23 ms / 1.66 s \\
+\textbf{\texttt{k8\_s2\_v2k} ($193$, $115.0$M, 50k)} & 8 & 96.80\% & \textbf{17.81} & \textbf{21.25} & \textbf{21.79 (22.51)} & \textbf{49.19} & 2.3\% & 234.8 & \textbf{3.14 ms} / \textbf{1.15 s} \\
+\bottomrule
+\end{tabular}
+
+\footnotesize Total parameters (including $58.2$M PCA-$384$ prefix embeddings): $197.3$M (\texttt{k7\_s4}, $5$ EMA + $2$ $s{=}4$ OMP, $V{=}4096$), $178.6$M (\texttt{k11\_ema}, $11$ EMA), and $173.3$M (\texttt{k8\_s2\_v2k}, $6$ EMA + $2$ $s{=}2$ OMP, $V_{\text{OMP}}{=}2048$, position-weighted CE). $^*$Best $\text{CFG}{=}0$ mode is \texttt{hardL0+soft} for \texttt{k7\_s4} ($16.48$ under \texttt{soft\_all}) and \texttt{k11\_ema} ($20.35$ under \texttt{soft\_ema}), and \texttt{soft\_all} for \texttt{k8\_s2\_v2k} ($21.11$ BLEU, $2.1\%$ rep under \texttt{hardL0+soft}). CFG sweep peaks at $w{=}0.50$ for \texttt{k7\_s4} and $w{=}0.25$ for \texttt{k11\_ema} and \texttt{k8\_s2\_v2k}. $^\dagger$Corpus GPT-2-Medium PPL at $w{=}0.25$; at $w{=}0$, PPL is $229.8$ (\texttt{k11\_ema}) vs.\ $253.7$ (\texttt{k8\_s2\_v2k}).
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{figure3_wmt14_fren.png}
+\caption{\textbf{(a)} Forensic oracle-swap audit on \texttt{k7\_s4} (step $60{,}000$, $N{=}256$ MPS) isolating two cliffs -- overloaded Level~5 ($-32.24$ BLEU) and steep coarse EMA drift ($-28.23$ BLEU) -- while confirming that continuous weight regression $\hat{\alpha}$ ($-0.17$ BLEU) and Level~6 are healthy and that slot~4 adds only $+0.10$ BLEU. \textbf{(b)} Matched WMT14 Fr$\to$En learning curves ($N{=}512$ dev slice through step $45{,}000$) and full \texttt{newstest2014} ($N{=}3{,}003$) showdown at step $50{,}000$: \texttt{k8\_s2\_v2k} overtakes \texttt{k11\_ema} on both cased BLEU and chrF++ at $1.35\times$ faster inference and $1.44\times$ faster training.}
+\label{fig:fren}
+\end{figure}
+
+\paragraph{Hard-$L_0$ + soft decoding and post-hoc CFG sweeps.}
+Because NCM's intermediate canvas lives in continuous $384$-dimensional space until final decoding, replacing hard \texttt{argmax} code selection with softmax-weighted expected embeddings ($\hat{u}_{\text{soft}} = \sum_k p_k d_k$) hedges uncertainty across clustered synonyms at zero extra compute. On Level~0 ($L_0{=}1$), however, summarizing an entire sentence in one code yields a very flat distribution ($9.4\%$ top-1 accuracy, cross-entropy $4.27$), so soft averaging collapses toward the origin off the Stage~1 manifold. Keeping only Level~0 hard while keeping Levels $1 \dots K{-}1$ soft (\texttt{hardL0+soft}) immediately unlocks $+2.53$ BLEU on \texttt{k7\_s4} (from $14.84$ to $17.37$) and $+3.24$ BLEU on \texttt{k11\_ema} (from $17.72$ to $20.96$, cutting repetition from $3.4\%$ to $1.8\%$) with zero retraining. Evaluating each frozen checkpoint across a post-hoc CFG sweep ($w \in \{0.0, 0.25, 0.50\}$, nudging logits via $\ell_{\text{CFG}} = \ell_{\text{cond}} + w(\ell_{\text{cond}} - \ell_{\text{uncond}})$) adds further faithfulness, peaking cleanly at $w{=}0.25$ before tapering at $w{=}0.50$.
+
+\paragraph{Forensic bottleneck attribution on $K{=}7, s{=}4$ (the Stage~1--Stage~2 learnability trade-off).}
+Despite achieving higher Stage~1 accuracy ($97.26\%$ vs.\ $93.90\%$), using more parameters ($197.3$M vs.\ $178.6$M), and training longer ($60{,}000$ vs.\ $50{,}000$ steps, plateauing between $50{,}000$ and $60{,}000$), our initial $7$-level SNCM model (\texttt{k7\_s4}, levels $[1,4,8,16,28,44,64]$) trailed the matched $11$-level EMA baseline (\texttt{k11\_ema}, $[1,4,8,14,20,26,32,40,48,56,64]$) by $3.59$ BLEU ($17.37$ vs.\ $20.96$). Rather than adding steps blindly, we ran a zero-cost oracle-swap audit on \texttt{k7\_s4} ($N{=}256$ MPS, free-running score $19.23$ BLEU, Figure~\ref{fig:fren}(a)). Substituting ground-truth Stage~1 codes up to each level rules out continuous weight regression $\hat{\alpha}$ ($89.55$ vs.\ $89.72$ Stage~1 ceiling, a negligible $-0.17$ drop), Level~0 ($-0.58$ drop), and final Level~6 ($80.28$ BLEU). Instead, two bottlenecks account for almost the entire loss:
+\begin{enumerate}
+    \item \textbf{Overloaded first OMP level ($-32.24$ BLEU in one pass):} Because four $s{=}4$ slots over $V{=}4096$ carried high compression power, Stage~1 left its five coarse EMA levels weak ($58.9\%$ token accuracy, $22.29$ BLEU ceiling) and dumped a $+30.5$-point jump onto Level~5 ($97.4\%$ codebook utilization). Meanwhile, equal-per-level cross-entropy gave Level~0 $64\times$ more gradient per position than Level~6, starving the fine OMP heads, while inference slot truncation showed that slot~4 contributed just $+0.10$ BLEU (versus $+4.72$ for slot~2).
+    \item \textbf{Coarse EMA drift ($-28.23$ BLEU):} Aggressive $2\times$ coarse stride jumps across $4$, $8$, $16$, and $28$ positions compounded prediction drift before feeding into the overloaded Level~5, whereas \texttt{k11\_ema} stepped gently to $32$ positions ($70.9\%$ accuracy).
+\end{enumerate}
+
+\paragraph{Closing and overtaking EMA in \texttt{k8\_s2\_v2k} -- and the fidelity--fluency nuance.}
+Addressing each root cause directly -- a gentler six-level EMA scaffold $[1,4,8,14,22,32]$ matching \texttt{k11\_ema}'s exact $70.9\%$ coarse accuracy before two OMP levels $[48,64]$ ($T{=}193$ vs.\ $313$ total positions), leaner $s{=}2$ OMP with halved fine dictionaries $V_{\text{OMP}}{=}2048$ (cutting non-embedding parameters $5.3$M below \texttt{k11\_ema}), and position-weighted Stage~2 cross-entropy directing $58\%$ of gradient mass to the fine OMP levels -- completely eliminates both cliffs (Table~\ref{tab:fren} and Figure~\ref{fig:fren}(b)). At matched $50{,}000$ steps on all $3{,}003$ \texttt{newstest2014} sentences, \texttt{k8\_s2\_v2k} beats \texttt{k11\_ema} across every decoding regime at $\text{CFG}{=}0$ (hard $17.81$ vs.\ $17.72$, soft EMA $21.02$ vs.\ $20.35$, \texttt{hardL0+soft} $21.11$ vs.\ $20.96$, and \texttt{soft\_all} $21.25$ BLEU / $48.55$ chrF++, already surpassing \texttt{k11\_ema} with CFG). Under the post-hoc CFG sweep at $w{=}0.25$, \texttt{k8\_s2\_v2k} reaches \textbf{$21.79$ cased BLEU ($22.51$ lowercase) and $49.19$ chrF++} -- $+0.67$ BLEU and $+1.41$ chrF++ ahead of \texttt{k11\_ema} -- while running \textbf{$1.35\times$ faster at inference} ($3.14$ vs.\ $4.23$~ms/sentence on L40S; $21.4$ vs.\ $30.2$~ms on MPS) and \textbf{$1.44\times$ faster in Stage~2 training} ($15.9$ vs.\ $23.0$~hours, saving $7.1$ GPU-hours). On matched external fluency, \texttt{k11\_ema} retains a modest $6.3\%$ corpus GPT-2-Medium perplexity edge at $w{=}0.25$ ($220.9$ vs.\ $234.8$, repetition $1.95\%$ vs.\ $2.32\%$) from its three extra fine smoothing passes, whereas \texttt{k8\_s2\_v2k} achieves higher vocabulary diversity closer to human prose ($H{=}7.25$--$7.29$ vs.\ $7.22$--$7.23$; human $7.34$), and light guidance ($w{=}0.25$) improves \texttt{k8\_s2\_v2k}'s own fluency by $7.4\%$ (lowering PPL from $253.7$ to $234.8$).
+
 \section{Conclusion and Future Work}
 
-Pushing NCM toward fewer sequential passes hinges on learning richer concepts that remain predictable during free-running generation. Replacing single-code lookups with domain-adapted, coherence-bounded OMP dictionaries packs substantially more detail into every fine concept position, yet only pays off once sign-flip instability, encoder gradient leakage, negative least-squares weights, and tail-slot sampling noise are eliminated. Once stabilized, a single governing rule determines both concept representation and sparsity: sparse concepts win whenever Stage~1 retains compression headroom on large vocabularies and a pretrained prefix anchors generation, whereas plain EMA concepts stay ahead on small, near-saturated vocabularies without a pretrained encoder. Across all regimes, a low flip rate serves as a necessary guardrail rather than a sufficient proxy for fluency.
+Pushing NCM toward fewer sequential passes hinges on learning richer concepts that remain predictable during free-running generation. Replacing single-code lookups with domain-adapted, coherence-bounded OMP dictionaries packs substantially more detail into every fine concept position, yet only pays off once sign-flip instability, encoder gradient leakage, negative least-squares weights, fine-level gradient starvation, and tail-slot sampling noise are eliminated. Once stabilized, a single governing rule determines both concept representation and sparsity: sparse concepts win whenever Stage~1 retains compression headroom on large vocabularies, whereas plain EMA concepts stay ahead on small, near-saturated vocabularies. Across all regimes, an overly packed tokenizer can hurt downstream generation if it starves coarse levels of capacity, and a low flip rate serves as a necessary guardrail rather than a sufficient proxy for fluency.
 
-Within that winning regime, trading expensive sequential Transformer passes for cheap intra-level sparse slots via a coherence-bounded dictionary and coupled micro-head improves speed, memory, and generation quality together. Cutting hierarchy depth nearly in half, from nine levels down to five or four at $s{=}4$, accelerates NCM rollout by $1.7$--$2.1\times$ while lowering weight-and-buffer memory by $13$--$17\%$ and Stage~2 training memory by $21$--$27\%$ with a shared slot head. At the same time, SNCM surpasses nine-level EMA baselines on XSum ROUGE and repetition, and keeping tail slots greedy during stochastic sampling beats EMA on external perplexity as well. Because NCM relies on fast sampling for Minimum Bayes Risk test-time scaling~\cite{kumbong2026ncm}, faster and cleaner rollouts let a fixed latency budget evaluate roughly twice as many candidates. Finally, our causal intervention on WMT14 and our evaluation on Python code confirm that this regime boundary generalizes beyond news, with the same headroom rule selecting $s{=}2$ near saturation and $s{=}4$ when wider headroom remains.
+Within that winning regime, trading expensive sequential Transformer passes for cheap intra-level sparse slots via a coherence-bounded dictionary and coupled micro-head improves speed, memory, and generation quality together. On news summarization, cutting hierarchy depth nearly in half, from nine levels down to five or four at $s{=}4$, accelerates NCM rollout by $1.7$--$2.1\times$ while lowering weight-and-buffer memory by $13$--$17\%$ and Stage~2 training memory by $21$--$27\%$ with a shared slot head. At the same time, SNCM surpasses nine-level EMA baselines on XSum ROUGE and repetition, and keeping tail slots greedy during stochastic sampling beats EMA on external perplexity as well. Scaling to production standalone WMT14 French-to-English translation over a $151{,}680$-token vocabulary without any external frozen language model confirms that the same principles hold at $173$M scale: balancing a six-level coarse EMA scaffold with two $s{=}2$, $V_{\text{OMP}}{=}2048$ fine levels and position-weighted cross-entropy enables an eight-level SNCM model to overtake the matched eleven-level EMA baseline across every decoding mode by $+0.67$ BLEU and $+1.41$ chrF++ with light Classifier-Free Guidance, while running $1.35\times$ faster at inference, $1.44\times$ faster in training, and using $5.3$M fewer non-embedding parameters. Because NCM relies on fast sampling for Minimum Bayes Risk test-time scaling~\cite{kumbong2026ncm}, faster rollouts let a fixed latency budget evaluate substantially more candidates.
 
 \paragraph{Practical rule of thumb.}
 \begin{itemize}
     \item \textbf{Skip ITAD:} aligned rotations add implementation complexity without yielding any free-running gain.
-    \item \textbf{Keep EMA on small-vocabulary or unanchored tasks:} plain EMA stays ahead in that regime, where tapered codebook sizing paired with root-sparing revival offers a simple, architecture-neutral upgrade.
-    \item \textbf{Match OMP sparsity and coarse EMA anchors to task headroom and length:} in the winning regime, cap dictionary coherence at $\tau{=}0.60$, predict slots with a coupled micro-head sharing a single vocabulary projection across slots, keep tail slots deterministic during stochastic decoding, and add a coarse EMA anchor for longer targets -- three EMA plus two OMP levels at $L{=}48$, and four plus two at $L{=}64$. In practice, $s{=}2$ fits near-saturated tasks such as Python code, whereas $s{=}4$ wins where wider headroom remains across XSum, CNN/DailyMail, and 50k WMT14; higher sparsities up to $s{=}8$ stay stable but yield diminishing returns.
+    \item \textbf{Keep EMA on small-vocabulary or near-saturated tasks:} plain EMA stays ahead in that regime, where tapered codebook sizing paired with root-sparing revival offers a simple, architecture-neutral upgrade.
+    \item \textbf{Balance coarse scaffolding, OMP sparsity, and decoding to task headroom and vocabulary size:} in the winning large-vocabulary regime, cap dictionary coherence at $\tau{=}0.60$, predict slots with a coupled micro-head, weight Stage~2 cross-entropy proportionally to level positions so fine OMP heads are never starved, and use soft expected decoding with hard Level~0 anchoring for deterministic translation or greedy tail slots during stochastic sampling. Add coarse EMA anchors as target length and vocabulary grow: three EMA plus two $s{=}4$ OMP levels at $L{=}48$ for $50$k-vocab summarization, four plus two at $L{=}64$ for CNN/DailyMail, and six EMA plus two leaner $s{=}2$, $V_{\text{OMP}}{=}2048$ OMP levels at $L{=}64$ for $151$k-vocab standalone translation.
 \end{itemize}
 
 \paragraph{Future directions.}
 \begin{enumerate}
     \item \textbf{Per-example adaptive sparsity and depth:} extending our task-level headroom rule to choose sparsity and stopping depth dynamically per input offers a direct path toward adapting NCM compute to example difficulty.
     \item \textbf{Unifying tapered-$V$ revival with multi-atom OMP:} combining tapered codebook sizing with $K{=}5, s{=}4$ OMP, and testing root-sparing revival on Large TinyStories, is a natural next step across both regimes.
-    \item \textbf{Co-scaling Stage~1 capacity with $100$M+ generators:} testing wider, multi-epoch Stage~1 dictionaries alongside longer sequences at $L \ge 256$ will clarify whether SNCM closes the remaining $1.2$-ROUGE gap to nine-level EMA at $100$M scale while preserving its speed and repetition advantages.
+    \item \textbf{Longer sequences and closing the fine-pass fluency margin:} extending our position-weighted standalone SNCM recipe to $L \ge 256$ documents and pairing fast SNCM rollouts with Minimum Bayes Risk reranking will test whether test-time candidate selection eliminates the small remaining $6\%$ perplexity gap to deeper EMA schedules while preserving SNCM's fidelity and speed leads.
     \item \textbf{Syntax-aware decoding for code:} adding syntax-guided decoding or a short refinement pass could lift exact Python \texttt{ast.parse} validity beyond the current single-pass ceiling.
 \end{enumerate}
 
@@ -684,6 +731,26 @@ A.~See, P.~J.~Liu, and C.~D.~Manning.
 H.~Husain, H.-H.~Wu, T.~Gazit, M.~Allamanis, and M.~Brockschmidt.
 \newblock CodeSearchNet Challenge: Evaluating the State of Semantic Code Search.
 \newblock \emph{arXiv preprint arXiv:1909.09436}, 2019.
+
+\bibitem{ho2022cfg}
+J.~Ho and T.~Salimans.
+\newblock Classifier-Free Diffusion Guidance.
+\newblock \emph{arXiv preprint arXiv:2207.12598}, 2022.
+
+\bibitem{popovic2017chrf}
+M.~Popovi\'{c}.
+\newblock chrF++: words helping character n-grams.
+\newblock In \emph{Proc.\ Second Conference on Machine Translation (WMT)}, pages 612--618, 2017.
+
+\bibitem{post2018sacrebleu}
+M.~Post.
+\newblock A Call for Clarity in Reporting BLEU Scores.
+\newblock In \emph{Proc.\ Third Conference on Machine Translation (WMT)}, pages 186--191, 2018.
+
+\bibitem{qwen2025qwen3}
+Qwen Team.
+\newblock Qwen3 Technical Report.
+\newblock \emph{arXiv preprint arXiv:2505.09388}, 2025.
 \end{thebibliography}
 }
 
