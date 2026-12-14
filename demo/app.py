@@ -205,7 +205,7 @@ def make_handler(
                         wmt14_runtime.translate(
                             str(body.get("german", "")),
                             reference=str(body.get("reference", "")),
-                            temperature=float(body.get("temperature", 1.0)),
+                            temperature=float(body.get("temperature", 0.85)),
                             top_k=int(body.get("top_k", 1)),
                             soft_decisions=bool(body.get("soft_decisions", True)),
                             seed=int(body.get("seed", 42)),
@@ -213,16 +213,19 @@ def make_handler(
                         )
                     )
                 elif path == "/api/wmt14/fren/translate":
+                    raw_te = body.get("soft_ema_temp")
+                    raw_to = body.get("soft_omp_temp")
                     self._send_json(
                         wmt14_runtime.translate_fren_v2(
                             str(body.get("french", "")),
                             reference=str(body.get("reference", "")),
                             variant=str(body.get("variant") or ""),
                             decode_mode=str(body.get("decode_mode", "hard_l0_soft_all")),
-                            soft_ema_temp=float(body.get("soft_ema_temp", 1.0)),
-                            soft_omp_temp=float(body.get("soft_omp_temp", 0.5)),
+                            soft_ema_temp=float(raw_te) if raw_te is not None else None,
+                            soft_omp_temp=float(raw_to) if raw_to is not None else None,
                             cfg_scale=float(body.get("cfg_scale", 0.0)),
                             compare=bool(body.get("compare", False)),
+                            ctc_dedup=bool(body.get("ctc_dedup", True)),
                         )
                     )
                 elif path == "/api/wmt14/reconstruct":

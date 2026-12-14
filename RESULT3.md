@@ -451,3 +451,22 @@ Trained standalone Option-A translators (`scripts/train_wmt14_fren_v2.py`: `12L 
 4. **v3 `k8_s2_v2k` surgical fix beats `k11_ema` outright across every decoding mode (`N=3,003`):** combining **`K=8` `[1,4,8,14,22,32,48,64]`** (`6 EMA + 2 OMP`, `T=193` vs. `313` — `1.62×` fewer tokens), **`s=2` with `V_omp=2048`** (`173.25M` total / `115.00M` non-emb — **`5.31M` fewer non-emb params** than `k11_ema`), and **position-weighted Stage 2 CE (`--loss-weighting pos`)** eliminates both cliffs:
    - **Beats `k11_ema` in every decoding regime at `CFG=0`:** `hard` (`17.81` vs. `17.72`), `soft_ema` (`21.02` vs. `20.35`), `hardL0+soft` (`21.11` vs. `20.96`), and **`soft_all` (`21.25` BLEU / `21.94` lc / `48.55` chrF++ vs. `k11_ema` best `20.96` / `21.58` lc / `47.09` chrF++)** — a **`+4.77` BLEU / `+5.00` chrF++** jump over `k7_s4` (`soft_all`).
    - **Extends the lead with `CFG=0.25`:** **`21.79` BLEU (`22.51` lc) and `49.19` chrF++** vs. `k11_ema + CFG=0.25` (`21.12` BLEU / `21.79` lc / `47.78` chrF++) — **`+0.67` cased BLEU, `+0.72` lowercase BLEU, and `+1.41` chrF++** ahead while running **`1.35×` faster at inference** (`3.14` vs. `4.23 ms/s` L40S; `21.4` vs. `30.2 ms/s` MPS) and **`1.44×` faster in Stage 2 training** (`15.93h` vs. `23.00h`, saving `7.1h` L40S GPU time).
+
+#### E5b. Track 2 — Zero-Training Fluency & BLEU Boosts on Frozen WMT14 Checkpoints (`newstest2014`)
+
+Tuned strictly on `newstest2013` (`val_sources[:512]` / `[:256]`) and confirmed on full **`newstest2014` (`N = 3,003`)** with matched `GPT-2-Medium` fluency audits:
+
+| Model & Zero-Training Lever (`newstest2014`, `N = 3,003`) | BLEU (`lc`) | `chrF++` | `rep` | `GPT-2-Med PPL` | Compute |
+|---|---:|---:|---:|---:|---|
+| `k8_s2_v2k` `soft_all` baseline (`Te=1.0, To=0.5, CFG=0`) | `21.31` (`21.99`) | `48.56` | `2.37%` | `253.66` | `1.0×` |
+| `k8_s2_v2k` + Tuned Temp (`Te=0.85, To=0.70, CFG=0`) | `21.63` (`22.33`) | `48.64` | `2.45%` | `233.73` (`−7.9%`) | `1.0×` |
+| **`k8_s2_v2k` + Tuned Temp + CTC dedup (`CFG=0`) ★** | **`21.82` (`22.53`)** | **`48.61`** | **`0.00%`** | **`211.79` (`−16.5%`)** | **`1.0×`** *(sweeps `k11` incl. PPL)* |
+| `k11_ema` matched control (`hardL0+soft + CTC dedup, CFG=0`) | `20.97` (`21.61`) | `47.00` | `0.00%` | `212.06` | `1.35×` slower |
+| `k8_s2_v2k` `CFG=0.25` + `-inf` adj blocking *(negative control)* | `21.27` (`22.00`) | `48.85` | `0.14%` | `255.65` (`+8.9%` worse) | `2.0×` |
+| **`k8_s2_v2k` `CFG=0.25` + CTC token collapse (`Te=1.0, To=0.5`)** | **`22.34` (`23.09`)** | **`49.19`** | **`0.05%`** | `215.71` (`205.36` @ `Te=0.90,To=0.65`) | `2.0×` (`+1.01` BLEU over `k11`) |
+| `k11_ema` matched control (`CFG=0.25 + CTC token collapse`) | `21.33` (`22.02`) | `47.74` | `0.06%` | `203.54` | `2.7×` vs `k8` `1×` |
+| **`k8_s2_v2k` + MBR `M=8` (`L0..2` coarse sample, `CFG=0`)** | **`22.48` (`23.26`)** | **`49.45`** | **`0.06%`** | **`194.46` (`−23.3%`)** | `~8×` batched |
+| **`k8_s2_v2k` + MBR `M=8` (`L0..2` coarse sample, `CFG=0.25`) ★** | **`22.86` (`23.65`)** | **`49.93`** | **`0.07%`** | **`194.01` (`−23.5%`)** | `~16×` batched |
+
+- **Iso-latency MBR (`newstest2014` `N = 512`, MPS wall-clock matched):** at `~172 ms/s` (`CFG=0`), `k8_s2_v2k` (`M=8`, `172.4 ms/s`) beats `k11_ema` (`M=6`, `172.8 ms/s`) by **`+0.39` BLEU / `+1.27` chrF++** (`23.18 / 49.43` vs. `22.79 / 48.16`, matched PPL `179.0` vs. `178.3`); at `~340 ms/s` (`CFG=0.25`), `k8` (`M=8`, `337.4 ms/s`) beats `k11` (`M=6`, `342.9 ms/s`) by **`+0.95` BLEU / `+0.82` chrF++** (`23.98 / 50.14` vs. `23.03 / 49.32`), and reaches **`24.52` BLEU (`25.22` lc) / `50.52` chrF++ / `176.52` PPL** at `M=12`.
+- **Official Stanford 264M De→En check (`newstest2014` `N = 512`):** `soft_temperature = 0.85` improves De→En from `23.11 → 23.33` BLEU (`48.99 → 49.19` chrF++) and cuts repetition **`2.5×`** (`3.66% → 1.49%`). Raw token-ID CTC collapse slightly hurts De→En BLEU (`23.33 → 23.07`) because Stanford's 8,192-vocab BPE legitimately repeats short subwords/digits (`"00"`, `"ll"`), whereas Qwen3's 151,680-vocab word-level BPE makes consecutive identical IDs true parallel stutters (`+0.55` BLEU / `−19` PPL). Accordingly, `demo/runtimes.py` ships `T=0.85` on De→En (raw decode) and `T_ema=0.85, T_omp=0.70` (at `CFG=0`) + CTC token collapse on Fr→En.

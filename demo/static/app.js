@@ -1883,14 +1883,13 @@ async function runWmtTranslate() {
           variant: frenVariant,
           compare: isFrenCompare,
           decode_mode: appState.wmtFrenDecodeMode,
-          soft_ema_temp: 1.0,
-          soft_omp_temp: 0.5,
           cfg_scale: parseNumber("wmt-fren-cfg", 0.0),
+          ctc_dedup: true,
         }
       : {
           german: srcText,
           reference: ref,
-          temperature: parseNumber("wmt-temp", 1.0),
+          temperature: parseNumber("wmt-temp", 0.85),
           top_k: Math.trunc(parseNumber("wmt-topk", 1)),
           soft_decisions: $("wmt-soft").checked,
           run_omp_probe: $("wmt-probe").checked,

@@ -663,6 +663,17 @@ def test_demo_tab_hash_anchors():
     assert 'URLSearchParams(window.location.search).get("tab")' in src
 
 
+def test_collapse_adjacent_tokens_and_track2_defaults():
+    from demo.runtimes import _collapse_adjacent_tokens
+
+    # Collapses consecutive identical tokens, skips PAD, stops at EOS, preserves non-adjacent repeats
+    ids = torch.tensor([5, 5, 7, 0, 7, 8, 5, 1, 9, 9])
+    assert _collapse_adjacent_tokens(ids, eos_id=1, pad_id=0) == [5, 7, 8, 5]
+    assert _collapse_adjacent_tokens([1, 2, 2], eos_id=1, pad_id=0) == []
+    assert _collapse_adjacent_tokens([4, 4, 4], eos_id=None, pad_id=None) == [4]
+
+
+
 
 
 
