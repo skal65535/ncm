@@ -107,34 +107,14 @@ function esc(s) {
 }
 
 const HASH_ROUTES = {
-  xsum: { tab: "xsum" },
-  bbc: { tab: "xsum" },
   "bbc-summarization": { tab: "xsum" },
-  summarization: { tab: "xsum" },
-  "xsum-demo": { tab: "xsum" },
   "bbc-race": { tab: "xsum", xsumMode: "e2e" },
-  "xsum-race": { tab: "xsum", xsumMode: "e2e" },
-  wmt14: { tab: "wmt14" },
-  translation: { tab: "wmt14" },
-  "de-en": { tab: "wmt14", wmtMode: "deen" },
   "de-en-demo": { tab: "wmt14", wmtMode: "deen" },
-  deen: { tab: "wmt14", wmtMode: "deen" },
   "fr-en-demo": { tab: "wmt14", wmtMode: "fren" },
-  "fr-en": { tab: "wmt14", wmtMode: "fren" },
-  fren: { tab: "wmt14", wmtMode: "fren" },
-  "fren-demo": { tab: "wmt14", wmtMode: "fren" },
-  french: { tab: "wmt14", wmtMode: "fren" },
   tinystories: { tab: "tsl" },
-  tsl: { tab: "tsl" },
-  stories: { tab: "tsl" },
-  "tinystories-demo": { tab: "tsl" },
   sudoku: { tab: "sudoku" },
-  "sudoku-demo": { tab: "sudoku" },
   benchmarks: { tab: "pareto" },
-  pareto: { tab: "pareto" },
   "why-omp-fails": { tab: "flip" },
-  "why-naive-omp-fails": { tab: "flip" },
-  flip: { tab: "flip" },
 };
 
 function canonicalHashForTab(tab) {
