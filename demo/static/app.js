@@ -1824,7 +1824,7 @@ function renderWmtStep(step, animate) {
         leftSub: `${emaK} → ${ompK} parallel passes (−${pct}% depth) · every sentence saves ${saved} passes`,
         rightLabel: "Inference Speed-Up",
         rightBig: spBig,
-        rightSub: `Live: ${liveSp.toFixed(2)}× (${Math.round(ompTrack.elapsed_ms)} vs ${Math.round(emaTrack.elapsed_ms)} ms${stat.count > 1 ? ` · avg ${stat.avgSpeedup.toFixed(2)}× over ${stat.count}` : ""}) · Bench: ${benchStr}`,
+        rightSub: `Live: ${liveSp.toFixed(2)}× (${Math.round(Number(ompTrack.elapsed_ms || 0))} vs ${Math.round(Number(emaTrack.elapsed_ms || 0))} ms${stat.count > 1 ? ` · avg ${stat.avgSpeedup.toFixed(2)}× over ${stat.count}` : ""}) · Bench: ${benchStr}`,
       });
     } else {
       $("wmt-stage-box").innerHTML = buildFrenOrSingleTrack(w.data, K);
@@ -2048,9 +2048,11 @@ async function runWmtTranslate() {
     if (!res.ok) throw new Error(data.error || "Translation failed");
     if (isFren) {
       data._is_fren_v2 = true;
+      if (!data.french) data.french = srcText;
       if (appState.wmtMeta) appState.wmtMeta.fren_v2_loaded = true;
-    } else if (appState.wmtMeta) {
-      appState.wmtMeta.official_loaded = true;
+    } else {
+      if (!data.german) data.german = srcText;
+      if (appState.wmtMeta) appState.wmtMeta.official_loaded = true;
     }
     appState.wmt.data = data;
     const devLabel = (data.device || "cpu").toUpperCase();

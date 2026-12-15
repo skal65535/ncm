@@ -11,6 +11,7 @@ Strict dev/test hygiene:
 """
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
@@ -230,9 +231,14 @@ def main():
     gpt_tok.pad_token = gpt_tok.eos_token
     gpt_lm = AutoModelForCausalLM.from_pretrained("gpt2-medium", local_files_only=True).to(device).eval()
 
+    p = argparse.ArgumentParser()
+    p.add_argument("--hub-prefix", default="showcase_12l_v2")
+    args = p.parse_args()
+    hp = args.hub_prefix
+
     s1_v2, gen_v2, dicts_norm, v2_meta = load_v2_models(
-        ROOT / "artifacts/showcase_12l_v2/stage1_k6_s2_v1k.pt",
-        ROOT / "artifacts/showcase_12l_v2/stage2_v2_k6_s2_v1k.pt",
+        ROOT / "artifacts" / hp / "stage1_k6_s2_v1k.pt",
+        ROOT / "artifacts" / hp / "stage2_v2_k6_s2_v1k.pt",
         device,
     )
     coh = v2_meta["coherence_thresh"]
@@ -309,7 +315,7 @@ def main():
             flush=True,
         )
 
-    out_path = ROOT / "artifacts/showcase_12l_v2/option_a_mbr_length_results.json"
+    out_path = ROOT / "artifacts" / hp / "option_a_mbr_length_results.json"
     with open(out_path, "w") as f:
         json.dump(report, f, indent=2)
     print(f"\n[option-a] Saved -> {out_path}", flush=True)

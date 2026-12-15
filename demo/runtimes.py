@@ -516,11 +516,11 @@ XSUM_VARIANT_SPECS = [
 
 # Verified Pareto + Cross-Domain Headroom Law table (RESULT3.md Sections A-E5e)
 PHASE3_XSUM_SUMMARY_TABLE = [
-    {"group": "WMT14 Fr→En", "label": "WMT14 Fr→En EMA (K=11, newstest2014 N=3003)", "k": 11, "params": "173.3M", "s1_acc": "93.90%", "g_rouge": "BLEU 20.97 (chrF++ 47.00, CTC)", "g_rep": "0.0%", "s_rouge": "CFG=0.25: 21.33 / 47.74", "tail_rouge": "—", "ppl": "212.1 / 203.5", "ncm_ms": "4.23 ms L40S (1.00×)", "highlight": False},
+    {"group": "WMT14 Fr→En", "label": "WMT14 Fr→En EMA (K=11, newstest2014 N=3003)", "k": 11, "params": "178.6M", "s1_acc": "93.90%", "g_rouge": "BLEU 20.97 (chrF++ 47.00, CTC)", "g_rep": "0.0%", "s_rouge": "CFG=0.25: 21.33 / 47.74", "tail_rouge": "—", "ppl": "212.1 / 203.5", "ncm_ms": "4.23 ms L40S (1.00×)", "highlight": False},
     {"group": "WMT14 Fr→En", "label": "WMT14 Fr→En SNCM s=2 (K=8 v3 ★, N=3003)", "k": 8, "params": "173.3M", "s1_acc": "96.80%", "g_rouge": "BLEU 21.82 (chrF++ 48.61, CTC)", "g_rep": "0.0%", "s_rouge": "CFG=0.25: 22.34 / 49.19", "tail_rouge": "MBR M=8: 22.86 / 49.93", "ppl": "211.8 / 194.0", "ncm_ms": "3.14 ms L40S (1.35×)", "highlight": True},
-    {"group": "WMT14 Fr→En", "label": "OOD FLORES-200 (N=2009, zero re-tuning)", "k": "8 vs 11", "params": "173.3M", "s1_acc": "OOD", "g_rouge": "25.65 vs 24.38 (+1.27 BLEU, p<1e-4)", "g_rep": "0.1%", "s_rouge": "chrF++ 51.76 vs 50.10 (+1.66)", "tail_rouge": "—", "ppl": "169.3 vs 166.8", "ncm_ms": "19.8 vs 28.2 (1.42×)", "highlight": True},
-    {"group": "WMT14 Fr→En", "label": "OOD WMT15 newstest2015 (N=1500)", "k": "8 vs 11", "params": "173.3M", "s1_acc": "OOD", "g_rouge": "23.08 vs 22.39 (+0.69 BLEU)", "g_rep": "0.1%", "s_rouge": "chrF++ 47.34 vs 46.13 (+1.21, p<1e-4)", "tail_rouge": "—", "ppl": "270.5 vs 253.1", "ncm_ms": "19.6 vs 28.3 (1.44×)", "highlight": False},
-    {"group": "WMT14 Fr→En", "label": "OOD OPUS-100 subtitles (N=2000)", "k": "8 vs 11", "params": "173.3M", "s1_acc": "OOD", "g_rouge": "18.39 vs 18.44 (−0.05 BLEU)", "g_rep": "0.1%", "s_rouge": "chrF++ 42.59 vs 42.00 (+0.60, p=0.004)", "tail_rouge": "—", "ppl": "208.4 vs 186.8", "ncm_ms": "19.6 vs 28.4 (1.45×)", "highlight": False},
+    {"group": "WMT14 Fr→En", "label": "OOD FLORES-200 (N=2009, zero re-tuning)", "k": "8 vs 11", "params": "173.3M vs 178.6M", "s1_acc": "OOD", "g_rouge": "25.65 vs 24.38 (+1.27 BLEU, p<1e-4)", "g_rep": "0.1%", "s_rouge": "chrF++ 51.76 vs 50.10 (+1.66)", "tail_rouge": "—", "ppl": "169.3 vs 166.8", "ncm_ms": "19.8 vs 28.2 (1.42×)", "highlight": True},
+    {"group": "WMT14 Fr→En", "label": "OOD WMT15 newstest2015 (N=1500)", "k": "8 vs 11", "params": "173.3M vs 178.6M", "s1_acc": "OOD", "g_rouge": "23.08 vs 22.39 (+0.69 BLEU)", "g_rep": "0.1%", "s_rouge": "chrF++ 47.34 vs 46.13 (+1.21, p<1e-4)", "tail_rouge": "—", "ppl": "270.5 vs 253.1", "ncm_ms": "19.6 vs 28.3 (1.44×)", "highlight": False},
+    {"group": "WMT14 Fr→En", "label": "OOD OPUS-100 subtitles (N=2000)", "k": "8 vs 11", "params": "173.3M vs 178.6M", "s1_acc": "OOD", "g_rouge": "18.39 vs 18.44 (−0.05 BLEU)", "g_rep": "0.1%", "s_rouge": "chrF++ 42.59 vs 42.00 (+0.60, p=0.004)", "tail_rouge": "—", "ppl": "208.4 vs 186.8", "ncm_ms": "19.6 vs 28.4 (1.45×)", "highlight": False},
     {"group": "XSum 12L", "label": "XSum 12L EMA Baseline (K=9, unseen N=1000)", "k": 9, "params": "100.0M", "s1_acc": "90.84%", "g_rouge": "24.47 / 5.99 / 19.54 (hard+CTC)", "g_rep": "0.3%", "s_rouge": "26.08 / 6.32 / 20.91 (soft+CTC)", "tail_rouge": "—", "ppl": "205.2 / 227.0", "ncm_ms": "110.4 E2E (1.00×)", "highlight": False},
     {"group": "XSum 12L", "label": "XSum 12L Goldilocks SNCM s=2 (K=6 ★, N=1000)", "k": 6, "params": "99.1M", "s1_acc": "96.76%", "g_rouge": "21.71 / 5.30 / 17.98 (hard+CTC)", "g_rep": "0.2%", "s_rouge": "24.56 / 5.94 / 20.12 (R2 p=0.086)", "tail_rouge": "test256: 25.12/6.65/20.84", "ppl": "138.5 / 172.7 (−24%)", "ncm_ms": "77.1 E2E (1.43×)", "highlight": True},
     {"group": "XSum", "label": "Baseline EMA (K=9, 3-seed)", "k": 9, "params": "52.0M", "s1_acc": "90.84%", "g_rouge": "11.52 / 1.60 / 9.71", "g_rep": "36.8%", "s_rouge": "13.51 / 1.28 / 10.65", "tail_rouge": "—", "ppl": "487 / 1251", "ncm_ms": "12.2 (1.00×)", "highlight": False},
@@ -1798,6 +1798,7 @@ class XSumRuntime:
         for li in range(len(gen.levels)):
             with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=use_amp):
                 h_out = gen.forward_single_level_hidden(h_prefix, cur_in, li, prefix_pad_mask=pad_mask)
+            h_out = h_out.float()
             if gen.level_kinds[li] == "omp":
                 sup, alp = gen.level_heads[li].sample_level(
                     h_out,
@@ -2143,8 +2144,45 @@ class XSumRuntime:
                 ts0 = time.perf_counter()
                 with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=use_amp):
                     h_out = gen.forward_single_level_hidden(h_prefix, cur_in, li, prefix_pad_mask=pad_mask)
+                h_out = h_out.float()
 
-                if kind == "omp" and entry["is_track_a"]:
+                is_v2_entry = bool(entry.get("is_v2", False))
+                z_prev = z_hat.clone()
+                if is_v2_entry:
+                    soft_te = 0.70 if temperature <= 0.0 else max(0.35, min(float(temperature), 1.0))
+                    soft_to = 0.50 if tail_temperature is None or tail_temperature <= 0.0 else max(0.25, min(float(tail_temperature), 0.9))
+                    if kind == "omp":
+                        D_norm = entry["dicts_norm"][li]
+                        res, is_emb = xsum_v2_sample_omp(
+                            gen.level_heads[li],
+                            h_out,
+                            None,
+                            D_norm,
+                            soft_omp=True,
+                            soft_temp=soft_to,
+                            coherence_thresh=float(entry.get("coherence_thresh", 0.60)),
+                            cfg_scale=0.0,
+                        )
+                        z_hat, next_in = (
+                            xsum_v2_vq_step_from_emb(s1.vq, z_hat, li, res)
+                            if is_emb
+                            else xsum_vq_step_z_hat(s1.vq, z_hat, li, res)
+                        )
+                        sup_vis, alp_vis = gen.level_heads[li].sample_level(
+                            h_out,
+                            D_norm,
+                            temperature=0.0,
+                            coherence_thresh=float(entry.get("coherence_thresh", 0.60)),
+                            clamp_nonneg=True,
+                        )
+                        raw_omp_tensors = (sup_vis, alp_vis, D_norm)
+                    else:
+                        logits = gen.level_heads[li](h_out).float()
+                        probs = (logits / soft_te).softmax(dim=-1)
+                        q_blc = probs @ s1.vq.units[li].embedding.weight.float()
+                        z_hat, next_in = xsum_v2_vq_step_from_emb(s1.vq, z_hat, li, q_blc)
+                        pred = logits.argmax(dim=-1)
+                elif kind == "omp" and entry["is_track_a"]:
                     D_norm = entry["dicts_norm"][li]
                     sup, alp = gen.level_heads[li].sample_level(
                         h_out,
@@ -2158,6 +2196,7 @@ class XSumRuntime:
                     )
                     pred = (sup, alp)
                     raw_omp_tensors = (sup, alp, D_norm)
+                    z_hat, next_in = xsum_vq_step_z_hat(s1.vq, z_hat, li, pred)
                 elif kind == "omp":
                     logits, alpha_pred = gen.level_heads[li](h_out)
                     idx = sample_xsum_logits(
@@ -2167,16 +2206,20 @@ class XSumRuntime:
                         generator=g_cpu,
                     ).to(self.device)
                     pred = (idx.unsqueeze(-1), alpha_pred.float().clamp_min(0.0))
+                    z_hat, next_in = xsum_vq_step_z_hat(s1.vq, z_hat, li, pred)
                 else:
                     logits = gen.level_heads[li](h_out)
                     if temperature > 0.0 and self.device.type == "mps":
                         pred = sample_xsum_logits(logits.cpu(), temperature=temperature, top_p=top_p, generator=g_cpu).to(self.device)
                     else:
                         pred = sample_xsum_logits(logits, temperature=temperature, top_p=top_p, generator=g_cpu)
+                    z_hat, next_in = xsum_vq_step_z_hat(s1.vq, z_hat, li, pred)
 
-                z_prev = z_hat.clone()
-                z_hat, next_in = xsum_vq_step_z_hat(s1.vq, z_hat, li, pred)
-                tok_ids_t = s1.decoder(z_hat).argmax(dim=-1)[0].cpu().tolist()
+                raw_tok_ids = s1.decoder(z_hat).argmax(dim=-1)[0].cpu().tolist()
+                if is_v2_entry and li == len(gen.levels) - 1:
+                    tok_ids_t = _collapse_adjacent_tokens(raw_tok_ids, eos_id=XSUM_EOS_ID, pad_id=XSUM_PAD_ID)
+                else:
+                    tok_ids_t = raw_tok_ids
                 if self.device.type == "mps":
                     torch.mps.synchronize()
                 step_ms = round((time.perf_counter() - ts0) * 1000.0, 2)
@@ -2308,8 +2351,13 @@ class XSumRuntime:
 
             # ---- Synchronized K=9 EMA Baseline Race ----
             baseline_out = None
-            if "baseline" in self.variants:
-                b_entry = self.variants["baseline"]
+            base_id = (
+                "showcase12l_ema_k9"
+                if (variant.startswith("showcase12l_") and "showcase12l_ema_k9" in self.variants)
+                else ("baseline" if "baseline" in self.variants else ("showcase12l_ema_k9" if "showcase12l_ema_k9" in self.variants else None))
+            )
+            if base_id is not None:
+                b_entry = self.variants[base_id]
                 b_gen = b_entry["s2"]
                 b_s1 = b_entry["s1"]
                 b_h_prefix = b_gen.ctx_ln(b_gen.ctx_proj(prefix_ctx))
@@ -2354,7 +2402,7 @@ class XSumRuntime:
                         "rougeL": round(bsc["rougeL"].fmeasure * 100.0, 2),
                     }
                 baseline_out = {
-                    "id": "baseline",
+                    "id": base_id,
                     "label": b_entry["spec"]["label"],
                     "levels": b_entry["levels"],
                     "total_ms": b_cum,
