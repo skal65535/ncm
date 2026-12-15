@@ -226,7 +226,11 @@ def evaluate_stage1_cnndm(model, val_sums, device, n_eval: int = 1024, batch_siz
                 total_rel_mse += float((((z_f - z_hat) ** 2).mean() / (z_f ** 2).mean().clamp_min(1e-8)).item())
         n_batches += 1
 
-    vocab_sizes = list(getattr(model.vq, "vqvae_vocab_sizes", [model.vq.vqvae_vocab_size] * len(levels)))
+    vocab_sizes = (
+        list(model.vq.vqvae_vocab_sizes)
+        if hasattr(model.vq, "vqvae_vocab_sizes")
+        else [int(model.vq.vqvae_vocab_size)] * len(levels)
+    )
     per_level_util = [round(len(per_level_used[i]) / float(vocab_sizes[i]), 4) for i in range(len(levels))]
     per_level_acc = [round(per_level_correct[i] / max(total_content, 1), 4) for i in range(len(levels))]
     return {
@@ -256,6 +260,7 @@ def generate_cnndm_v2(
     cfg_scale: float = 0.0,
     batch_size: int = 32,
 ) -> tuple[list[str], list[str], float]:
+    gen.eval()
     n = docs.shape[0]
     raw_preds, ctc_preds = [], []
     use_amp = device.type in ("cuda", "mps")
