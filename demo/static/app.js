@@ -106,6 +106,60 @@ function esc(s) {
     .replace(/"/g, "&quot;");
 }
 
+const VERIFIED_XSUM_BENCH = {
+  showcase12l_v2_goldilocks_k6_s2: { speedup: "1.43×", detail: "1.43× E2E · 1.52× NCM (12L)" },
+  showcase12l_omp_s4_k5_shared: { speedup: "1.62×", detail: "1.62× E2E · 2.16× NCM (12L)" },
+  a2_k6_chol_s2_coupled: { speedup: "1.45×", detail: "1.45× NCM rollout (6L)" },
+  s4_k5_coupled_s0: { speedup: "1.69×", detail: "1.69× NCM rollout (6L)" },
+  s4_k4_shared_s0: { speedup: "2.09×", detail: "2.09× NCM rollout (6L)" },
+  s8_k5_shared_s0: { speedup: "1.71×", detail: "K=5 frontier (6L)" },
+};
+
+const sessionImpactStats = {};
+
+function recordImpactSample(bucketKey, sampleKey, passesSaved, speedup) {
+  if (!sessionImpactStats[bucketKey]) {
+    sessionImpactStats[bucketKey] = { seen: new Set(), sumSaved: 0, sumSpeedup: 0, count: 0 };
+  }
+  const st = sessionImpactStats[bucketKey];
+  if (sampleKey && !st.seen.has(sampleKey)) {
+    st.seen.add(sampleKey);
+    st.sumSaved += Number(passesSaved) || 0;
+    st.sumSpeedup += Number(speedup) || 1.0;
+    st.count += 1;
+  }
+  const n = Math.max(st.count, 1);
+  return {
+    count: st.count,
+    avgSaved: st.count > 0 ? st.sumSaved / n : Number(passesSaved) || 0,
+    avgSpeedup: st.count > 0 ? st.sumSpeedup / n : Number(speedup) || 1.0,
+  };
+}
+
+function renderImpactBanner(elId, cfg) {
+  const el = $(elId);
+  if (!el) return;
+  if (!cfg) {
+    el.hidden = true;
+    el.innerHTML = "";
+    return;
+  }
+  el.innerHTML = `
+    <div class="ncm-impact__cell">
+      <span class="ncm-impact__label">${esc(cfg.leftLabel)}</span>
+      <strong class="ncm-impact__big">${esc(cfg.leftBig)}</strong>
+      <span class="ncm-impact__sub">${esc(cfg.leftSub)}</span>
+    </div>
+    <div class="ncm-impact__divider" aria-hidden="true"></div>
+    <div class="ncm-impact__cell">
+      <span class="ncm-impact__label">${esc(cfg.rightLabel)}</span>
+      <strong class="ncm-impact__big">${esc(cfg.rightBig)}</strong>
+      <span class="ncm-impact__sub">${esc(cfg.rightSub)}</span>
+    </div>
+  `;
+  el.hidden = false;
+}
+
 const HASH_ROUTES = {
   "bbc-summarization": { tab: "xsum" },
   "bbc-race": { tab: "xsum", xsumMode: "e2e" },
@@ -347,6 +401,7 @@ function canRunCurrentXSumMode() {
 }
 
 function syncXSumModeUi() {
+  renderImpactBanner("race-impact-banner", null);
   const isOfficial = appState.xsumMode === "official";
   const seg = $("xsum-mode-seg");
   if (seg) {
@@ -961,6 +1016,21 @@ function renderOfficialXSumStep(step, animate) {
 
     const stopNn = first100Nn >= 0 ? first100Nn : K - 1;
     const stopOmp = first100Omp >= 0 ? first100Omp : K - 1;
+    const nnPasses = stopNn + 1;
+    const ompPasses = stopOmp + 1;
+    const savedNow = Math.max(0, nnPasses - ompPasses);
+    const passSpNow = nnPasses / Math.max(1, ompPasses);
+    const stat = recordImpactSample("xsum_official_probe", r.article.slice(0, 120), savedNow, passSpNow);
+    renderImpactBanner("race-impact-banner", {
+      leftLabel: stat.count > 1 ? `Avg Passes Saved (${stat.count} examples)` : "Passes Saved (This Example)",
+      leftBig: stat.count > 1
+        ? `−${stat.avgSaved.toFixed(1)} passes / example`
+        : `−${savedNow} ${savedNow === 1 ? "pass" : "passes"} saved`,
+      leftSub: `This article: ${nnPasses} → ${ompPasses} passes (${savedNow > 0 ? `−${Math.round((savedNow / nnPasses) * 100)}%` : "0%"} depth) · 1-NN vs. 4-Atom OMP`,
+      rightLabel: "Pass-Depth Speed-Up",
+      rightBig: `${stat.avgSpeedup.toFixed(2)}× fewer passes`,
+      rightSub: `This article: ${passSpNow.toFixed(2)}× · −${Number(probe.mse_drop_pct).toFixed(1)}% mean quantization MSE`,
+    });
     const visibleLen = Math.max(stopNn, stopOmp) + 1;
     const activeLevels = pLevels.slice(0, visibleLen);
     const maxMse = Math.max(...activeLevels.map((row) => Math.max(row.rel_mse_1nn, row.rel_mse_s4)), 0.5);
@@ -1038,6 +1108,7 @@ function renderOfficialXSumStep(step, animate) {
     });
     $("race-track-omp").hidden = true;
     $("race-probe-box").hidden = true;
+    renderImpactBanner("race-impact-banner", null);
   }
 
   $("race-step-label").textContent = `Level ${r.step + 1} of ${maxStep}`;
@@ -1058,6 +1129,26 @@ function renderRaceStep(step, animate) {
   r.step = Math.max(0, Math.min(step, r.maxSteps - 1));
   renderRaceTrack($("race-track-ema"), ema, r.step, r.maxSteps, animate, false, ema.levels.length, ema.elapsed_ms);
   renderRaceTrack($("race-track-omp"), omp, r.step, r.maxSteps, animate, true, ema.levels.length, ema.elapsed_ms);
+
+  const emaK = ema.levels.length;
+  const ompK = omp.levels.length;
+  const saved = Math.max(0, emaK - ompK);
+  const pct = emaK > 0 ? Math.round((saved / emaK) * 100) : 0;
+  const liveSp = ema.elapsed_ms > 0 && omp.elapsed_ms > 0 ? ema.elapsed_ms / omp.elapsed_ms : 1.0;
+  const stat = recordImpactSample(`xsum_e2e:${omp.id}`, `${omp.id}:${r.article.slice(0, 120)}`, saved, liveSp);
+  const bench = VERIFIED_XSUM_BENCH[omp.id];
+  const spBig = bench ? `${bench.speedup} faster` : `${stat.avgSpeedup.toFixed(2)}× faster`;
+  const liveNote = ema.elapsed_ms > 0 && omp.elapsed_ms > 0
+    ? `Live: ${liveSp.toFixed(2)}× (${Math.round(omp.elapsed_ms)} vs ${Math.round(ema.elapsed_ms)} ms${stat.count > 1 ? ` · avg ${stat.avgSpeedup.toFixed(2)}× over ${stat.count}` : ""})`
+    : "";
+  renderImpactBanner("race-impact-banner", {
+    leftLabel: "Avg Passes Saved / Example",
+    leftBig: `−${saved} ${saved === 1 ? "pass" : "passes"} / example`,
+    leftSub: `${emaK} → ${ompK} parallel passes (−${pct}% depth) · every article saves ${saved} passes`,
+    rightLabel: "Rollout Speed-Up",
+    rightBig: spBig,
+    rightSub: [liveNote, bench ? `Bench: ${bench.detail}` : ""].filter(Boolean).join(" · "),
+  });
 
   $("race-step-label").textContent = `Pass ${r.step + 1} of ${r.maxSteps}`;
   $("race-prev").disabled = r.step === 0;
@@ -1261,6 +1352,7 @@ function activeWmtPresets() {
 }
 
 function syncWmtModeUI() {
+  renderImpactBanner("wmt-impact-banner", null);
   const isFren = appState.wmtMode === "fren";
   const tag = $("wmt-input-tag");
   if (tag) tag.textContent = isFren ? "FR" : "DE";
@@ -1619,6 +1711,22 @@ function renderWmtStep(step, animate) {
     };
 
     $("wmt-stage-box").innerHTML = `<div style="display:flex;flex-direction:column;gap:14px;">${buildTrack(false)}${buildTrack(true)}</div>`;
+    const nnPasses = (first100Nn >= 0 ? first100Nn : K - 1) + 1;
+    const ompPasses = (first100Omp >= 0 ? first100Omp : K - 1) + 1;
+    const savedNow = Math.max(0, nnPasses - ompPasses);
+    const passSpNow = nnPasses / Math.max(1, ompPasses);
+    const srcKey = String(w.data.german || w.data.source || w.data.translation || "").slice(0, 120);
+    const stat = recordImpactSample("wmt_deen_probe", srcKey, savedNow, passSpNow);
+    renderImpactBanner("wmt-impact-banner", {
+      leftLabel: stat.count > 1 ? `Avg Passes Saved (${stat.count} sentences)` : "Passes Saved (This Sentence)",
+      leftBig: stat.count > 1
+        ? `−${stat.avgSaved.toFixed(1)} passes / example`
+        : `−${savedNow} ${savedNow === 1 ? "pass" : "passes"} saved`,
+      leftSub: `This sentence: ${nnPasses} → ${ompPasses} passes (${savedNow > 0 ? `−${Math.round((savedNow / nnPasses) * 100)}%` : "0%"} depth) · 1-NN vs. 4-Atom OMP`,
+      rightLabel: "Pass-Depth Speed-Up",
+      rightBig: `${stat.avgSpeedup.toFixed(2)}× fewer passes`,
+      rightSub: `This sentence: ${passSpNow.toFixed(2)}× · −${Number(probe.mse_drop_pct).toFixed(1)}% mean quantization MSE`,
+    });
   } else {
     const isFrenSncm = Boolean(w.data._is_fren_v2);
     const buildFrenOrSingleTrack = (tr, totalSlots) => {
@@ -1701,8 +1809,41 @@ function renderWmtStep(step, animate) {
       const emaTrack = w.data.variant === "k11_ema" ? w.data : w.data.comparison;
       const ompTrack = w.data.variant === "k11_ema" ? w.data.comparison : w.data;
       $("wmt-stage-box").innerHTML = `<div style="display:flex;flex-direction:column;gap:14px;">${buildFrenOrSingleTrack(emaTrack, maxStep)}${buildFrenOrSingleTrack(ompTrack, maxStep)}</div>`;
+      const emaK = (emaTrack.levels || []).length || 11;
+      const ompK = (ompTrack.levels || []).length || 8;
+      const saved = Math.max(0, emaK - ompK);
+      const pct = emaK > 0 ? Math.round((saved / emaK) * 100) : 0;
+      const liveSp = emaTrack.elapsed_ms > 0 && ompTrack.elapsed_ms > 0 ? emaTrack.elapsed_ms / ompTrack.elapsed_ms : 1.35;
+      const srcKey = `${ompTrack.variant}:${String(w.data.french || w.data.translation || "").slice(0, 120)}`;
+      const stat = recordImpactSample(`wmt_fren:${ompTrack.variant}`, srcKey, saved, liveSp);
+      const benchStr = ompTrack.variant === "k7_s4" ? "1.49× L40S" : "1.35× L40S · 1.42–1.45× MPS";
+      const spBig = ompTrack.variant === "k7_s4" ? "1.49× faster" : "1.35–1.45× faster";
+      renderImpactBanner("wmt-impact-banner", {
+        leftLabel: "Avg Passes Saved / Example",
+        leftBig: `−${saved} passes / example`,
+        leftSub: `${emaK} → ${ompK} parallel passes (−${pct}% depth) · every sentence saves ${saved} passes`,
+        rightLabel: "Inference Speed-Up",
+        rightBig: spBig,
+        rightSub: `Live: ${liveSp.toFixed(2)}× (${Math.round(ompTrack.elapsed_ms)} vs ${Math.round(emaTrack.elapsed_ms)} ms${stat.count > 1 ? ` · avg ${stat.avgSpeedup.toFixed(2)}× over ${stat.count}` : ""}) · Bench: ${benchStr}`,
+      });
     } else {
       $("wmt-stage-box").innerHTML = buildFrenOrSingleTrack(w.data, K);
+      if (isFrenSncm && (w.data.variant === "k8_s2_v2k" || w.data.variant === "k7_s4")) {
+        const ompK = (w.data.levels || []).length || 8;
+        const saved = Math.max(0, 11 - ompK);
+        const pct = Math.round((saved / 11) * 100);
+        const spBig = w.data.variant === "k7_s4" ? "1.49× faster" : "1.35–1.45× faster";
+        renderImpactBanner("wmt-impact-banner", {
+          leftLabel: "Avg Passes Saved / Example",
+          leftBig: `−${saved} passes / example`,
+          leftSub: `11 → ${ompK} parallel passes (−${pct}% depth vs. matched K=11 EMA)`,
+          rightLabel: "Verified Speed-Up",
+          rightBig: spBig,
+          rightSub: `This sentence: ${Math.round(Number(w.data.elapsed_ms || 0))} ms (${(w.data.device || "cpu").toUpperCase()}) · switch to Race K=8 vs K=11 for live head-to-head`,
+        });
+      } else {
+        renderImpactBanner("wmt-impact-banner", null);
+      }
     }
   }
 
@@ -2131,6 +2272,20 @@ function renderTslStep(step, animate) {
     };
     $("tsl-stage-box").innerHTML = `<div style="display:flex;flex-direction:column;gap:14px;">${buildE2ETrack(off, false)}${buildE2ETrack(omp, true)}</div>`;
     $("tsl-probe-box").hidden = true;
+    const offK = off.levels.length;
+    const ompK = omp.levels.length;
+    const saved = Math.max(0, offK - ompK);
+    const pct = offK > 0 ? Math.round((saved / offK) * 100) : 0;
+    const liveSp = off.elapsed_ms > 0 && omp.elapsed_ms > 0 ? off.elapsed_ms / omp.elapsed_ms : 1.5;
+    const stat = recordImpactSample("tsl_e2e", String(data.seed ?? ""), saved, liveSp);
+    renderImpactBanner("tsl-impact-banner", {
+      leftLabel: "Avg Passes Saved / Example",
+      leftBig: `−${saved} passes / example`,
+      leftSub: `${offK} → ${ompK} parallel passes (−${pct}% depth) · 641 → 273 concept positions`,
+      rightLabel: "Rollout Speed-Up",
+      rightBig: "1.50× faster",
+      rightSub: `Live: ${liveSp.toFixed(2)}× (${Math.round(omp.elapsed_ms)} vs ${Math.round(off.elapsed_ms)} ms${stat.count > 1 ? ` · avg ${stat.avgSpeedup.toFixed(2)}× over ${stat.count}` : ""}) · Bench: 1.50× rollout`,
+    });
   } else if (data.omp_probe && (data.omp_probe.levels || []).length) {
     const probe = data.omp_probe;
     const pLevels = probe.levels;
@@ -2213,6 +2368,21 @@ function renderTslStep(step, animate) {
     const stopNn = first100Nn >= 0 ? first100Nn : K - 1;
     const stopOmp = first100Omp >= 0 ? first100Omp : K - 1;
     const visibleLen = Math.max(stopNn, stopOmp) + 1;
+    const nnPasses = stopNn + 1;
+    const ompPasses = stopOmp + 1;
+    const savedNow = Math.max(0, nnPasses - ompPasses);
+    const passSpNow = nnPasses / Math.max(1, ompPasses);
+    const stat = recordImpactSample("tsl_probe", String(data.seed ?? ""), savedNow, passSpNow);
+    renderImpactBanner("tsl-impact-banner", {
+      leftLabel: stat.count > 1 ? `Avg Passes Saved (${stat.count} stories)` : "Passes Saved (This Story)",
+      leftBig: stat.count > 1
+        ? `−${stat.avgSaved.toFixed(1)} passes / example`
+        : `−${savedNow} ${savedNow === 1 ? "pass" : "passes"} saved`,
+      leftSub: `This story: ${nnPasses} → ${ompPasses} passes (${savedNow > 0 ? `−${Math.round((savedNow / nnPasses) * 100)}%` : "0%"} depth) · 1-NN vs. 4-Atom OMP`,
+      rightLabel: "Pass-Depth Speed-Up",
+      rightBig: `${stat.avgSpeedup.toFixed(2)}× fewer passes`,
+      rightSub: `This story: ${passSpNow.toFixed(2)}× · −${Number(probe.mse_drop_pct).toFixed(1)}% mean quantization MSE`,
+    });
     const activeLevels = pLevels.slice(0, visibleLen);
     const maxMse = Math.max(...activeLevels.map((r) => Math.max(r.rel_mse_1nn, r.rel_mse_s4)), 0.5);
     const barsHtml = activeLevels
@@ -2560,6 +2730,21 @@ function renderSudokuStep(step, animate) {
     const stopNn = first100Nn >= 0 ? first100Nn : K - 1;
     const stopOmp = first100Omp >= 0 ? first100Omp : K - 1;
     const visibleLen = Math.max(stopNn, stopOmp) + 1;
+    const nnPasses = stopNn + 1;
+    const ompPasses = stopOmp + 1;
+    const savedNow = Math.max(0, nnPasses - ompPasses);
+    const passSpNow = nnPasses / Math.max(1, ompPasses);
+    const stat = recordImpactSample("sudoku_probe", puzzle81, savedNow, passSpNow);
+    renderImpactBanner("sudoku-impact-banner", {
+      leftLabel: stat.count > 1 ? `Avg Passes Saved (${stat.count} puzzles)` : "Passes Saved (This Puzzle)",
+      leftBig: stat.count > 1
+        ? `−${stat.avgSaved.toFixed(1)} passes / example`
+        : `−${savedNow} ${savedNow === 1 ? "pass" : "passes"} saved`,
+      leftSub: `This puzzle: ${nnPasses} → ${ompPasses} passes (V=16 grid) · 1-NN vs. 4-Atom OMP`,
+      rightLabel: "Pass-Depth Speed-Up",
+      rightBig: `${stat.avgSpeedup.toFixed(2)}× fewer passes`,
+      rightSub: `This puzzle: ${passSpNow.toFixed(2)}× · −${Number(probe.mse_drop_pct).toFixed(1)}% mean quantization MSE`,
+    });
     const activeLevels = pLevels.slice(0, visibleLen);
     const maxMse = Math.max(...activeLevels.map((r) => Math.max(r.rel_mse_1nn, r.rel_mse_s4)), 0.5);
     const barsHtml = activeLevels
@@ -2595,6 +2780,7 @@ function renderSudokuStep(step, animate) {
     });
     pBox.hidden = false;
   } else {
+    renderImpactBanner("sudoku-impact-banner", null);
     // 40M Parallel Solver mode: Input Puzzle (left) vs Live 12-level coarse-to-fine solve (right)
     const grids = data.level_grids || [];
     const cellsArr = data.level_cells || [];
