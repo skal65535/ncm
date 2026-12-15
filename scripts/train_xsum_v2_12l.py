@@ -121,7 +121,13 @@ def maybe_push(files: list[tuple[str, str]], push_repo: str | None, msg: str) ->
         )
 
 
-def build_stage1_model(variant: str, coherence_thresh: float = 0.60, pca_path: str | None = None):
+def build_stage1_model(
+    variant: str,
+    coherence_thresh: float = 0.60,
+    pca_path: str | None = None,
+    fine_drop_prob: float = S1_FINE_DROP_PROB,
+    pre_quant_dropout: float = S1_PRE_QUANT_DROPOUT,
+):
     spec = VARIANTS[variant]
     levels = list(spec["levels"])
     kinds = list(spec["kinds"])
@@ -130,7 +136,7 @@ def build_stage1_model(variant: str, coherence_thresh: float = 0.60, pca_path: s
 
     aux_cfg = {
         "fine_drop": {
-            "prob": S1_FINE_DROP_PROB,
+            "prob": float(fine_drop_prob),
             "min_keep": S1_FINE_DROP_MIN_KEEP,
         }
     }
@@ -160,7 +166,7 @@ def build_stage1_model(variant: str, coherence_thresh: float = 0.60, pca_path: s
         dec_layers=S1_DEC_LAYERS,
         dropout=0.1,
         pre_quant_groupnorm=8,
-        pre_quant_dropout=S1_PRE_QUANT_DROPOUT,
+        pre_quant_dropout=float(pre_quant_dropout),
         use_qk_norm=True,
     )
     model = VQVAE(
@@ -258,10 +264,16 @@ def run_stage1(args):
     train_sums = data["train_sums"]
     val_sums = data["val_sums"]
 
-    out_dir = os.path.join(ROOT, "artifacts", HUB_PREFIX)
+    hub_prefix = args.hub_prefix
+    out_dir = os.path.join(ROOT, "artifacts", hub_prefix)
     os.makedirs(out_dir, exist_ok=True)
 
-    model, common, vocab_sizes, vq_cfg = build_stage1_model(args.variant, coherence_thresh=args.coherence_thresh)
+    model, common, vocab_sizes, vq_cfg = build_stage1_model(
+        args.variant,
+        coherence_thresh=args.coherence_thresh,
+        fine_drop_prob=args.fine_drop_prob,
+        pre_quant_dropout=args.pre_quant_dropout,
+    )
     model = model.to(device)
     n_params = sum(p.numel() for p in model.parameters())
     print(
@@ -339,8 +351,8 @@ def run_stage1(args):
         json.dump({"variant": args.variant, "final_val": history[-1], "history": history}, f, indent=2)
     maybe_push(
         [
-            (ckpt_path, f"{HUB_PREFIX}/stage1_{args.variant}.pt"),
-            (res_path, f"{HUB_PREFIX}/stage1_{args.variant}_results.json"),
+            (ckpt_path, f"{hub_prefix}/stage1_{args.variant}.pt"),
+            (res_path, f"{hub_prefix}/stage1_{args.variant}_results.json"),
         ],
         args.push_repo,
         f"feat: upload XSum v2 Stage 1 {args.variant} ({args.steps} steps)",
@@ -748,11 +760,12 @@ def run_stage2(args):
     tok_path, _ = ensure_xsum_data(args.data_repo)
     data = torch.load(tok_path, map_location="cpu", weights_only=True)
 
-    out_dir = os.path.join(ROOT, "artifacts", HUB_PREFIX)
+    hub_prefix = args.hub_prefix
+    out_dir = os.path.join(ROOT, "artifacts", hub_prefix)
     os.makedirs(out_dir, exist_ok=True)
     s1_path = os.path.join(out_dir, f"stage1_{args.variant}.pt")
     if not os.path.exists(s1_path) and args.data_repo:
-        hf_hub_download(repo_id=args.data_repo, filename=f"{HUB_PREFIX}/stage1_{args.variant}.pt", local_dir=os.path.join(ROOT, "artifacts"))
+        hf_hub_download(repo_id=args.data_repo, filename=f"{hub_prefix}/stage1_{args.variant}.pt", local_dir=os.path.join(ROOT, "artifacts"))
 
     frozen_s1, s1_ckpt = load_stage1_v2(s1_path, device)
     levels = list(frozen_s1.vq.levels)
@@ -796,10 +809,14 @@ def run_stage2(args):
     ).to(device)
     n_params = sum(p.numel() for p in gen.parameters())
 
-    # Position-weighted CE scaling (matching WMT14 v3 k8_s2_v2k): w_i = lv_i / sum(levels)
-    tot_pos = float(sum(levels))
+    # Level CE loss weighting: pos (linear in lv), sqrt (balanced coarse/fine), or equal
     if args.loss_weighting == "pos":
+        tot_pos = float(sum(levels))
         lvl_weights = [float(lv) / tot_pos * len(levels) for lv in levels]
+    elif args.loss_weighting == "sqrt":
+        raw_w = [math.sqrt(float(lv)) for lv in levels]
+        tot_w = sum(raw_w)
+        lvl_weights = [w / tot_w * len(levels) for w in raw_w]
     else:
         lvl_weights = [1.0 for _ in levels]
     print(
@@ -829,7 +846,7 @@ def run_stage2(args):
         res_path = os.path.join(out_dir, f"stage2_v2_{args.variant}_results.json")
         torch.save({
             "variant": args.variant,
-            "stage1_ckpt": f"artifacts/{HUB_PREFIX}/stage1_{args.variant}.pt",
+            "stage1_ckpt": f"artifacts/{hub_prefix}/stage1_{args.variant}.pt",
             "levels": levels,
             "level_kinds": level_kinds,
             "codebook_vs": vocab_sizes,
@@ -864,8 +881,8 @@ def run_stage2(args):
             }, f, indent=2)
         maybe_push(
             [
-                (ckpt_path, f"{HUB_PREFIX}/stage2_v2_{args.variant}.pt"),
-                (res_path, f"{HUB_PREFIX}/stage2_v2_{args.variant}_results.json"),
+                (ckpt_path, f"{hub_prefix}/stage2_v2_{args.variant}.pt"),
+                (res_path, f"{hub_prefix}/stage2_v2_{args.variant}_results.json"),
             ],
             args.push_repo,
             f"feat: upload XSum v2 12L {args.variant} step {step_now}",
@@ -974,6 +991,9 @@ def main():
     p1 = sub.add_parser("stage1")
     p1.add_argument("--variant", choices=list(VARIANTS.keys()), default="k6_s2_v1k")
     p1.add_argument("--coherence-thresh", type=float, default=0.60)
+    p1.add_argument("--fine-drop-prob", type=float, default=S1_FINE_DROP_PROB)
+    p1.add_argument("--pre-quant-dropout", type=float, default=S1_PRE_QUANT_DROPOUT)
+    p1.add_argument("--hub-prefix", type=str, default=HUB_PREFIX)
     p1.add_argument("--steps", type=int, default=10000)
     p1.add_argument("--batch-size", type=int, default=128)
     p1.add_argument("--lr", type=float, default=1e-3)
@@ -992,7 +1012,8 @@ def main():
     p2.add_argument("--n-embd", type=int, default=768)
     p2.add_argument("--n-head", type=int, default=12)
     p2.add_argument("--dropout", type=float, default=0.15)
-    p2.add_argument("--loss-weighting", choices=("pos", "equal"), default="pos")
+    p2.add_argument("--loss-weighting", choices=("pos", "sqrt", "equal"), default="pos")
+    p2.add_argument("--hub-prefix", type=str, default=HUB_PREFIX)
     p2.add_argument("--prefix-drop-prob", type=float, default=0.10)
     p2.add_argument("--lr", type=float, default=5e-4)
     p2.add_argument("--log-every", type=int, default=250)

@@ -130,9 +130,10 @@ def test_xsum_v2_stage1_pca_init_and_val_hygiene():
 
 
 def test_cnndm_v2_both_variants_build_and_step():
-    """Tier 3 CNN/DM Stage 1 must build & run forward/targets cleanly for BOTH k6_s2_v1k and k9_ema."""
+    """Tier 3 CNN/DM Stage 1 must build & run forward/targets cleanly with fine_drop_prob=0.15 for BOTH k6_s2_v1k and k9_ema."""
     for var in ("k6_s2_v1k", "k9_ema"):
-        model, common, vocab_sizes, vq_cfg = build_stage1_cnndm(var, coherence_thresh=0.60)
+        model, common, vocab_sizes, vq_cfg = build_stage1_cnndm(var, coherence_thresh=0.60, fine_drop_prob=0.15)
+        assert abs(model.vq.fine_drop_prob - 0.15) < 1e-6, f"{var} fine_drop_prob mismatch: {model.vq.fine_drop_prob}"
         model.eval()
         x = torch.randint(0, 1000, (2, 64))
         with torch.no_grad():

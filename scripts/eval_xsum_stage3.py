@@ -641,9 +641,11 @@ def main():
 
     v2_grid = [
         ("hard", dict(soft_ema=False, soft_omp=False, cfg_scale=0.0)),
-        ("soft_Te0.85_To0.50", dict(soft_ema=True, soft_ema_temp=0.85, soft_omp=True, soft_omp_temp=0.50, cfg_scale=0.0)),
-        ("soft_Te0.85_To0.70", dict(soft_ema=True, soft_ema_temp=0.85, soft_omp=True, soft_omp_temp=0.70, cfg_scale=0.0)),
-        ("soft_Te0.85_To0.50_cfg0.25", dict(soft_ema=True, soft_ema_temp=0.85, soft_omp=True, soft_omp_temp=0.50, cfg_scale=0.25)),
+        ("soft_Te0.70_To0.50", dict(soft_ema=True, soft_ema_temp=0.70, soft_omp=True, soft_omp_temp=0.50, cfg_scale=0.0)),
+        ("soft_Te0.60_To0.40", dict(soft_ema=True, soft_ema_temp=0.60, soft_omp=True, soft_omp_temp=0.40, cfg_scale=0.0)),
+        ("soft_Te0.50_To0.35", dict(soft_ema=True, soft_ema_temp=0.50, soft_omp=True, soft_omp_temp=0.35, cfg_scale=0.0)),
+        ("soft_Te0.70_To0.50_cfg0.25", dict(soft_ema=True, soft_ema_temp=0.70, soft_omp=True, soft_omp_temp=0.50, cfg_scale=0.25)),
+        ("soft_Te0.60_To0.40_cfg0.25", dict(soft_ema=True, soft_ema_temp=0.60, soft_omp=True, soft_omp_temp=0.40, cfg_scale=0.25)),
     ]
     v2_arrs = {}
     print(f"\n=== V2 ({args.variant}) ON {args.split} (N={split_meta['n_eval']}) ===", flush=True)
@@ -671,6 +673,7 @@ def main():
         ema_grid = [
             ("hard", dict(soft_ema=False)),
             ("soft_Te0.70", dict(soft_ema=True, soft_ema_temp=0.70)),
+            ("soft_Te0.60", dict(soft_ema=True, soft_ema_temp=0.60)),
         ]
         ema_arrs = {}
         print(f"\n=== BASELINE (12L K=9 EMA) ON {args.split} (N={split_meta['n_eval']}) ===", flush=True)
@@ -693,8 +696,10 @@ def main():
         print("\n=== PAIRED BOOTSTRAP SIGNIFICANCE (1,000 resamples, CTC) ===", flush=True)
         pairs = [
             ("hard_vs_ema_hard", "hard", "hard"),
-            ("soft085_050_vs_ema_soft070", "soft_Te0.85_To0.50", "soft_Te0.70"),
-            ("soft085_050_cfg025_vs_ema_soft070", "soft_Te0.85_To0.50_cfg0.25", "soft_Te0.70"),
+            ("soft070_050_vs_ema_soft070", "soft_Te0.70_To0.50", "soft_Te0.70"),
+            ("soft060_040_vs_ema_soft060", "soft_Te0.60_To0.40", "soft_Te0.60"),
+            ("soft070_050_cfg025_vs_ema_soft070", "soft_Te0.70_To0.50_cfg0.25", "soft_Te0.70"),
+            ("soft060_040_cfg025_vs_ema_soft060", "soft_Te0.60_To0.40_cfg0.25", "soft_Te0.60"),
         ]
         for label, v2_k, ema_k in pairs:
             delta = paired_bootstrap_delta(v2_arrs[v2_k], ema_arrs[ema_k])

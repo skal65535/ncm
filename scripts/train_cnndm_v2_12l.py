@@ -116,7 +116,13 @@ def ensure_cnndm_data(data_repo: str) -> str:
     return str(local_path)
 
 
-def build_stage1_cnndm(variant: str, coherence_thresh: float = 0.60, pca_path: str | None = None):
+def build_stage1_cnndm(
+    variant: str,
+    coherence_thresh: float = 0.60,
+    pca_path: str | None = None,
+    fine_drop_prob: float = 0.15,
+    pre_quant_dropout: float = S1_PRE_QUANT_DROPOUT,
+):
     spec = VARIANTS[variant]
     levels = list(spec["levels"])
     kinds = list(spec["kinds"])
@@ -125,7 +131,7 @@ def build_stage1_cnndm(variant: str, coherence_thresh: float = 0.60, pca_path: s
 
     aux_cfg = {
         "fine_drop": {
-            "prob": S1_FINE_DROP_PROB,
+            "prob": float(fine_drop_prob),
             "min_keep": S1_FINE_DROP_MIN_KEEP,
         }
     }
@@ -167,7 +173,7 @@ def build_stage1_cnndm(variant: str, coherence_thresh: float = 0.60, pca_path: s
         dec_layers=S1_DEC_LAYERS,
         dropout=0.1,
         pre_quant_groupnorm=8,
-        pre_quant_dropout=S1_PRE_QUANT_DROPOUT,
+        pre_quant_dropout=float(pre_quant_dropout),
         use_qk_norm=True,
     )
     model = VQVAE(
@@ -335,7 +341,12 @@ def run_stage1(args):
 
     out_dir = ROOT / "artifacts" / HUB_PREFIX
     out_dir.mkdir(parents=True, exist_ok=True)
-    model, _, vocab_sizes, _ = build_stage1_cnndm(args.variant, coherence_thresh=args.coherence_thresh)
+    model, _, vocab_sizes, _ = build_stage1_cnndm(
+        args.variant,
+        coherence_thresh=args.coherence_thresh,
+        fine_drop_prob=args.fine_drop_prob,
+        pre_quant_dropout=args.pre_quant_dropout,
+    )
     model = model.to(device)
     print(f"[cnndm:s1:{args.variant}] device={device} params={sum(p.numel() for p in model.parameters())/1e6:.2f}M levels={VARIANTS[args.variant]['levels']} steps={args.steps}", flush=True)
 
@@ -422,7 +433,10 @@ def run_stage2(args):
         train_docs, train_sums = train_docs[: args.max_train], train_sums[: args.max_train]
 
     out_dir = ROOT / "artifacts" / HUB_PREFIX
+    out_dir.mkdir(parents=True, exist_ok=True)
     s1_path = out_dir / f"stage1_{args.variant}.pt"
+    if not s1_path.exists() and args.data_repo:
+        hf_hub_download(repo_id=args.data_repo, filename=f"{HUB_PREFIX}/stage1_{args.variant}.pt", local_dir=str(ROOT / "artifacts"))
     ck1 = torch.load(s1_path, map_location="cpu", weights_only=False)
     coh = float(ck1.get("coherence_thresh", 0.60))
     frozen_s1, _, _, _ = build_stage1_cnndm(args.variant, coherence_thresh=coh)
@@ -457,8 +471,16 @@ def run_stage2(args):
 
     cached = preencode_targets_cnndm(frozen_s1, train_sums, device, spec["sparsity"], chunk_size=args.preencode_bs)
     levels, kinds = spec["levels"], spec["kinds"]
-    total_pos = float(sum(levels))
-    lvl_weights = [len(levels) * float(lv) / total_pos for lv in levels] if args.loss_weighting == "pos" else [1.0] * len(levels)
+    if args.loss_weighting == "pos":
+        total_pos = float(sum(levels))
+        lvl_weights = [len(levels) * float(lv) / total_pos for lv in levels]
+    elif args.loss_weighting == "sqrt":
+        raw_w = [math.sqrt(float(lv)) for lv in levels]
+        tot_w = sum(raw_w)
+        lvl_weights = [len(levels) * w / tot_w for w in raw_w]
+    else:
+        lvl_weights = [1.0] * len(levels)
+    print(f"[cnndm:s2:{args.variant}] loss_weighting={args.loss_weighting} weights={[round(w, 2) for w in lvl_weights]}", flush=True)
 
     opt = torch.optim.AdamW(gen.parameters(), lr=args.lr, weight_decay=0.05, betas=(0.9, 0.95))
     warmup = min(400, max(10, args.steps // 15))
@@ -466,6 +488,36 @@ def run_stage2(args):
     n_train = train_docs.shape[0]
     t0 = time.time()
     history = []
+
+    def save_s2(step_now: int):
+        ckpt_path = out_dir / f"stage2_v2_{args.variant}.pt"
+        res_path = out_dir / f"stage2_v2_{args.variant}_results.json"
+        torch.save({
+            "variant": args.variant,
+            "levels": levels,
+            "level_kinds": kinds,
+            "codebook_vs": spec["vocab_sizes"],
+            "sparsity": spec["sparsity"],
+            "head_mode": spec["head_mode"],
+            "coherence_thresh": coh,
+            "loss_weighting": args.loss_weighting,
+            "prefix_drop_prob": args.prefix_drop_prob,
+            "prefix_len": PREFIX_LEN,
+            "n_embd": args.n_embd,
+            "n_layer": args.n_layer,
+            "n_head": args.n_head,
+            "dropout": args.dropout,
+            "steps": step_now,
+            "state_dict": {k: v.cpu() for k, v in gen.state_dict().items()},
+            "val_history": history,
+        }, ckpt_path)
+        with open(res_path, "w") as f:
+            json.dump({"variant": args.variant, "loss_weighting": args.loss_weighting, "steps": step_now, "val_history": history}, f, indent=2)
+        maybe_push(
+            [(str(ckpt_path), f"{HUB_PREFIX}/stage2_v2_{args.variant}.pt"), (str(res_path), f"{HUB_PREFIX}/stage2_v2_{args.variant}_results.json")],
+            args.push_repo,
+            f"Upload CNN/DM Stage 2 {args.variant} step {step_now}",
+        )
 
     gen.train()
     for step in range(1, args.steps + 1):
@@ -508,36 +560,12 @@ def run_stage2(args):
         if step == 1 or step % args.log_every == 0 or step == args.steps:
             print(f"[cnndm:s2:{args.variant}] step {step:5d}/{args.steps} loss={loss.item():.4f} lr={lr:.2e} ({time.time()-t0:.1f}s)", flush=True)
         if step % args.eval_every == 0 or step == args.steps:
-            _, ctc_p, dt = generate_cnndm_v2(gen, frozen_s1, gpt2, tok, val_docs[: args.eval_n], device, dicts_norm, coherence_thresh=coh, soft_ema=True, soft_ema_temp=0.85, soft_omp=(spec["sparsity"] > 1), soft_omp_temp=0.50)
+            _, ctc_p, dt = generate_cnndm_v2(gen, frozen_s1, gpt2, tok, val_docs[: args.eval_n], device, dicts_norm, coherence_thresh=coh, soft_ema=True, soft_ema_temp=0.70, soft_omp=(spec["sparsity"] > 1), soft_omp_temp=0.50)
             m, _ = score_predictions(ctc_p, val_refs, None, None, device)
             history.append({"step": step, "val_soft_ctc": m})
             print(f"  >>> VAL step {step} (N={args.eval_n}): R1/R2/RL={m['rouge1']:.2f}/{m['rouge2']:.2f}/{m['rougeL']:.2f} rep={m['word_repeat_rate']*100:.1f}% ({dt*1000/args.eval_n:.1f} ms/s)", flush=True)
+            save_s2(step)
             gen.train()
-
-    ckpt_path = out_dir / f"stage2_v2_{args.variant}.pt"
-    res_path = out_dir / f"stage2_v2_{args.variant}_results.json"
-    torch.save({
-        "variant": args.variant,
-        "levels": levels,
-        "level_kinds": kinds,
-        "codebook_vs": spec["vocab_sizes"],
-        "sparsity": spec["sparsity"],
-        "head_mode": spec["head_mode"],
-        "coherence_thresh": coh,
-        "loss_weighting": args.loss_weighting,
-        "prefix_drop_prob": args.prefix_drop_prob,
-        "prefix_len": PREFIX_LEN,
-        "n_embd": args.n_embd,
-        "n_layer": args.n_layer,
-        "n_head": args.n_head,
-        "dropout": args.dropout,
-        "steps": args.steps,
-        "state_dict": {k: v.cpu() for k, v in gen.state_dict().items()},
-        "val_history": history,
-    }, ckpt_path)
-    with open(res_path, "w") as f:
-        json.dump({"variant": args.variant, "val_history": history}, f, indent=2)
-    maybe_push([(str(ckpt_path), f"{HUB_PREFIX}/stage2_v2_{args.variant}.pt"), (str(res_path), f"{HUB_PREFIX}/stage2_v2_{args.variant}_results.json")], args.push_repo, f"Upload CNN/DM Stage 2 {args.variant}")
 
 
 def run_stage3(args):
@@ -610,6 +638,8 @@ def main():
     p1 = sub.add_parser("stage1")
     p1.add_argument("--variant", choices=list(VARIANTS.keys()), default="k6_s2_v1k")
     p1.add_argument("--coherence-thresh", type=float, default=0.60)
+    p1.add_argument("--fine-drop-prob", type=float, default=0.15)
+    p1.add_argument("--pre-quant-dropout", type=float, default=S1_PRE_QUANT_DROPOUT)
     p1.add_argument("--steps", type=int, default=10000)
     p1.add_argument("--batch-size", type=int, default=128)
     p1.add_argument("--lr", type=float, default=1e-3)
@@ -628,7 +658,7 @@ def main():
     p2.add_argument("--n-embd", type=int, default=768)
     p2.add_argument("--n-head", type=int, default=12)
     p2.add_argument("--dropout", type=float, default=0.15)
-    p2.add_argument("--loss-weighting", choices=("pos", "equal"), default="pos")
+    p2.add_argument("--loss-weighting", choices=("pos", "sqrt", "equal"), default="sqrt")
     p2.add_argument("--prefix-drop-prob", type=float, default=0.10)
     p2.add_argument("--lr", type=float, default=5e-4)
     p2.add_argument("--log-every", type=int, default=250)
