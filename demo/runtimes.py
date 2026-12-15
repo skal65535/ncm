@@ -151,6 +151,17 @@ except Exception:
     _XSUM_DEPS_OK = False
 
 try:
+    from scripts.train_xsum_v2_12l import (
+        XSumV2Generator,
+        _sample_omp_v2 as xsum_v2_sample_omp,
+        _vq_step_from_emb as xsum_v2_vq_step_from_emb,
+        build_stage1_model as build_xsum_v2_s1,
+    )
+    _XSUM_V2_DEPS_OK = True
+except Exception:
+    _XSUM_V2_DEPS_OK = False
+
+try:
     from scripts.train_tinystories_large import (
         LEVELS as TS_LARGE_LEVELS,
         LargeTSNextConceptGenerator,
@@ -408,7 +419,23 @@ XSUM_VARIANT_SPECS = [
         "label": "Baseline EMA 12L (K=9, 100M)",
         "short": "Baseline EMA 12L (K=9)",
         "color": "#64748b",
-        "description": "12L d=768 9-level EMA baseline (100.0M, 4.7 ep): 23.51/5.79/18.87 greedy (7.5% rep), 111.1 ms E2E",
+        "description": "12L d=768 9-level EMA baseline (100.0M, T=210): 26.08/6.32/20.91 soft+CTC on unseen N=1,000 (227.0 PPL), 110.4 ms E2E",
+    },
+    {
+        "id": "showcase12l_v2_goldilocks_k6_s2",
+        "source": "showcase_12l_v2_goldilocks",
+        "s1_source": "showcase_12l_v2_goldilocks",
+        "s2_source": "showcase_12l_v2_goldilocks",
+        "is_track_a": True,
+        "is_v2": True,
+        "s1_file": "stage1_k6_s2_v1k.pt",
+        "s2_file": "stage2_v2_k6_s2_v1k.pt",
+        "s1_metrics_file": "stage1_k6_s2_v1k_results.json",
+        "s2_results_file": "stage2_v2_k6_s2_v1k_results.json",
+        "label": "Goldilocks SNCM 12L (K=6 s=2 ★, 99.1M)",
+        "short": "Goldilocks SNCM 12L (K=6 ★)",
+        "color": "#059669",
+        "description": "12L d=768 6-level SNCM 4 EMA + 2 s=2 OMP (99.1M, T=130, fine_drop=0.15 + sqrt-loss): 24.56/5.94/20.12 soft+CTC on unseen N=1,000 (172.7 PPL, −24% vs EMA; R2 tied p=0.086), 77.1 ms E2E (1.43×)",
     },
     {
         "id": "showcase12l_omp_s4_k5_shared",
@@ -420,9 +447,9 @@ XSUM_VARIANT_SPECS = [
         "s2_file": "stage2_showcase12l_omp_s4_k5_shared.pt",
         "s1_metrics_file": "stage1_s4_k5_coh60_s0_results.json",
         "s2_results_file": "stage2_showcase12l_omp_s4_k5_shared_results.json",
-        "label": "SNCM OMP s=4 Shared 12L (K=5 ★, 99.5M)",
-        "short": "SNCM OMP s=4 12L (K=5 ★)",
-        "color": "#059669",
+        "label": "SNCM OMP s=4 Shared 12L (K=5, 99.5M)",
+        "short": "SNCM OMP s=4 12L (K=5)",
+        "color": "#0d9488",
         "description": "12L d=768 5-level SNCM 3 EMA + 2 s=4 OMP shared (99.5M, 4.7 ep): 22.27/4.35/17.62 greedy (4.2% rep), 68.6 ms E2E (1.62×)",
     },
     {
@@ -487,8 +514,15 @@ XSUM_VARIANT_SPECS = [
     },
 ]
 
-# Verified Pareto + Cross-Domain Headroom Law table (RESULT3.md Sections A-E, awake AC-power MPS)
+# Verified Pareto + Cross-Domain Headroom Law table (RESULT3.md Sections A-E5e)
 PHASE3_XSUM_SUMMARY_TABLE = [
+    {"group": "WMT14 Fr→En", "label": "WMT14 Fr→En EMA (K=11, newstest2014 N=3003)", "k": 11, "params": "173.3M", "s1_acc": "93.90%", "g_rouge": "BLEU 20.97 (chrF++ 47.00, CTC)", "g_rep": "0.0%", "s_rouge": "CFG=0.25: 21.33 / 47.74", "tail_rouge": "—", "ppl": "212.1 / 203.5", "ncm_ms": "4.23 ms L40S (1.00×)", "highlight": False},
+    {"group": "WMT14 Fr→En", "label": "WMT14 Fr→En SNCM s=2 (K=8 v3 ★, N=3003)", "k": 8, "params": "173.3M", "s1_acc": "96.80%", "g_rouge": "BLEU 21.82 (chrF++ 48.61, CTC)", "g_rep": "0.0%", "s_rouge": "CFG=0.25: 22.34 / 49.19", "tail_rouge": "MBR M=8: 22.86 / 49.93", "ppl": "211.8 / 194.0", "ncm_ms": "3.14 ms L40S (1.35×)", "highlight": True},
+    {"group": "WMT14 Fr→En", "label": "OOD FLORES-200 (N=2009, zero re-tuning)", "k": "8 vs 11", "params": "173.3M", "s1_acc": "OOD", "g_rouge": "25.65 vs 24.38 (+1.27 BLEU, p<1e-4)", "g_rep": "0.1%", "s_rouge": "chrF++ 51.76 vs 50.10 (+1.66)", "tail_rouge": "—", "ppl": "169.3 vs 166.8", "ncm_ms": "19.8 vs 28.2 (1.42×)", "highlight": True},
+    {"group": "WMT14 Fr→En", "label": "OOD WMT15 newstest2015 (N=1500)", "k": "8 vs 11", "params": "173.3M", "s1_acc": "OOD", "g_rouge": "23.08 vs 22.39 (+0.69 BLEU)", "g_rep": "0.1%", "s_rouge": "chrF++ 47.34 vs 46.13 (+1.21, p<1e-4)", "tail_rouge": "—", "ppl": "270.5 vs 253.1", "ncm_ms": "19.6 vs 28.3 (1.44×)", "highlight": False},
+    {"group": "WMT14 Fr→En", "label": "OOD OPUS-100 subtitles (N=2000)", "k": "8 vs 11", "params": "173.3M", "s1_acc": "OOD", "g_rouge": "18.39 vs 18.44 (−0.05 BLEU)", "g_rep": "0.1%", "s_rouge": "chrF++ 42.59 vs 42.00 (+0.60, p=0.004)", "tail_rouge": "—", "ppl": "208.4 vs 186.8", "ncm_ms": "19.6 vs 28.4 (1.45×)", "highlight": False},
+    {"group": "XSum 12L", "label": "XSum 12L EMA Baseline (K=9, unseen N=1000)", "k": 9, "params": "100.0M", "s1_acc": "90.84%", "g_rouge": "24.47 / 5.99 / 19.54 (hard+CTC)", "g_rep": "0.3%", "s_rouge": "26.08 / 6.32 / 20.91 (soft+CTC)", "tail_rouge": "—", "ppl": "205.2 / 227.0", "ncm_ms": "110.4 E2E (1.00×)", "highlight": False},
+    {"group": "XSum 12L", "label": "XSum 12L Goldilocks SNCM s=2 (K=6 ★, N=1000)", "k": 6, "params": "99.1M", "s1_acc": "96.76%", "g_rouge": "21.71 / 5.30 / 17.98 (hard+CTC)", "g_rep": "0.2%", "s_rouge": "24.56 / 5.94 / 20.12 (R2 p=0.086)", "tail_rouge": "test256: 25.12/6.65/20.84", "ppl": "138.5 / 172.7 (−24%)", "ncm_ms": "77.1 E2E (1.43×)", "highlight": True},
     {"group": "XSum", "label": "Baseline EMA (K=9, 3-seed)", "k": 9, "params": "52.0M", "s1_acc": "90.84%", "g_rouge": "11.52 / 1.60 / 9.71", "g_rep": "36.8%", "s_rouge": "13.51 / 1.28 / 10.65", "tail_rouge": "—", "ppl": "487 / 1251", "ncm_ms": "12.2 (1.00×)", "highlight": False},
     {"group": "XSum", "label": "Tapered-V EMA (root-sparing, B3)", "k": 9, "params": "~52M", "s1_acc": "91.33%", "g_rouge": "12.08 / 1.50 / 10.20", "g_rep": "36.3%", "s_rouge": "13.88 / 1.41 / 10.98", "tail_rouge": "—", "ppl": "—", "ncm_ms": "—", "highlight": False},
     {"group": "XSum", "label": "Hybrid Signed s=1 (K=9, 3-seed)", "k": 9, "params": "52.0M", "s1_acc": "92.98%", "g_rouge": "13.85 / 1.42 / 11.28", "g_rep": "22.3%", "s_rouge": "14.04 / 1.12 / 11.00", "tail_rouge": "—", "ppl": "863 / 1910", "ncm_ms": "12.0 (1.02×)", "highlight": False},
@@ -498,6 +532,8 @@ PHASE3_XSUM_SUMMARY_TABLE = [
     {"group": "XSum", "label": "Cholesky-OMP s=4 Shared (K=5, 47.8M)", "k": 5, "params": "47.8M", "s1_acc": "95.33%", "g_rouge": "16.49 / 1.66 / 13.55", "g_rep": "13.3%", "s_rouge": "15.65 / 0.84 / 12.27", "tail_rouge": "17.01 / 1.18 / 13.13", "ppl": "560 / 1028*", "ncm_ms": "7.2 (1.71×)", "highlight": False},
     {"group": "XSum", "label": "Cholesky-OMP s=8 Shared (K=5 Frontier)", "k": 5, "params": "48.2M", "s1_acc": "95.70%", "g_rouge": "17.15 / 1.64 / 14.15", "g_rep": "16.4%", "s_rouge": "16.05 / 0.85 / 12.56", "tail_rouge": "17.43 / 1.07 / 13.82", "ppl": "620 / 997*", "ncm_ms": "—", "highlight": True},
     {"group": "XSum", "label": "Cholesky-OMP s=4 Shared (K=4, 2.09×)", "k": 4, "params": "46.3M", "s1_acc": "95.33%", "g_rouge": "16.85 / 1.37 / 13.60", "g_rep": "11.4%", "s_rouge": "15.21 / 0.68 / 11.45", "tail_rouge": "16.07 / 1.04 / 12.38", "ppl": "771 / 1339*", "ncm_ms": "5.8 (2.09×)", "highlight": False},
+    {"group": "CNN/DM", "label": "CNN/DM 12L EMA Control (K=9, L=64, unseen N=1000)", "k": 9, "params": "100.0M", "s1_acc": "96.37%", "g_rouge": "15.28 / 1.98 / 11.21 (hard+CTC)", "g_rep": "0.8%", "s_rouge": "17.24 / 2.31 / 12.91 (soft+CTC)", "tail_rouge": "CFG=0.25: 17.48/2.43/13.01", "ppl": "124.9 / 124.7", "ncm_ms": "65.8 E2E (1.00×)", "highlight": False},
+    {"group": "CNN/DM", "label": "CNN/DM 12L SNCM s=2 (K=6, L=64, zero-tuning)", "k": 6, "params": "99.1M", "s1_acc": "98.21%", "g_rouge": "14.93 / 1.80 / 10.98 (tied p=0.15)", "g_rep": "0.8%", "s_rouge": "16.35 / 1.96 / 12.41 (soft+CTC)", "tail_rouge": "CFG=0.25: 16.62/2.03/12.45", "ppl": "166.4 / 166.2", "ncm_ms": "47.7 E2E (1.38×)", "highlight": True},
     {"group": "CNN/DM", "label": "CNN/DM Baseline EMA (K=9, L=64)", "k": 9, "params": "52.0M", "s1_acc": "92.41%", "g_rouge": "8.80 / 0.51 / 6.95", "g_rep": "39.8%", "s_rouge": "12.11 / 0.48 / 8.58", "tail_rouge": "—", "ppl": "269 / 1131", "ncm_ms": "—", "highlight": False},
     {"group": "CNN/DM", "label": "CNN/DM OMP s=2 Coupled (K=6, 3+3)", "k": 6, "params": "51.5M", "s1_acc": "96.30%", "g_rouge": "15.21 / 0.79 / 11.01", "g_rep": "14.6%", "s_rouge": "14.78 / 0.50 / 10.00", "tail_rouge": "15.13 / 0.53 / 10.25", "ppl": "413 / 1017*", "ncm_ms": "—", "highlight": False},
     {"group": "CNN/DM", "label": "CNN/DM OMP s=4 Coupled (K=5, 3+2 ★)", "k": 5, "params": "54.2M", "s1_acc": "97.05%", "g_rouge": "13.35 / 0.83 / 10.51", "g_rep": "13.7%", "s_rouge": "15.52 / 0.45 / 10.45", "tail_rouge": "15.96 / 0.80 / 11.13", "ppl": "348 / 665*", "ncm_ms": "—", "highlight": True},
@@ -1177,6 +1213,7 @@ class XSumRuntime:
         self.xsum_dir = xsum_dir
         self.track_a_dir = track_a_dir if track_a_dir is not None else (xsum_dir.parent / "track_a_omp_s2")
         self.showcase_12l_dir = showcase_12l_dir if showcase_12l_dir is not None else (xsum_dir.parent / "showcase_12l")
+        self.showcase_12l_v2_goldilocks_dir = xsum_dir.parent / "showcase_12l_v2_goldilocks"
         self.official_dir = official_dir if official_dir is not None else (xsum_dir.parent / "xsum")
         self.available = False
         self.device_name = "cpu"
@@ -1224,6 +1261,8 @@ class XSumRuntime:
                 return self.track_a_dir
             if src == "showcase_12l":
                 return self.showcase_12l_dir
+            if src == "showcase_12l_v2_goldilocks":
+                return self.showcase_12l_v2_goldilocks_dir
             return self.xsum_dir
 
         def _s1_dir_for(spec: dict[str, Any]) -> Path:
@@ -1234,7 +1273,8 @@ class XSumRuntime:
 
         available_specs = [
             spec for spec in XSUM_VARIANT_SPECS
-            if (_s1_dir_for(spec) / spec["s1_file"]).exists()
+            if (not spec.get("is_v2", False) or _XSUM_V2_DEPS_OK)
+            and (_s1_dir_for(spec) / spec["s1_file"]).exists()
             and (_s2_dir_for(spec) / spec["s2_file"]).exists()
         ]
         if not available_specs:
@@ -1254,12 +1294,39 @@ class XSumRuntime:
             s1_dir = _s1_dir_for(spec)
             s2_dir = _s2_dir_for(spec)
             s1_key = str(s1_dir / spec["s1_file"])
+            is_v2 = bool(spec.get("is_v2", False))
             if s1_key not in s1_cache:
-                s1_cache[s1_key], _ = load_xsum_s1(s1_key, self.device)
+                if is_v2:
+                    ck1 = torch.load(s1_key, map_location="cpu", weights_only=False)
+                    s1_m, _, _, _ = build_xsum_v2_s1(
+                        str(ck1.get("variant", "k6_s2_v1k")),
+                        coherence_thresh=float(ck1.get("coherence_thresh", 0.60)),
+                    )
+                    s1_m.load_state_dict(ck1["state_dict"])
+                    s1_m = s1_m.to(self.device).eval()
+                    for p in s1_m.parameters():
+                        p.requires_grad_(False)
+                    s1_cache[s1_key] = s1_m
+                else:
+                    s1_cache[s1_key], _ = load_xsum_s1(s1_key, self.device)
             s1 = s1_cache[s1_key]
             s2_ckpt = torch.load(s2_dir / spec["s2_file"], map_location="cpu", weights_only=False)
             is_track_a = bool(spec.get("is_track_a", spec.get("source") == "track_a"))
-            if is_track_a:
+            if is_v2:
+                gen = XSumV2Generator(
+                    vqvae_embed_dim=s1.embed_dim,
+                    levels=s2_ckpt["levels"],
+                    level_kinds=s2_ckpt["level_kinds"],
+                    codebook_vs=s2_ckpt["codebook_vs"],
+                    sparsity=int(s2_ckpt.get("sparsity", 2)),
+                    head_mode=str(s2_ckpt.get("head_mode", "shared_coupled")),
+                    prefix_len=int(s2_ckpt.get("prefix_len", XSUM_PREFIX_LEN)),
+                    n_embd=int(s2_ckpt.get("n_embd", 768)),
+                    n_layer=int(s2_ckpt.get("n_layer", 12)),
+                    n_head=int(s2_ckpt.get("n_head", 12)),
+                    dropout=0.0,
+                )
+            elif is_track_a:
                 gen = MultiAtomXSumGenerator(
                     vqvae_embed_dim=s1.embed_dim,
                     levels=s2_ckpt["levels"],
@@ -1292,13 +1359,14 @@ class XSumRuntime:
             self.variants[vid] = {
                 "spec": spec,
                 "is_track_a": is_track_a,
+                "is_v2": is_v2,
                 "s1": s1,
                 "s2": gen,
                 "levels": list(s2_ckpt["levels"]),
                 "level_kinds": list(s2_ckpt["level_kinds"]),
                 "sparsity": int(s2_ckpt.get("sparsity", 1)),
-                "coherence_thresh": float(s2_ckpt.get("coherence_thresh", 1.0)),
-                "clamp_nonneg": bool(s2_ckpt.get("clamp_nonneg", False)),
+                "coherence_thresh": float(s2_ckpt.get("coherence_thresh", 0.60 if is_v2 else 1.0)),
+                "clamp_nonneg": bool(s2_ckpt.get("clamp_nonneg", is_v2)),
                 "dicts_norm": get_track_a_dicts(s1.vq) if is_track_a else None,
             }
 
@@ -1652,10 +1720,17 @@ class XSumRuntime:
         mask = torch.zeros(1, 1, P + lv, P + lv, dtype=h.dtype, device=h.device)
         mask[:, :, :P, P:] = float("-inf")
         if pad_mask is not None:
-            mask = mask + gen._prefix_pad_bias(pad_mask, P + lv, mask.dtype, h.device)
+            if hasattr(gen, "_prefix_pad_bias"):
+                mask = mask + gen._prefix_pad_bias(pad_mask, P + lv, mask.dtype, h.device)
+            elif hasattr(gen, "_build_mask"):
+                mask = gen._build_mask(mask, pad_mask, P + lv)
 
-        cos = getattr(gen, f"rope_cos_gen_{level_idx}")
-        sin = getattr(gen, f"rope_sin_gen_{level_idx}")
+        cos = getattr(gen, f"rope_cos_gen_{level_idx}", None)
+        if cos is None:
+            cos = getattr(gen, f"rope_cos_lvl_{level_idx}")
+        sin = getattr(gen, f"rope_sin_gen_{level_idx}", None)
+        if sin is None:
+            sin = getattr(gen, f"rope_sin_lvl_{level_idx}")
 
         layer_energies: list[float] = []
         attn_accum: torch.Tensor | None = None
@@ -1816,6 +1891,69 @@ class XSumRuntime:
         return stage_ids
 
     @torch.no_grad()
+    def _generate_v2_stages(
+        self,
+        entry: dict[str, Any],
+        prefix_ctx: torch.Tensor,
+        pad_mask: torch.Tensor,
+        temperature: float,
+        top_p: float,
+        seed: int,
+        tail_temperature: float | None = None,
+    ) -> list[torch.Tensor]:
+        """Soft-expectation coarse-to-fine decode + CTC collapse for 12L Goldilocks SNCM v2."""
+        gen = entry["s2"]
+        s1 = entry["s1"]
+        B = prefix_ctx.shape[0]
+        h_prefix = gen.encode_prefix(prefix_ctx)
+        z_hat = torch.zeros(B, XSUM_SUMMARY_LEN, s1.embed_dim, device=self.device)
+        cur_in = gen.l0_query.expand(B, -1, -1)
+        stage_ids: list[torch.Tensor] = []
+        use_amp = self.device.type in ("mps", "cuda")
+        # Verified Goldilocks operating point: soft Te=0.70 / To=0.50 in default Greedy mode;
+        # scale smoothly if user selects a custom temperature.
+        soft_te = 0.70 if temperature <= 0.0 else max(0.35, min(float(temperature), 1.0))
+        soft_to = 0.50 if tail_temperature is None or tail_temperature <= 0.0 else max(0.25, min(float(tail_temperature), 0.9))
+        coh = float(entry.get("coherence_thresh", 0.60))
+
+        for li in range(len(gen.levels)):
+            with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=use_amp):
+                h_out = gen.forward_single_level_hidden(h_prefix, cur_in, li, prefix_pad_mask=pad_mask)
+            h_out_f = h_out.float()
+            if gen.level_kinds[li] == "omp":
+                res, is_emb = xsum_v2_sample_omp(
+                    gen.level_heads[li],
+                    h_out_f,
+                    None,
+                    entry["dicts_norm"][li],
+                    soft_omp=True,
+                    soft_temp=soft_to,
+                    coherence_thresh=coh,
+                    cfg_scale=0.0,
+                )
+                z_hat, next_in = (
+                    xsum_v2_vq_step_from_emb(s1.vq, z_hat, li, res)
+                    if is_emb
+                    else xsum_vq_step_z_hat(s1.vq, z_hat, li, res)
+                )
+            else:
+                logits = gen.level_heads[li](h_out_f).float()
+                probs = (logits / soft_te).softmax(dim=-1)
+                q_blc = probs @ s1.vq.units[li].embedding.weight.float()
+                z_hat, next_in = xsum_v2_vq_step_from_emb(s1.vq, z_hat, li, q_blc)
+
+            dec_logits = s1.decoder(z_hat)
+            raw_ids = dec_logits.argmax(dim=-1).cpu()
+            if li == len(gen.levels) - 1:
+                collapsed = _collapse_adjacent_tokens(raw_ids[0], eos_id=XSUM_EOS_ID, pad_id=XSUM_PAD_ID)
+                stage_ids.append(torch.tensor([collapsed], dtype=torch.long))
+            else:
+                stage_ids.append(raw_ids)
+            if next_in is not None:
+                cur_in = next_in
+        return stage_ids
+
+    @torch.no_grad()
     def summarize(
         self,
         article: str,
@@ -1842,7 +1980,17 @@ class XSumRuntime:
             for spec in self.active_specs:
                 entry = self.variants[spec["id"]]
                 tv0 = time.perf_counter()
-                if entry["is_track_a"]:
+                if entry.get("is_v2", False):
+                    stage_tensors = self._generate_v2_stages(
+                        entry,
+                        prefix_ctx,
+                        pad_mask,
+                        temperature,
+                        top_p,
+                        int(seed),
+                        tail_temperature=tail_temperature,
+                    )
+                elif entry["is_track_a"]:
                     stage_tensors = self._generate_track_a_stages(
                         entry,
                         prefix_ctx,

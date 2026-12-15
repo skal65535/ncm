@@ -591,6 +591,7 @@ def run_forensic_audit(
 def main():
     p = argparse.ArgumentParser(description="Stage 3: XSum 100M 12L control-group eval & forensic audit")
     p.add_argument("--variant", default="k6_s2_v1k")
+    p.add_argument("--hub-prefix", default=HUB_PREFIX)
     p.add_argument("--split", choices=("val", "test_fresh", "test_full", "test256", "cnndm_zero_shot"), default="test_fresh")
     p.add_argument("--n-eval", type=int, default=1000, help="Number of articles to evaluate (0 = entire split)")
     p.add_argument("--seed", type=int, default=42)
@@ -608,8 +609,9 @@ def main():
     device = pick_device()
     print(f"[stage3] device={device} variant={args.variant} split={args.split} n_eval={args.n_eval}", flush=True)
 
-    s1_rel = f"{HUB_PREFIX}/stage1_{args.variant}.pt"
-    s2_rel = f"{HUB_PREFIX}/stage2_v2_{args.variant}.pt"
+    hub_prefix = args.hub_prefix
+    s1_rel = f"{hub_prefix}/stage1_{args.variant}.pt"
+    s2_rel = f"{hub_prefix}/stage2_v2_{args.variant}.pt"
     s1_path = ROOT / "artifacts" / s1_rel
     s2_path = ROOT / "artifacts" / s2_rel
     if args.fetch_hub or not s1_path.exists() or not s2_path.exists():
@@ -727,7 +729,7 @@ def main():
         for k, v in lat.items():
             print(f"  [{k}] {v}", flush=True)
 
-    out_path = Path(args.out_json) if args.out_json else (ROOT / "artifacts" / HUB_PREFIX / f"stage3_{args.variant}_{args.split}_n{split_meta['n_eval']}.json")
+    out_path = Path(args.out_json) if args.out_json else (ROOT / "artifacts" / hub_prefix / f"stage3_{args.variant}_{args.split}_n{split_meta['n_eval']}.json")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with open(out_path, "w") as f:
         json.dump(report, f, indent=2)

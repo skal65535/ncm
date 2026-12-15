@@ -18,7 +18,7 @@ const appState = {
     mode: "e2e",
     officialData: null,
     variants: [],
-    challengerId: "showcase12l_omp_s4_k5_shared",
+    challengerId: "showcase12l_v2_goldilocks_k6_s2",
     step: 0,
     maxSteps: 9,
     playing: false,
@@ -660,6 +660,7 @@ function updateRaceWidget(variants, article, reference) {
 
   if (!challengers.some((c) => c.id === r.challengerId)) {
     const preferred =
+      challengers.find((c) => c.id === "showcase12l_v2_goldilocks_k6_s2") ||
       challengers.find((c) => c.id === "showcase12l_omp_s4_k5_shared") ||
       challengers.find((c) => c.id === "s4_k5_coupled_s0") ||
       challengers[0];

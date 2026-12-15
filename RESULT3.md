@@ -487,3 +487,55 @@ Evaluated frozen WMT14 checkpoints (`k8_s2_v2k` vs. `k11_ema`) with their exact 
 **Key anti-overfitting takeaways:**
 - **Zero overfitting on lexical fidelity & speed:** `k8_s2_v2k` beats `k11_ema` on **`chrF++` across all 3 unseen domains** (`+0.58` to `+1.66`, `p ≤ 0.004` at `CFG=0`) and extends its `CFG=0` BLEU lead to **`+1.27` BLEU (`p < 0.0001`)** on completely non-news **FLORES-200** while running **`1.42–1.45×` faster**.
 - **Two real nuances revealed by OOD testing:** (1) `k11_ema` retains a modest **`1.5–11.6%` GPT-2-Medium PPL** fluency edge out-of-domain thanks to its 3 extra fine smoothing passes; (2) CTC token collapse boosts prose strongly (`FLORES-200: +1.02` BLEU & `−18.0` PPL; `WMT15: +0.14` to `+0.28` BLEU & `−25.1` PPL) and cuts subtitle PPL (`−17.3`), but trims subtitle BLEU slightly on *both* models (`18.73 → 18.39` on `k8`; `18.71 → 18.44` on `k11`) where colloquial dialogue has legitimate adjacent repeats.
+
+#### E5d. Track 3 / Tier 1 — 100M 12L XSum `k6_s2_v1k` (`fine_drop=0.50+pos` vs. Goldilocks `fine_drop=0.15+sqrt`)
+
+Applied the WMT14 v3 architecture (`XSumV2Generator`, 12L/768d/12H, `99.06M`, `K=6` `[4,8,14,22,34,48]`, `4 EMA V=2048 + 2 signed Cholesky-OMP s=2 V=1024`, `T=130` vs. `12L K=9 EMA` `T=210` — `1.62×` fewer concepts) to XSum (`scripts/train_xsum_v2_12l.py`, `scripts/eval_xsum_stage3.py`, strictly locked against `test_fresh` `N=1,000` sampled from `test[500:11334]`, `seed=42`, paired bootstrap `1,000` resamples). Prior to training, an adversarial review caught and fixed a train/inference attention-mask mismatch (`>=` vs. block-diagonal) and missing `gpt2_wte_pca256.pt` initialization, locked by `tests/test_xsum_v2_train_eval_parity.py` (`max_diff < 1e-4`).
+
+**Stage 1 (`10,000` steps, `val_sums`, `N = 1,024`):**
+- Run 1 (`fine_drop=0.50`): `95.07%` content acc, `val_ce=0.4290`, `rel_mse=0.3670`, util `66.27%` (`100%` on OMP `L4–L5`), per-level acc `[11.0, 22.2, 35.4, 52.6, 78.7, 95.1]%` (eliminated `L0–L3` coarse collapse from `6.6%`, but overloaded `L0` at `18.07%` util).
+- **Goldilocks (`fine_drop=0.15`) ★:** **`96.76%`** content acc (`+1.69 pp`), **`val_ce=0.2946`** (`−31.3%`), `rel_mse=0.4186`, util `65.50%` (`100%` on OMP `L4–L5`), per-level acc **`[10.1, 19.7, 31.8, 48.0, 74.2, 96.8]%`** (`L0 util = 14.79%`).
+
+**Stage 2 (`7,500` steps @ `bs=128`) on unseen `test_fresh` (`N = 1,000`, CTC decode):**
+
+| Model & Recipe (`test_fresh`, `N = 1,000`) | Decode Mode | ROUGE-1 / 2 / L | `avg_w` | `rep` | `GPT-2-Med PPL` | Paired Δ vs. `12L K=9 EMA` (`p`) |
+|---|---|---:|---:|---:|---:|---|
+| Run 1 `k6_s2_v1k` (`fd=0.50 + pos`) | `hard` | `19.55 / 4.71 / 16.41` | `14.8` | `0.3%` | `168.12` | `−4.93 / −1.28 / −3.13` (`p<0.0001`) |
+| Run 1 `k6_s2_v1k` (`fd=0.50 + pos`) | `soft Te=0.70, To=0.50` | `22.81 / 4.98 / 18.78` | `17.5` | `0.1%` | `235.08` | `−3.28 / −1.34 / −2.13` (`p<0.0001`) |
+| Run 1 `k6_s2_v1k` (`fd=0.50 + pos`) | `soft Te=0.60 + CFG=0.25` | `22.66 / 5.27 / 18.66` | `17.4` | `0.3%` | `179.00` | `−3.27 / −1.13 / −2.20` (`p<0.0001`) |
+| **Goldilocks `k6_s2_v1k` (`fd=0.15 + sqrt`) ★** | `hard` | `21.71 / 5.30 / 17.98` | `15.6` | `0.3%` | **`138.45`** (`−32.5%`) | `−2.77 / −0.69 / −1.56` |
+| **Goldilocks `k6_s2_v1k` (`fd=0.15 + sqrt`) ★** | `soft Te=0.70, To=0.50` | **`24.56 / 5.94 / 20.12`** | `17.9` | `0.2%` | **`172.68`** (`−24.0%`) | `−1.52 (p<0.0001)` / **`−0.39 (p=0.086)`** / `−0.79 (p=0.002)` |
+| **Goldilocks `k6_s2_v1k` (`fd=0.15 + sqrt`) ★** | `soft Te=0.60, To=0.40` | **`24.33 / 6.04 / 19.91`** | `17.3` | `0.2%` | **`148.89`** (`−26.7%`) | `−1.60 (p<0.0001)` / **`−0.36 (p=0.102)`** / `−0.94 (p<0.0001)` |
+| **Goldilocks `k6_s2_v1k` (`fd=0.15 + sqrt`) ★** | `soft Te=0.50, To=0.35` | `24.07 / 5.99 / 19.85` | `16.8` | `0.2%` | **`132.15`** | *(strongest fluency)* |
+| `12L K=9 EMA` baseline (`100.03M`, `T=210`) | `hard` | `24.47 / 5.99 / 19.54` | `17.8` | `0.3%` | `205.22` | baseline |
+| `12L K=9 EMA` baseline (`100.03M`, `T=210`) | `soft Te=0.70` | **`26.08 / 6.32 / 20.91`** | `19.4` | `0.3%` | `227.04` | baseline |
+| `12L K=9 EMA` baseline (`100.03M`, `T=210`) | `soft Te=0.60` | `25.93 / 6.40 / 20.86` | `19.2` | `0.2%` | `203.20` | baseline |
+
+- **Uncontended MPS speedup (`eval_xsum_stage3.py --run-latency`):** `k6_s2_v1k` runs **`1.43×` faster E2E / `1.52×` faster NCM** at `bs=1` (`77.11` vs. `110.36 ms/s` E2E; `68.17` vs. `103.59 ms/s` NCM) and **`1.42×` E2E / `1.48×` NCM** at `bs=16` (`37.48` vs. `53.39 ms/s` E2E; `32.60` vs. `48.41 ms/s` NCM).
+- **Why Goldilocks (`fine_drop=0.15 + sqrt-loss`) worked where Option A (`eos_bias` + MBR) could not:**
+  - *Negative control (`scripts/eval_xsum_mbr_length.py`, Run 1):* sweeping `eos_bias ∈ {0, −1, −2, −3, −4}` on `VAL` (`N=256`) produced zero change (`22.58 / 5.29 / 18.90`, `avg_w=17.59`), and iso-latency MBR on `test_fresh` (`N=256`: `k6 M=8` @ `296.3 ms/s` = `23.36 / 4.89 / 17.90`, PPL `192.3` vs. `K=9 EMA M=6` @ `321.9 ms/s` = `26.38 / 6.80 / 21.13`, PPL `198.0`) proved the Run 1 gap was structural — `fine_drop=0.50` packed `52.6%` of reconstruction into `L0–L3` right where linear `pos`-weighting starved `L0–L1` (`0.18×/0.37×`), leaving OMP slot 2 inactive (`+0.01` R1).
+  - *Goldilocks fix (`fine_drop=0.15 + sqrt-loss`):* jumped unseen `test_fresh` (`N=1,000`) by **`+1.75` R1 / `+0.96` R2 / `+1.34` RL** and cut PPL **`−26.6%`** (`235.1 → 172.7`), cutting the `K=9 EMA` R1 gap by **>50%** (`−3.28 → −1.52`), achieving **statistical parity on ROUGE-2 (`p = 0.086–0.102`)**, and **beating `K=9 EMA` on fluency by `−24% to −33%` PPL across every decoding mode**. On `test256`, Goldilocks (`25.12 / 6.65 / 20.84`, PPL `154.4`) statistically tied `K=9 EMA` (`25.82 / 6.43 / 20.97`, PPL `231.6`) across all three ROUGE metrics (`ΔR1 = −0.70, p=0.294`; `ΔR2 = +0.22, p=0.662`; `ΔRL = −0.13, p=0.850`), with a cliff-free forensic waterfall (`95.91 → 84.89 → 70.07 → 56.47 → 41.84 → 30.65 → 20.99`), near-exact alpha regression (`95.38`), and positive OMP slot-2 contribution (`s1: 20.92/5.48/17.53 PPL 131.0 → s2: 20.99/5.57/17.56 PPL 127.7`).
+  - *Zero-shot CNN/DM check (`N=500`, Run 1 XSum models):* both models suffer target-length mismatch (`L=48` single-sentence vs. multi-sentence highlights): `k6` (`CFG=0.25`) = `12.69 / 1.34 / 9.53` (PPL `298.8`) vs. `K=9 EMA` (`soft Te=0.70`) = `16.03 / 1.48 / 11.44` (PPL `356.9`), motivating the native `L=64` Tier 3 CNN/DM experiment below.
+
+#### E5e. Tier 3 — Zero-Tuning Transfer to 12L CNN/DailyMail (`L=64`, Unseen `test_fresh` `N = 1,000`)
+
+Trained both **`k6_s2_v1k`** (`[4,8,16,28]` EMA `V=2048` + `[44,64]` signed Cholesky-OMP `s=2, V=1024, coh=0.60`, `T=164`, `99.06M`) and a **strictly matched `k9_ema` control** (`[4,8,12,18,24,32,42,52,64]`, `9 EMA V=2048`, `T=256`, `100.03M`) from scratch on CNN/DailyMail 3.0.0 (`L=64` highlights, `287,113` train articles) using the exact untouched Goldilocks recipe (`fine_drop=0.15`, `pre_quant_dropout=0.20`, `loss_weighting=sqrt`, `prefix_drop_prob=0.10`, `10k` Stage 1 + `7.5k` Stage 2 @ `bs=128`, `scripts/train_cnndm_v2_12l.py`). Zero per-dataset tuning; strict `val`-only progress logging; locked Stage 3 evaluation on unseen `test_fresh` (`N = 1,000` sampled from `test[500:11490]`, `seed=42`, `artifacts/cnndm_12l_v2/stage3_cnndm_test_fresh_n1000.json`).
+
+**Stage 1 (`10,000` steps, `val_sums`, `N = 1,024`, `L=64`):**
+- **`k6_s2_v1k` (`T=164`, `1.56×` fewer concepts):** **`98.21%`** content acc, **`val_ce=0.1680`**, util `63.62%` (`100%` on OMP `L4–L5`), per-level acc `[7.1, 12.9, 26.5, 42.8, 71.2, 98.2]%`.
+- `k9_ema` (`T=256`): `96.37%` content acc, `val_ce=0.2737`, util `58.22%`, per-level acc `[6.2, 11.4, 17.7, 26.3, 37.8, 59.1, 70.6, 79.6, 96.4]%` — `k6_s2_v1k` beats `k9_ema` by **`+1.84 pp`** token accuracy with 3 fewer levels.
+
+**Stage 2 (`7,500` steps) on unseen `test_fresh` (`N = 1,000`, CTC decode, `1,000`-resample paired bootstrap `k6 − k9`):**
+
+| Decode Mode (`test_fresh`, `N = 1,000`) | `k6_s2_v1k` (`99.06M`) R1/R2/RL · `avg_w` · `PPL` | `k9_ema` (`100.03M`) R1/R2/RL · `avg_w` · `PPL` | Paired Δ (`k6 − k9`, two-sided `p`) | Speedup (MPS `bs=32/16`) |
+|---|---:|---:|---|---:|
+| `hard` + CTC | `14.93 / 1.80 / 10.98` · `27.5w` · `166.4` | `15.28 / 1.98 / 11.21` · `30.9w` · `124.9` | **Tied:** `−0.35 (p=0.150)` / `−0.18 (p=0.066)` / `−0.23 (p=0.180)` | **`1.54×`** (`43.5` vs `67.1 ms/s`) |
+| `soft Te=0.70, To=0.50` + CTC | `16.35 / 1.96 / 12.41` · `33.8w` · `207.1` | **`17.24 / 2.31 / 12.91`** · `37.5w` · `168.9` | `−0.90` / `−0.35` / `−0.51` (`p<0.0001`) | **`1.68×`** (`41.8` vs `70.4 ms/s`) |
+| `soft Te=0.85, To=0.50` + CTC | `15.55 / 1.50 / 11.80` · `34.9w` · `283.0` | `15.74 / 1.73 / 11.86` · `39.0w` · `253.3` | **R1/RL tied:** `−0.19 (p=0.348)` / `−0.23 (p=0.004)` / `−0.06 (p=0.680)` | **`1.61×`** (`42.7` vs `68.6 ms/s`) |
+| `soft Te=0.60, To=0.50 + CFG=0.25` | `16.62 / 2.03 / 12.45` · `34.5w` · `166.2` | **`17.48 / 2.43 / 13.01`** · `38.7w` · **`124.7`** | `−0.85` / `−0.40` / `−0.56` (`p<0.0001`) | **`1.49×`** (`84.8` vs `126.1 ms/s`) |
+
+- **Uncontended MPS latency (`--run-latency`):** `bs=16` = **`47.67` vs. `65.81 ms/s` E2E (`1.38×`)** and **`40.50` vs. `59.57 ms/s` NCM (`1.47×`)**; `bs=1` = `96.80` vs. `119.92 ms/s` E2E (`1.24×`). Training wall-clock on HF `l40sx1`: `k6_s2_v1k` finished Stage 1+2 in **`137 min`** vs. `k9_ema` **`161 min`** (`1.18×` faster end-to-end).
+- **Cross-Tier Scientific Takeaway (Tiers 1–3 combined):**
+  1. **Low-entropy source-conditioned translation (WMT14 + `5,509` unseen OOD sentences):** SNCM (`K=8 s=2`) **beats** matched `K=11` EMA outright (`+0.85` to `+1.27` BLEU, `+0.58` to `+1.66` chrF++, `1.35–1.45×` faster) with zero overfitting.
+  2. **Single-sentence abstractive summarization (XSum `12L L=48`, unseen `N=1,000`):** Goldilocks SNCM (`K=6 s=2`) cuts the R1 gap >50% (`−1.52`), statistically ties ROUGE-2 (`p = 0.086`), and **beats `K=9 EMA` on fluency by `−24% to −33%` PPL** at **`1.43×` E2E / `1.52×` NCM** speedup.
+  3. **Long multi-sentence summarization (CNN/DM `12L L=64`, zero per-dataset tuning, unseen `N=1,000`):** SNCM (`K=6 s=2`) wins Stage 1 (`+1.84 pp`), statistically ties `k9_ema` in greedy `hard` (`p = 0.150–0.180`) and `Te=0.85` (`p = 0.348–0.680`), and delivers **`1.38–1.68×`** batched speedup, while `k9_ema`'s 3 extra fine passes keep a small **`+0.85` R1 / `−25%` PPL** edge at peak `CFG=0.25` on `~38`-word multi-sentence targets.

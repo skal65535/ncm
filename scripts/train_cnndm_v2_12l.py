@@ -7,8 +7,8 @@ with ZERO per-dataset hyperparameter tuning and STRICT train/val/test hygiene:
   - Matched `k9_ema` control: [4, 8, 12, 18, 24, 32, 42, 52, 64] (9 EMA, V=2048, T=256)
   - Untouched `k6_s2_v1k` SNCM: [4, 8, 16, 28] EMA (V=2048) + [44, 64] OMP (s=2, V=1024, coh=0.60, T=164 -> 1.56x fewer concepts)
 
-BOTH variants receive the EXACT same Stage 1 & Stage 2 upgrades (fine_drop=0.5, pre_quant_dropout=0.20,
-loss_weighting=pos, prefix_drop_prob=0.10, 12L/768d/12H, 7,500 steps @ bs=128) so the comparison
+BOTH variants receive the EXACT same Stage 1 & Stage 2 upgrades (fine_drop=0.15, pre_quant_dropout=0.20,
+loss_weighting=sqrt, prefix_drop_prob=0.10, 12L/768d/12H, 7,500 steps @ bs=128) so the comparison
 isolates sparse multi-atom depth reduction cleanly.
 
 Strict anti-overfitting protocol:
@@ -568,7 +568,86 @@ def run_stage2(args):
             gen.train()
 
 
+@torch.inference_mode()
+def benchmark_cnndm_latency(
+    models: dict[str, tuple],
+    gpt2,
+    docs: torch.Tensor,
+    device: torch.device,
+    n_warmup: int = 3,
+    n_iters: int = 12,
+) -> dict:
+    """Uncontended bs=1 & bs=16 latency benchmark (E2E + NCM-only) for CNN/DM k6 vs k9."""
+    use_amp = device.type in ("cuda", "mps")
+    results = {}
+
+    def _run_var(var: str, d_batch: torch.Tensor, p_ctx, p_mask, include_gpt2: bool):
+        s1, gen, dicts_norm, coh = models[var]
+        bs = d_batch.shape[0]
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+            pc, pm = encode_prefix_with_gpt2(gpt2, d_batch, device) if include_gpt2 else (p_ctx, p_mask)
+            hp = gen.encode_prefix(pc)
+        z_hat = torch.zeros(bs, CNNDM_SUMMARY_LEN, s1.embed_dim, device=device)
+        cur_in = gen.l0_query.expand(bs, -1, -1)
+        for li in range(len(gen.levels)):
+            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+                h_out = gen.forward_single_level_hidden(hp, cur_in, li, prefix_pad_mask=pm)
+            h_out = h_out.float()
+            if gen.level_kinds[li] == "omp":
+                res, is_emb = _sample_omp_v2(
+                    gen.level_heads[li], h_out, None, dicts_norm[li],
+                    soft_omp=True, soft_temp=0.50, coherence_thresh=coh, cfg_scale=0.0,
+                )
+                z_hat, next_in = _vq_step_from_emb(s1.vq, z_hat, li, res) if is_emb else vq_step_z_hat(s1.vq, z_hat, li, res)
+            else:
+                logits = gen.level_heads[li](h_out).float()
+                probs = (logits / 0.70).softmax(dim=-1)
+                emb_w = s1.vq.units[li].embedding.weight.float() if hasattr(s1.vq, "units") else s1.vq.embeddings[li].weight.float()
+                q_BLC = probs @ emb_w
+                L = s1.vq.levels[-1]
+                quantized = (
+                    (s1.vq._upsample(q_BLC, L) if hasattr(s1.vq, "units") else s1.vq._up_to_full(q_BLC, li, L))
+                    if li != len(s1.vq.levels) - 1
+                    else q_BLC
+                )
+                quantized = s1.vq._apply_quant_resi(quantized, li)
+                z_hat = z_hat + quantized
+                next_in = s1.vq._downsample(z_hat, s1.vq.levels[li + 1]) if li < len(s1.vq.levels) - 1 else None
+            if next_in is not None:
+                cur_in = next_in
+        _ = s1.decoder(z_hat).argmax(dim=-1)
+
+    for bs in (1, 16):
+        d_b = docs[:bs].long().to(device)
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+            p_ctx, p_mask = encode_prefix_with_gpt2(gpt2, d_b, device)
+
+        def _time_fn(fn):
+            for _ in range(n_warmup):
+                fn()
+            sync_device(device)
+            t0 = time.perf_counter()
+            for _ in range(n_iters):
+                fn()
+            sync_device(device)
+            return round((time.perf_counter() - t0) * 1000.0 / (n_iters * bs), 2)
+
+        row = {}
+        for var in ("k6_s2_v1k", "k9_ema"):
+            if var not in models:
+                continue
+            row[f"{var}_e2e_ms"] = _time_fn(lambda v=var: _run_var(v, d_b, p_ctx, p_mask, True))
+            row[f"{var}_ncm_ms"] = _time_fn(lambda v=var: _run_var(v, d_b, p_ctx, p_mask, False))
+        if "k6_s2_v1k_e2e_ms" in row and "k9_ema_e2e_ms" in row:
+            row["e2e_speedup"] = round(row["k9_ema_e2e_ms"] / max(row["k6_s2_v1k_e2e_ms"], 1e-6), 2)
+            row["ncm_speedup"] = round(row["k9_ema_ncm_ms"] / max(row["k6_s2_v1k_ncm_ms"], 1e-6), 2)
+        results[f"bs{bs}"] = row
+    return results
+
+
 def run_stage3(args):
+    import gc
+
     device = pick_device()
     data = torch.load(ensure_cnndm_data(args.data_repo), map_location="cpu", weights_only=True)
     pool_docs, pool_sums = (data["val_docs"], data["val_sums"]) if args.split == "val" else (data["test_docs"][500:], data["test_sums"][500:])
@@ -577,19 +656,40 @@ def run_stage3(args):
     idx = np.sort(rng.choice(pool_docs.shape[0], size=k, replace=False)) if k < pool_docs.shape[0] else np.arange(pool_docs.shape[0])
     docs, sums = pool_docs[idx], pool_sums[idx]
 
+    out_dir = ROOT / "artifacts" / HUB_PREFIX
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if args.fetch_hub:
+        for var in ("k6_s2_v1k", "k9_ema"):
+            for fname in (f"stage1_{var}.pt", f"stage2_v2_{var}.pt"):
+                rel = f"{HUB_PREFIX}/{fname}"
+                print(f"[cnndm:fetch] Downloading {rel} from {args.data_repo}...", flush=True)
+                hf_hub_download(repo_id=args.data_repo, filename=rel, local_dir=str(ROOT / "artifacts"), force_download=True)
+
     tok = GPT2TokenizerFast.from_pretrained("gpt2")
     gpt2 = GPT2Model.from_pretrained("gpt2").to(device).eval()
+    for p in gpt2.parameters():
+        p.requires_grad_(False)
     refs = [decode_summary_ids(tok, row) for row in sums]
-    gpt_lm, gpt_tok = None, None
-    if not args.skip_ppl:
-        gpt_tok = AutoTokenizer.from_pretrained("gpt2-medium")
-        gpt_tok.pad_token = gpt_tok.eos_token
-        gpt_lm = AutoModelForCausalLM.from_pretrained("gpt2-medium").to(device).eval()
 
-    out_dir = ROOT / "artifacts" / HUB_PREFIX
-    report = {"split": args.split, "pool_size": int(pool_docs.shape[0]), "n_eval": int(k), "models": {}, "paired_deltas": {}}
-    arrs = {}
+    report = {
+        "split": args.split,
+        "pool_size": int(pool_docs.shape[0]),
+        "n_eval": int(k),
+        "seed": int(args.seed),
+        "models": {},
+        "paired_deltas": {},
+    }
 
+    mode_specs = [
+        ("hard", dict(soft_ema=False, soft_ema_temp=1.0, soft_omp=False, soft_omp_temp=1.0, cfg_scale=0.0)),
+        ("soft_Te0.70_To0.50", dict(soft_ema=True, soft_ema_temp=0.70, soft_omp=True, soft_omp_temp=0.50, cfg_scale=0.0)),
+        ("soft_Te0.85_To0.50", dict(soft_ema=True, soft_ema_temp=0.85, soft_omp=True, soft_omp_temp=0.50, cfg_scale=0.0)),
+        ("soft_Te0.60_To0.50_cfg0.25", dict(soft_ema=True, soft_ema_temp=0.60, soft_omp=True, soft_omp_temp=0.50, cfg_scale=0.25)),
+    ]
+
+    # Stage A: Generate all predictions & benchmark latency BEFORE loading gpt2-medium (avoids MPS swap).
+    preds_cache: dict[str, dict[str, tuple[list[str], list[str], float]]] = {}
+    loaded_models: dict[str, tuple] = {}
     for var in ("k6_s2_v1k", "k9_ema"):
         s1_p, s2_p = out_dir / f"stage1_{var}.pt", out_dir / f"stage2_v2_{var}.pt"
         if not s1_p.exists() or not s2_p.exists():
@@ -597,7 +697,8 @@ def run_stage3(args):
             continue
         ck1 = torch.load(s1_p, map_location="cpu", weights_only=False)
         ck2 = torch.load(s2_p, map_location="cpu", weights_only=False)
-        s1, _, _, _ = build_stage1_cnndm(var, coherence_thresh=float(ck1.get("coherence_thresh", 0.60)))
+        coh = float(ck1.get("coherence_thresh", 0.60))
+        s1, _, _, _ = build_stage1_cnndm(var, coherence_thresh=coh)
         s1.load_state_dict(ck1["state_dict"])
         s1 = s1.to(device).eval()
         gen = XSumV2Generator(
@@ -607,22 +708,96 @@ def run_stage3(args):
         ).to(device).eval()
         gen.load_state_dict(ck2["state_dict"])
         dicts_norm = get_normalized_dicts(s1.vq)
+        loaded_models[var] = (s1, gen, dicts_norm, coh)
 
-        raw_p, ctc_p, dt = generate_cnndm_v2(
-            gen, s1, gpt2, tok, docs, device, dicts_norm,
-            coherence_thresh=float(ck1.get("coherence_thresh", 0.60)),
-            soft_ema=True, soft_ema_temp=0.85, soft_omp=(ck2["sparsity"] > 1), soft_omp_temp=0.50,
-            cfg_scale=0.0, batch_size=args.batch_size,
-        )
-        m_ctc, a_ctc = score_predictions(ctc_p, refs, gpt_lm, gpt_tok, device)
-        m_ctc["ms_per_sum"] = round(dt * 1000.0 / k, 2)
-        report["models"][var] = m_ctc
-        arrs[var] = a_ctc
-        print(f"  [cnndm:s3:{var:10s}] CTC R1/R2/RL={m_ctc['rouge1']:.2f}/{m_ctc['rouge2']:.2f}/{m_ctc['rougeL']:.2f} rep={m_ctc['word_repeat_rate']*100:.1f}% PPL={m_ctc.get('ppl_gpt2_med')} ({m_ctc['ms_per_sum']} ms/s)", flush=True)
+        report["models"][var] = {
+            "meta": {
+                "steps": int(ck2.get("steps", 0)),
+                "levels": list(ck2["levels"]),
+                "level_kinds": list(ck2["level_kinds"]),
+                "sparsity": int(ck2["sparsity"]),
+                "loss_weighting": ck2.get("loss_weighting"),
+                "s2_params_m": round(sum(p.numel() for p in gen.parameters()) / 1e6, 2),
+            },
+            "modes": {},
+        }
+        preds_cache[var] = {}
+        print(f"\n=== CNN/DM {var} GENERATION ON {args.split} (N={k}) ===", flush=True)
+        for mname, mkw in mode_specs:
+            bs_mode = min(args.batch_size, 16) if mkw["cfg_scale"] > 0.0 else args.batch_size
+            raw_p, ctc_p, dt = generate_cnndm_v2(
+                gen, s1, gpt2, tok, docs, device, dicts_norm,
+                coherence_thresh=coh,
+                soft_ema=mkw["soft_ema"],
+                soft_ema_temp=mkw["soft_ema_temp"],
+                soft_omp=(mkw["soft_omp"] and ck2["sparsity"] > 1),
+                soft_omp_temp=mkw["soft_omp_temp"],
+                cfg_scale=mkw["cfg_scale"],
+                batch_size=bs_mode,
+            )
+            preds_cache[var][mname] = (raw_p, ctc_p, dt)
+            print(f"  [gen:{var}:{mname:26s}] done in {dt:.1f}s ({dt*1000.0/k:.2f} ms/s)", flush=True)
 
-    if "k6_s2_v1k" in arrs and "k9_ema" in arrs:
-        report["paired_deltas"]["k6_vs_k9"] = paired_bootstrap_delta(arrs["k6_s2_v1k"], arrs["k9_ema"])
-        print("  [paired bootstrap]", report["paired_deltas"]["k6_vs_k9"], flush=True)
+    if args.run_latency and loaded_models:
+        print("\n=== UNCONTENDED LATENCY BENCHMARK (bs=1, bs=16) ===", flush=True)
+        report["latency_benchmark"] = benchmark_cnndm_latency(loaded_models, gpt2, docs, device)
+        for bsk, bsv in report["latency_benchmark"].items():
+            print(f"  [{bsk}] {bsv}", flush=True)
+
+    # Free generation models before loading gpt2-medium for PPL scoring.
+    del loaded_models, gpt2
+    gc.collect()
+    if device.type == "mps":
+        torch.mps.empty_cache()
+    elif device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    # Stage B: Score ROUGE + text health + GPT-2-Medium PPL + paired bootstrap.
+    gpt_lm, gpt_tok = None, None
+    if not args.skip_ppl:
+        gpt_tok = AutoTokenizer.from_pretrained("gpt2-medium")
+        gpt_tok.pad_token = gpt_tok.eos_token
+        gpt_lm = AutoModelForCausalLM.from_pretrained("gpt2-medium").to(device).eval()
+        for p in gpt_lm.parameters():
+            p.requires_grad_(False)
+
+    arrs_raw: dict[str, dict[str, dict[str, np.ndarray]]] = {}
+    arrs_ctc: dict[str, dict[str, dict[str, np.ndarray]]] = {}
+    for var, mode_dict in preds_cache.items():
+        arrs_raw[var] = {}
+        arrs_ctc[var] = {}
+        print(f"\n=== SCORING {var} ON {args.split} (N={k}) ===", flush=True)
+        for mname, (raw_p, ctc_p, dt) in mode_dict.items():
+            m_raw, a_raw = score_predictions(raw_p, refs, gpt_lm, gpt_tok, device)
+            m_ctc, a_ctc = score_predictions(ctc_p, refs, gpt_lm, gpt_tok, device)
+            report["models"][var]["modes"][mname] = {
+                "raw": m_raw,
+                "ctc": m_ctc,
+                "ms_per_sum": round(dt * 1000.0 / k, 2),
+            }
+            arrs_raw[var][mname] = a_raw
+            arrs_ctc[var][mname] = a_ctc
+            print(
+                f"  [{mname:26s}] RAW={m_raw['rouge1']:5.2f}/{m_raw['rouge2']:4.2f}/{m_raw['rougeL']:5.2f} "
+                f"(PPL {m_raw.get('ppl_gpt2_med')}) | "
+                f"CTC={m_ctc['rouge1']:5.2f}/{m_ctc['rouge2']:4.2f}/{m_ctc['rougeL']:5.2f} "
+                f"(rep {m_ctc['word_repeat_rate']*100:4.1f}% avg_w {m_ctc['avg_words']:4.1f} PPL {m_ctc.get('ppl_gpt2_med')})",
+                flush=True,
+            )
+
+    if "k6_s2_v1k" in arrs_ctc and "k9_ema" in arrs_ctc:
+        print("\n=== PAIRED BOOTSTRAP (k6_s2_v1k - k9_ema) ===", flush=True)
+        for mname, _ in mode_specs:
+            if mname in arrs_ctc["k6_s2_v1k"] and mname in arrs_ctc["k9_ema"]:
+                d_ctc = paired_bootstrap_delta(arrs_ctc["k6_s2_v1k"][mname], arrs_ctc["k9_ema"][mname])
+                d_raw = paired_bootstrap_delta(arrs_raw["k6_s2_v1k"][mname], arrs_raw["k9_ema"][mname])
+                report["paired_deltas"][mname] = {"ctc": d_ctc, "raw": d_raw}
+                print(
+                    f"  [{mname:26s}] CTC dR1={d_ctc['rouge1']['delta']:+.2f} (p={d_ctc['rouge1']['p_two_sided']:.4f}) "
+                    f"dR2={d_ctc['rouge2']['delta']:+.2f} (p={d_ctc['rouge2']['p_two_sided']:.4f}) "
+                    f"dRL={d_ctc['rougeL']['delta']:+.2f} (p={d_ctc['rougeL']['p_two_sided']:.4f})",
+                    flush=True,
+                )
 
     out_path = Path(args.out_json) if args.out_json else (out_dir / f"stage3_cnndm_{args.split}_n{k}.json")
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -672,9 +847,11 @@ def main():
 
     p3 = sub.add_parser("stage3")
     p3.add_argument("--split", choices=("val", "test_fresh"), default="test_fresh")
-    p3.add_argument("--n-eval", type=int, default=2000)
+    p3.add_argument("--n-eval", type=int, default=1000)
     p3.add_argument("--seed", type=int, default=42)
     p3.add_argument("--batch-size", type=int, default=32)
+    p3.add_argument("--fetch-hub", action="store_true")
+    p3.add_argument("--run-latency", action="store_true")
     p3.add_argument("--skip-ppl", action="store_true")
     p3.add_argument("--data-repo", default="skal65535/ncm-omp-xsum")
     p3.add_argument("--out-json", default=None)
