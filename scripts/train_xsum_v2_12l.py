@@ -93,6 +93,7 @@ def ensure_xsum_data(data_repo: str) -> tuple[str, str]:
     needed = [
         ("xsum_exp/xsum_tokens.pt", os.path.join(xsum_dir, "xsum_tokens.pt")),
         ("xsum_exp/test_samples_500.json", os.path.join(xsum_dir, "test_samples_500.json")),
+        ("xsum_exp/gpt2_wte_pca256.pt", os.path.join(xsum_dir, "gpt2_wte_pca256.pt")),
     ]
     for remote_path, local_path in needed:
         if not os.path.exists(local_path):
@@ -120,7 +121,7 @@ def maybe_push(files: list[tuple[str, str]], push_repo: str | None, msg: str) ->
         )
 
 
-def build_stage1_model(variant: str, coherence_thresh: float = 0.60):
+def build_stage1_model(variant: str, coherence_thresh: float = 0.60, pca_path: str | None = None):
     spec = VARIANTS[variant]
     levels = list(spec["levels"])
     kinds = list(spec["kinds"])
@@ -167,6 +168,14 @@ def build_stage1_model(variant: str, coherence_thresh: float = 0.60):
         vqvae_vocab_size=vocab_sizes,
         vector_quantizer_config=OmegaConf.create(vq_cfg),
     )
+    if pca_path is None:
+        pca_path = os.path.join(ROOT, "artifacts", "xsum_exp", "gpt2_wte_pca256.pt")
+    if pca_path and os.path.exists(pca_path):
+        init_w = torch.load(pca_path, map_location="cpu", weights_only=True)
+        with torch.no_grad():
+            model.encoder.wte.weight.copy_(init_w.to(model.encoder.wte.weight.dtype))
+            model.decoder.output_layer.weight.copy_(init_w.to(model.decoder.output_layer.weight.dtype))
+        print(f"[stage1] Initialized encoder.wte & decoder.output_layer from {pca_path}", flush=True)
     return model, common, vocab_sizes, vq_cfg
 
 
@@ -247,7 +256,7 @@ def run_stage1(args):
     tok_path, _ = ensure_xsum_data(args.data_repo)
     data = torch.load(tok_path, map_location="cpu", weights_only=True)
     train_sums = data["train_sums"]
-    val_sums = data["test_sums"]
+    val_sums = data["val_sums"]
 
     out_dir = os.path.join(ROOT, "artifacts", HUB_PREFIX)
     os.makedirs(out_dir, exist_ok=True)
@@ -405,7 +414,10 @@ class XSumV2Generator(nn.Module):
         for li, lv in enumerate(self.levels):
             block_ids.extend([li + 1] * lv)
         b_t = torch.tensor(block_ids, dtype=torch.long)
-        allowed = b_t[:, None] >= b_t[None, :]
+        # Block-diagonal attention mask (exact parity with forward_single_level_hidden):
+        # - Prefix (block 0) attends bidirectionally to prefix only
+        # - Target level k (block k+1) attends to prefix (block 0) + level k itself
+        allowed = (b_t[:, None] == b_t[None, :]) | (b_t[None, :] == 0)
         mask_f = torch.where(allowed, 0.0, float("-inf")).view(1, 1, total_len, total_len)
         self.register_buffer("train_attn_mask", mask_f, persistent=False)
 
@@ -421,7 +433,7 @@ class XSumV2Generator(nn.Module):
                         CoupledMultiAtomHead(n_embd, vqvae_embed_dim, v_i, sparsity=self.sparsity)
                     )
             else:
-                self.level_heads.append(nn.Linear(n_embd, v_i, bias=False))
+                self.level_heads.append(nn.Linear(n_embd, v_i, bias=True))
 
         self.apply(self._init_weights)
 
@@ -733,10 +745,8 @@ def run_stage2(args):
     np.random.seed(args.seed)
     random.seed(args.seed)
     device = pick_device()
-    tok_path, refs_path = ensure_xsum_data(args.data_repo)
+    tok_path, _ = ensure_xsum_data(args.data_repo)
     data = torch.load(tok_path, map_location="cpu", weights_only=True)
-    with open(refs_path) as f:
-        test_refs = [m["summary"] for m in json.load(f)]
 
     out_dir = os.path.join(ROOT, "artifacts", HUB_PREFIX)
     os.makedirs(out_dir, exist_ok=True)
@@ -754,11 +764,13 @@ def run_stage2(args):
 
     train_docs = data["train_docs"][:args.max_train] if args.max_train else data["train_docs"]
     train_sums = data["train_sums"][:args.max_train] if args.max_train else data["train_sums"]
-    test_docs = data["test_docs"]
+    val_docs = data["val_docs"]
+    val_sums = data["val_sums"]
 
     cached_targets = preencode_targets_v2(frozen_s1, train_sums, device, sparsity, chunk_size=args.preencode_bs)
 
     tok = GPT2TokenizerFast.from_pretrained("gpt2")
+    val_refs = [decode_summary_ids(tok, row) for row in val_sums[: max(args.eval_n, 256)]]
     gpt2 = GPT2Model.from_pretrained("gpt2").to(device).eval()
     for p in gpt2.parameters():
         p.requires_grad_(False)
@@ -913,12 +925,12 @@ def run_stage2(args):
 
         if step % args.eval_every == 0 or step == args.steps:
             n_ev = args.eval_n if step == args.steps else min(128, args.eval_n)
-            ev_hard = evaluate_stage2_v2(gen, frozen_s1, gpt2, tok, test_docs, test_refs, device, dicts_norm, n_eval=n_ev, coherence_thresh=coh, soft_ema=False, soft_omp=False, gpt_lm=gpt_lm, gpt_tok=gpt_tok)
-            ev_soft = evaluate_stage2_v2(gen, frozen_s1, gpt2, tok, test_docs, test_refs, device, dicts_norm, n_eval=n_ev, coherence_thresh=coh, soft_ema=True, soft_ema_temp=0.85, soft_omp=True, soft_omp_temp=0.5, gpt_lm=gpt_lm, gpt_tok=gpt_tok)
+            ev_hard = evaluate_stage2_v2(gen, frozen_s1, gpt2, tok, val_docs, val_refs, device, dicts_norm, n_eval=n_ev, coherence_thresh=coh, soft_ema=False, soft_omp=False, gpt_lm=gpt_lm, gpt_tok=gpt_tok)
+            ev_soft = evaluate_stage2_v2(gen, frozen_s1, gpt2, tok, val_docs, val_refs, device, dicts_norm, n_eval=n_ev, coherence_thresh=coh, soft_ema=True, soft_ema_temp=0.85, soft_omp=True, soft_omp_temp=0.5, gpt_lm=gpt_lm, gpt_tok=gpt_tok)
             rec = {"step": step, "elapsed_s": round(time.time() - t0, 1), "hard": ev_hard, "soft_Te085_To050": ev_soft}
             history.append(rec)
             print(
-                f"  >>> step {step} (N={n_ev}): "
+                f"  >>> VAL step {step} (N={n_ev}): "
                 f"HARD_raw={ev_hard['raw']['rouge1']:.2f}/{ev_hard['raw']['rouge2']:.2f}/{ev_hard['raw']['rougeL']:.2f} (PPL {ev_hard['raw']['ppl_gpt2_med']}) | "
                 f"HARD_ctc={ev_hard['ctc']['rouge1']:.2f}/{ev_hard['ctc']['rouge2']:.2f}/{ev_hard['ctc']['rougeL']:.2f} (PPL {ev_hard['ctc']['ppl_gpt2_med']}) | "
                 f"SOFT_ctc={ev_soft['ctc']['rouge1']:.2f}/{ev_soft['ctc']['rouge2']:.2f}/{ev_soft['ctc']['rougeL']:.2f} (PPL {ev_soft['ctc']['ppl_gpt2_med']})",
@@ -928,7 +940,7 @@ def run_stage2(args):
                 save_ckpt(step)
             gen.train()
 
-    # Full final evaluation sweep on N=args.eval_n
+    # Full final evaluation sweep on VAL split (N=args.eval_n) — test split stays 100% untouched for Stage 3!
     final_evals = {}
     eval_grid = [
         ("hard", dict(soft_ema=False, soft_omp=False, cfg_scale=0.0)),
@@ -940,9 +952,9 @@ def run_stage2(args):
         ("soft_Te0.70_To0.5_cfg0.25", dict(soft_ema=True, soft_ema_temp=0.70, soft_omp=True, soft_omp_temp=0.5, cfg_scale=0.25)),
         ("hard_cfg0.25", dict(soft_ema=False, soft_omp=False, cfg_scale=0.25)),
     ]
-    print(f"\n=== FINAL EVAL SUITE (N={args.eval_n}) ===", flush=True)
+    print(f"\n=== FINAL VAL EVAL SUITE (N={args.eval_n}) ===", flush=True)
     for name, kw in eval_grid:
-        ev = evaluate_stage2_v2(gen, frozen_s1, gpt2, tok, test_docs, test_refs, device, dicts_norm, n_eval=args.eval_n, coherence_thresh=coh, gpt_lm=gpt_lm, gpt_tok=gpt_tok, **kw)
+        ev = evaluate_stage2_v2(gen, frozen_s1, gpt2, tok, val_docs, val_refs, device, dicts_norm, n_eval=args.eval_n, coherence_thresh=coh, gpt_lm=gpt_lm, gpt_tok=gpt_tok, **kw)
         final_evals[name] = ev
         print(
             f"  [{name:26s}] RAW={ev['raw']['rouge1']:5.2f}/{ev['raw']['rouge2']:4.2f}/{ev['raw']['rougeL']:5.2f} "
