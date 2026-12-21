@@ -303,3 +303,31 @@ def test_k8_s2_v2k_mixed_vocab_and_stage1_build():
         )
         assert out_ids.shape == (2, 16)
         assert len(traj) == 4
+
+
+@torch.no_grad()
+def test_prefix_cache_reuses_projections_with_padding():
+    torch.manual_seed(19)
+    gen = v2.WMT14OptionAGenerator(
+        in_vocab_size=64, vqvae_embed_dim=16, levels=[1, 4, 8],
+        level_kinds=["ema"] * 3, codebook_v=16, sparsity=1,
+        head_mode="coupled", prefix_len=12, n_embd=32, n_layer=2,
+        n_head=4, dropout=0.,
+    ).eval()
+    lengths = []
+    gen.blocks[0].attn.c_attn.register_forward_pre_hook(
+        lambda module, args: lengths.append(args[0].size(1)))
+    for n in (12, 3, 0):
+        ids = torch.randint(1, 64, (2, 12))
+        ids[0, n:] = 0
+        prefix = gen.encode_prefix_tokens(ids)
+        mask = ids == 0
+        levels = [torch.randn(2, size, 16) for size in gen.levels]
+        reference = [gen.forward_single_level_hidden(prefix, x, i, mask)
+                     for i, x in enumerate(levels)]
+        lengths.clear()
+        cache = gen.prefix_kv(prefix, mask)
+        for i, x in enumerate(levels):
+            actual = gen.forward_single_level_hidden(prefix, x, i, mask, prefix_kv=cache)
+            torch.testing.assert_close(actual, reference[i], atol=1e-5, rtol=1e-5)
+        assert lengths == [12, 1, 4, 8]

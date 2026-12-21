@@ -52,3 +52,55 @@ out=$(mktemp -d)
 ```
 
 The [architecture](../scripts/plot_figure0_arch.py), [Pareto](../scripts/plot_figure2_pareto.py) and [translation](../scripts/plot_figure3_wmt14_fren.py) figure scripts target `paper/figures/`. Regenerating figures can overwrite tracked assets.
+
+## Local French-to-English browser demo
+
+From the repository root, serve an existing build with
+`python3 -m http.server 18648 --bind 127.0.0.1 --directory web/dist`.
+Open http://127.0.0.1:18648/ in Chrome. The first input starts the model download.
+The timer covers tokenization, inference and decoding after session creation.
+
+To rebuild, use the project Python environment with PyTorch 2.16.0, ONNX 1.17.0
+and protobuf 5.29.5. The exporter expects the Stage 1 and Stage 2 checkpoints for both k8_s2_v2k and k11_ema
+in artifacts/wmt14_fren_v2 and the cached Qwen3-0.6B tokenizer.
+
+```sh
+PYTHONPATH=. HF_HUB_OFFLINE=1 python3 web/export.py
+PYTHONPATH=. HF_HUB_OFFLINE=1 python3 web/export.py --variant ncm
+deps=$(mktemp -d)
+npm install --prefix "$deps" --ignore-scripts onnxruntime-web@1.31.1
+mkdir -p web/runtime
+for file in ort.webgpu.min.mjs ort-wasm-simd-threaded.asyncify.mjs ort-wasm-simd-threaded.asyncify.wasm
+do
+  cp "$deps/node_modules/onnxruntime-web/dist/$file" web/runtime/
+done
+hf download Xenova/opus-mt-fr-en --revision 6b166a182780e118c997879d0ad5be4b53671644 --include '*.json' --include 'onnx/encoder_model_quantized.onnx' --include 'onnx/decoder_model_merged_quantized.onnx' --local-dir artifacts/opus_web
+npm install --prefix "$deps/opus" --ignore-scripts @huggingface/transformers@3.8.1 playwright-core@1.56.1
+for file in transformers.min.js ort-wasm-simd-threaded.jsep.mjs ort-wasm-simd-threaded.jsep.wasm
+do
+  cp "$deps/opus/node_modules/@huggingface/transformers/dist/$file" web/runtime/
+done
+node --test web/*.test.mjs
+python3 web/package.py web/dist
+# With the packaged server running on port 18648 and Chrome installed
+NODE_PATH="$deps/opus/node_modules" node web/compare.test.cjs
+```
+
+The packaging destination must be fresh. For another build use a new directory
+and serve that directory instead. Publish just the packaged files after reviewing
+redistribution notices. The generated weights and runtime are ignored by Git.
+
+For warm solo and concurrent timings, start the packaged server on port 18648
+and run `NODE_PATH="$deps/opus/node_modules" node benchmarks/fren/timing.cjs`.
+Arrays report milliseconds in SNCM, NCM, OPUS-MT order.
+
+For the backend comparison run
+`NODE_PATH="$deps/opus/node_modules" node benchmarks/fren/backends.cjs`.
+This runs one model at a time with a warmup on the preamble. Each JSON line
+contains the model, backend, output strings and worker times in ms for
+samples.txt followed by declaration.txt. Save the output before and after
+a graph change and match by model, backend and sample index. WebGPU mode
+permits WASM operators within the session. WASM mode uses one thread.
+The worker backend flag is for benchmarks. Normal UI edits reuse unchanged
+pieces from the preceding completed request. Clear discards them. Direct
+benchmark messages bypass that reuse.

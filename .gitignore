@@ -222,3 +222,8 @@ benchmark/profile_output/
 artifacts/
 /eval/
 data/
+/web/model/
+/web/vendor/
+/web/runtime/
+/web/dist/
+/web/ncm/

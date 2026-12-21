@@ -50,3 +50,84 @@ Integrated the rewrite into [main.tex](../paper/main.tex) and rebuilt the [24-pa
 The L40S and Apple MPS evaluations have separate baselines. Guided and calibrated runs use different temperatures. Appendix H distinguishes sentence-level intervals from corpus differences using saved paired summaries. The isolated 100M XSum generator timings had unclear comparability with end-to-end measurements and were omitted. No experiments were rerun.
 
 Verified with cached Tectonic, pdfinfo, pdftotext -layout, rendered page previews and git diff --check. Before restoring the omitted timings, confirm their measurement conditions or benchmark both paths together. The external PDF has not been updated.
+
+## Browser translator · 2026-12-21
+
+The [local demo](reproduction.md#local-french-to-english-browser-demo) uses an
+ONNX Runtime Web worker. The soft OMP mask uses tensor comparisons because
+the original boolean scatter failed during TorchScript tracing. Large matrices
+are packed as INT8. The French embedding lookup gathers before conversion to
+float. Other weights can expand at load time. The previous v4 paper was also
+published to Hugging Face at de66c4c.
+
+Verified the export, two Node tests, three tests in
+tests/generators/test_wmt14_fren_v2.py and a local Chrome run against web/dist.
+The 10,000-character stress case repeats a sentence and exercises per-request
+reuse. Long sentences split at 60 input tokens, which can lose context.
+Next measure peak browser memory and compare held-out BLEU before trying
+packed 4-bit matrix kernels. GitHub Pages deployment remains pending.
+
+## Translation comparison · 2026-12-21
+
+Ran [browser.cjs and compare.py](../benchmarks/fren/README.md) against the
+local build and OPUS-MT. The browser and matched FP32 outputs agreed on five
+of eight examples. The FP32 Proust output already misreads the opening sentence.
+Duplicate collapse changes 1866 to 186 in Verne. The browser splits Hugo after
+“M.” and the whole-line FP32 control still misses the bishop's title.
+Next test digit-preserving collapse and abbreviation handling separately.
+These probes do not establish held-out quality. No demo behavior changed here.
+
+## OPUS-MT panel · 2026-12-21
+
+[Rebuild instructions](reproduction.md#local-french-to-english-browser-demo)
+now include the local OPUS-MT artifacts. The packaged demo is 452,578,122
+bytes. Workers run independently and share scheduling and French sentence
+segmentation. The example button loads the user-supplied 1789 passage.
+SNCM now splits long text at clause boundaries where possible and keeps
+“M.” with the following name. Earlier browser benchmark results predate this change.
+
+Five Node tests and the Chrome comparison passed with external requests
+blocked. Tested input replacement, two outputs, the preamble, repeated
+10,000-character input and clearing. Next compare the browser and four-beam
+OPUS-MT results on more sentences. Public deployment remains pending.
+
+## NCM baseline panel · 2026-12-21
+
+Added the eleven-level k11_ema translator between SNCM and OPUS-MT.
+[Rebuild both graphs](reproduction.md#local-french-to-english-browser-demo)
+before packaging. The static build totals 741,563,775 bytes including
+288,984,797 bytes of NCM graph shards. Generated assets remain local.
+
+Five text tests and the four-panel Chrome test passed with external requests
+blocked. The browser test covered the 1789 example, input replacement, repeated
+10,000-character input and clearing. Next compare the quantized NCM baseline
+against FP32 on held-out text and measure each worker in isolation.
+
+## Browser timing · 2026-12-21
+
+Ran [timing.cjs](../benchmarks/fren/timing.cjs) on the local four-panel build.
+[Warm medians](experiments.md#browser-latency-by-input-and-concurrency--2026-12-21)
+show a short-input advantage for OPUS-MT and a substantial concurrency cost for
+SNCM. Next profile prefix recomputation and the vocabulary projection separately.
+
+## Browser optimization · 2026-12-21
+
+Rebuilt both browser graphs with request-local prefix K/V and 60 padded
+positions. Kept WebGPU preferred with single-thread WASM fallback after the
+[backend comparison](experiments.md#browser-prefix-reuse-and-backend-comparison--2026-12-21).
+The UI reuses matching chunks from the last completed edit per worker.
+Clear discards the previous results. Static build size is 739,692,789 bytes.
+
+Four generator tests, seven Node tests, the Chrome four-panel test,
+backends.cjs and timing.cjs passed. See the [commands](reproduction.md).
+Graph output comparisons cover nine inputs. Next profile the decoder
+projection and mixed-provider copies. Threaded WASM remains untested.
+
+## Browser dispatch optimization · 2026-12-21
+
+The local build includes fused rotary embeddings and a precomputed SNCM
+pair mask. [Measurements](experiments.md#rotary-embedding-and-two-atom-mask-export)
+show unchanged translations on nine samples per model and backend against
+the preceding build. Four generator tests, seven Node tests, the four-panel
+Chrome check and the backend comparison passed. The served directory matched
+the packaged build. Next validate on a larger corpus before publication.

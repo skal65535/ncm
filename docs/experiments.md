@@ -28,3 +28,103 @@ Paths in the artifact column are relative to `artifacts/`. The table identifiers
 [Decoder polish](../scripts/polish_soft_decoder.py), [MBR and length](../scripts/eval_xsum_mbr_length.py), [exposure bias](../scripts/probe_exposure_bias.py), [XSum exposure bias](../scripts/probe_exposure_bias_xsum.py), [memory](../scripts/bench_memory.py) and [latency](../scripts/bench_track_a_latency.py) are separate experiments. Record the selected checkpoint, decoding settings, precision and hardware before comparing runs.
 
 The archived [first journal](results/RESULT.md), [second journal](results/RESULT2.md), [third journal](results/RESULT3.md) and [planning notes](history/) use the paths and names in effect when written. Their task assignments are historical.
+
+## Browser translation smoke test · 2026-12-21
+
+[Exporter](../web/export.py) and [browser worker](../web/worker.mjs) use k8_s2_v2k
+with soft temperatures 0.85 and 0.70, no guidance and consecutive duplicate collapse.
+The INT8 row export produced 282,085,173 bytes of sharded ONNX data.
+Headless Chrome on the development machine reported 365 ms for
+“Bonjour, comment allez-vous ?” followed by “Je suis français.” on a new line,
+then 150 ms for “La France est un pays européen.” in the same session.
+These are individual runs excluding initialization. The first sentence matched
+the PyTorch reference (“Hello, how do you go?”). Corpus quality and peak memory
+remain unmeasured.
+
+## French literary probes · 2026-12-21
+
+[Eight examples and reproduction steps](../benchmarks/fren/README.md) compare
+the browser model, CPU FP32 with matching chunks and OPUS-MT. See the
+[outputs](../benchmarks/fren/comparison.md) for the duplicate removal control.
+
+## Three-panel browser comparison · 2026-12-21
+
+On the [1789 preamble](../benchmarks/fren/declaration.txt), concurrent warm
+Chrome workers reported 888 ms for SNCM and 1.36 s for OPUS-MT in one run.
+SNCM used six chunks and still invented words such as “Conliament”.
+OPUS-MT kept three “so that” clauses and the Constitution but lost the
+timing nuance of “à chaque instant”. The browser uses q8 greedy OPUS-MT
+on WASM. The earlier offline benchmark used four beams and FP32.
+Both the precision and decoding strategy differ.
+
+## Four-panel comparison · 2026-12-21
+
+One warm run on the 1789 preamble with concurrent Chrome workers took
+1.69 s for SNCM, 1.31 s for NCM and 1.60 s for OPUS-MT. These timings
+include contention. The NCM k11_ema export uses a hard first level, then
+soft EMA decoding at temperature 1.0. Both NCM variants use the same
+tokenizer, chunker and duplicate collapse. The NCM output included
+“ignorance, ignorance” and “asced”. OPUS-MT preserved the three purpose clauses.
+
+## Browser latency by input and concurrency · 2026-12-21
+
+[Timing script](../benchmarks/fren/timing.cjs) on local headless Chrome
+159.0.8154.110. Median worker times in ms over three trials after a concurrent
+preamble warmup. Models stayed resident. Solo runs rotated the order of the
+three workers. Concurrent runs started all workers together. The timers include
+chunking and decoding and exclude model loading and rendering.
+
+| Input | Solo SNCM | Solo NCM | Solo OPUS-MT | Concurrent SNCM | Concurrent NCM | Concurrent OPUS-MT |
+|---|---:|---:|---:|---:|---:|---:|
+| Greeting | 144 | 169 | 62 | 247 | 211 | 73 |
+| Train | 145 | 168 | 107 | 246 | 216 | 126 |
+| 1789 preamble | 875 | 1020 | 1291 | 1660 | 1296 | 1478 |
+
+The ranking changed with input and concurrent work. This run did not profile
+individual kernels or measure translation accuracy.
+
+## Browser prefix reuse and backend comparison · 2026-12-21
+
+[Backend runner](../benchmarks/fren/backends.cjs), isolated warm median ms
+over three runs per cell in local headless Chrome. WebGPU sessions allow
+WASM fallback operators. WASM-only sessions use one thread. The new export
+combines source attention reuse with shortening the padded prefix from 96
+to the existing 60-token chunk limit. Individual contributions are unknown.
+
+| Model and input | Original GPU | Cached GPU | Original WASM | Cached WASM |
+|---|---:|---:|---:|---:|
+| SNCM greeting | 138 | 122 | 3342 | 1125 |
+| SNCM train | 137 | 123 | 3314 | 1128 |
+| SNCM preamble | 828 | 734 | 19830 | 6771 |
+| NCM greeting | 164 | 140 | 4592 | 1551 |
+| NCM train | 164 | 140 | 4595 | 1547 |
+| NCM preamble | 988 | 847 | 27550 | 9303 |
+
+Before and after outputs matched within each backend on the eight sample
+lines and preamble for both models. This is a regression check on selected
+inputs. No pure JavaScript kernels or threaded WASM were benchmarked.
+
+With all three workers active, timing.cjs reported these warm medians in ms
+over three trials without reuse between edits (Chrome 159.0.8154.110).
+
+| Input | SNCM | NCM | OPUS-MT |
+|---|---:|---:|---:|
+| Greeting | 213 | 171 | 86 |
+| Train | 195 | 173 | 129 |
+| Preamble | 1323 | 1059 | 1459 |
+
+## Rotary embedding and two-atom mask export · 2026-12-21
+
+Isolated warm medians over three runs of backends.cjs on the 1789 preamble.
+The previous build already cached prefix attention.
+
+| Model | WebGPU before | WebGPU after | WASM before | WASM after |
+|---|---:|---:|---:|---:|
+| SNCM | 734 ms | 660 ms | 6771 ms | 6684 ms |
+| NCM | 847 ms | 815 ms | 9303 ms | 9245 ms |
+
+The exported graphs use the ONNX Runtime rotary embedding operator. SNCM
+also precomputes the second atom exclusion mask. On a warm greeting,
+instrumenting WebGPU dispatchWorkgroups and mapAsync yielded 5969 to 4665
+dispatches and 12 to 2 mappings for SNCM. The vocabulary projection remains
+intact. The timings do not isolate the effect of each change.

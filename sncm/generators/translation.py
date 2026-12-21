@@ -365,11 +365,29 @@ class WMT14OptionAGenerator(nn.Module):
         return outputs
 
     @torch.no_grad()
-    def forward_single_level_hidden(self, h_prefix, x_level, level_idx, prefix_pad_mask=None):
+    def prefix_kv(self, h, pad_mask):
+        """Compute the bidirectional source once, local to this generation."""
+        bias = self._prefix_pad_bias(pad_mask, self.prefix_len, h.dtype, h.device)
+        rope = (self.rope_cos_gen_0, self.rope_sin_gen_0)
+        cache = []
+        for block in self.blocks:
+            h, kv = block(h, attn_mask=bias, rope_cos_sin=rope, return_kv=True)
+            cache.append(kv)
+        return cache
+
+    def forward_single_level_hidden(self, h_prefix, x_level, level_idx, prefix_pad_mask=None,
+                                    prefix_kv=None):
         P = self.prefix_len
         lv = self.levels[level_idx]
         lv_emb = self.wle.weight[level_idx].view(1, 1, -1)
         h_cur = self.wte(x_level) + lv_emb
+        rope = (getattr(self, f"rope_cos_gen_{level_idx}"), getattr(self, f"rope_sin_gen_{level_idx}"))
+        if prefix_kv is not None:
+            bias = self._prefix_pad_bias(prefix_pad_mask, P + lv, h_cur.dtype, h_cur.device)
+            for block, kv in zip(self.blocks, prefix_kv, strict=True):
+                h_cur = block(h_cur, attn_mask=bias, rope_cos_sin=rope, past_kv=kv)
+            return self.ln_f(h_cur)
+
         h = torch.cat([h_prefix, h_cur], dim=1)
 
         mask = torch.zeros(1, 1, P + lv, P + lv, dtype=h.dtype, device=h.device)
@@ -377,10 +395,18 @@ class WMT14OptionAGenerator(nn.Module):
         if prefix_pad_mask is not None:
             mask = mask + self._prefix_pad_bias(prefix_pad_mask, P + lv, mask.dtype, h.device)
 
-        rope = (getattr(self, f"rope_cos_gen_{level_idx}"), getattr(self, f"rope_sin_gen_{level_idx}"))
         for blk in self.blocks:
             h = blk(h, attn_mask=mask, rope_cos_sin=rope)
         return self.ln_f(h)[:, P:, :]
+
+
+def _pair_exclusions(dictionary, threshold):
+    """Precompute the second slot mask for a fixed two-atom dictionary."""
+    chosen = torch.eye(dictionary.shape[0], dtype=torch.bool, device=dictionary.device)
+    if threshold >= 1.0:
+        return chosen.byte()
+    blocked = chosen | ((dictionary @ dictionary.T).abs() >= threshold)
+    return torch.where(blocked.all(dim=1, keepdim=True), chosen, blocked).byte()
 
 
 @torch.no_grad()
@@ -400,6 +426,7 @@ def _sample_omp_soft(head, h_out, D_norm, soft_temp: float, coherence_thresh: fl
     state = h_out
     running_sum = None
 
+    static_pair = torch.onnx.is_in_onnx_export() and head.sparsity == 2
     for k in range(head.sparsity):
         if is_shared:
             se = head.slot_emb.weight[k].view(1, 1, -1).expand(B_h, L_h, -1).to(h_out.dtype)
@@ -421,7 +448,9 @@ def _sample_omp_soft(head, h_out, D_norm, soft_temp: float, coherence_thresh: fl
         else:
             logits_k = head.code_heads[k](h_out).float()
 
-        if k > 0:
+        if k > 0 and static_pair:
+            logits_k = logits_k.masked_fill(pair_mask, float("-inf"))
+        elif k > 0:
             exhausted = selected_mask.all(dim=-1, keepdim=True)
             eff_mask = torch.where(exhausted, chosen_mask, selected_mask)
             logits_k = logits_k.masked_fill(eff_mask, float("-inf"))
@@ -435,12 +464,15 @@ def _sample_omp_soft(head, h_out, D_norm, soft_temp: float, coherence_thresh: fl
         chosen_atoms.append(d_k)
         running_sum = d_k if running_sum is None else (running_sum + d_k)
 
-        if k + 1 < head.sparsity:
-            chosen_mask.scatter_(-1, idx_k.unsqueeze(-1), True)
-            selected_mask.scatter_(-1, idx_k.unsqueeze(-1), True)
+        if static_pair and k == 0:
+            pair_mask = _pair_exclusions(D_fp32, coherence_thresh)[idx_k].bool()
+        elif k + 1 < head.sparsity:
+            picked = idx_k.unsqueeze(-1) == torch.arange(V, device=device)
+            chosen_mask = chosen_mask | picked
+            selected_mask = selected_mask | picked
             if coherence_thresh < 1.0:
                 sim = torch.matmul(d_k_fp32, D_fp32.t()).abs()
-                selected_mask |= sim >= coherence_thresh
+                selected_mask = selected_mask | (sim >= coherence_thresh)
 
     if is_coupled or is_shared:
         parts = [h_out] + chosen_atoms + CoupledMultiAtomHead._pairwise_cos(chosen_atoms)
@@ -569,6 +601,7 @@ def generate_v2_batch(
     cfg_omp: bool = True,
     eos_id: int | None = None,
     return_trajectory: bool = False,
+    cache_prefix: bool = False,
 ):
     gen.eval()
     vq = frozen_s1.vq
@@ -585,6 +618,7 @@ def generate_v2_batch(
 
     with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
         h_prefix = gen.encode_prefix_tokens(prefix_ids)
+        prefix_kv = gen.prefix_kv(h_prefix, pad_mask) if cache_prefix else None
 
     h_uncond_prefix = None
     uncond_pad_mask = None
@@ -601,7 +635,7 @@ def generate_v2_batch(
 
     for li in range(len(gen.levels)):
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
-            h_out = gen.forward_single_level_hidden(h_prefix, cur_in, li, prefix_pad_mask=pad_mask)
+            h_out = gen.forward_single_level_hidden(h_prefix, cur_in, li, prefix_pad_mask=pad_mask, prefix_kv=prefix_kv)
             h_u = (
                 gen.forward_single_level_hidden(h_uncond_prefix, cur_in, li, prefix_pad_mask=uncond_pad_mask)
                 if h_uncond_prefix is not None
