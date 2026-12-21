@@ -2,7 +2,7 @@
 
 The labels below describe how to navigate the fork. **Current** identifies the control and demo paths covered by this maintenance pass. **Reference** identifies earlier comparisons. **Exploratory** identifies probes and ablations. These are editorial groupings. Historical experiments remain available.
 
-Paths in the artifact column are relative to `artifacts/`. The table identifiers are LaTeX labels in the [manuscript](../paper/main.tex). See the [reproduction guide](reproduction.md) for commands and limitations.
+Paths in the artifact column are relative to `artifacts/`. The table identifiers are LaTeX labels in the [manuscript](../paper/main.tex) and [appendix](../paper/supplement.tex). See the [reproduction guide](reproduction.md) for commands and limitations.
 
 | Role and dataset | Training entrypoint | Evaluation or comparison | Artifact directory | Paper or log |
 | --- | --- | --- | --- | --- |

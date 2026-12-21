@@ -38,3 +38,15 @@ git diff --check
 - Full training, browser interactions with real models, and reproduction of published scores were outside this verification run. Historical scores remain historical. Use the [experiment inventory](experiments.md) to select a control before changing model behavior.
 - Some earlier training scripts share task-specific evaluators through script imports. Preserve those paths for historical runs. The demo and shared generator modules are independent of training entrypoints.
 - For future work, update this handoff with the revision, commands, results, open risks and next step. Update the inventory for new experiments and record fresh measurements separately from archived journals.
+
+## Paper review · 2026-12-21
+
+At `f8f6ffc`, the published manuscript is [main.tex](../paper/main.tex) and [sncm.pdf](../paper/sncm.pdf). A separate [Markdown proposal](../paper/paper.md) and [six-page reading copy](../paper/proposed-results.pdf) cover §§4.4–5. See the [editorial review](../paper/review.md) for placement of figures, proposed supplementary material and open reporting questions. The preview used Pandoc and cached Tectonic resources. Checked page count with `pdfinfo paper/proposed-results.pdf` and extracted text with `pdftotext -layout`. No experiment was rerun. Next, reconcile the calibration baseline, latency labels and bootstrap reporting before integrating accepted wording into LaTeX.
+
+## Paper v4 · 2026-12-21
+
+Integrated the rewrite into [main.tex](../paper/main.tex) and rebuilt the [24-page PDF](../paper/sncm.pdf). The [Markdown excerpt](../paper/paper.md) follows §§4.4–5. The six-page proposal and review above are historical. [Supplementary tables and diagnostics](../paper/supplement.tex) follow the references.
+
+The L40S and Apple MPS evaluations have separate baselines. Guided and calibrated runs use different temperatures. Appendix H distinguishes sentence-level intervals from corpus differences using saved paired summaries. The isolated 100M XSum generator timings had unclear comparability with end-to-end measurements and were omitted. No experiments were rerun.
+
+Verified with cached Tectonic, pdfinfo, pdftotext -layout, rendered page previews and git diff --check. Before restoring the omitted timings, confirm their measurement conditions or benchmark both paths together. The external PDF has not been updated.

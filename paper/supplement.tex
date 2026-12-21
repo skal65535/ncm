@@ -1,0 +1,272 @@
+\appendix
+\section{Single-atom benchmarks}\label{sec:regime}
+\begin{itemize}
+    \item \textbf{Conditional XSum (3 seeds)}~\cite{narayan2018xsum}: 204k BBC news articles (50k GPT-2 BPE vocabulary, $K{=}9$, target length $L{=}48$), pairing a $33.8$M Stage~1 tokenizer with an $18.1$M Stage~2 generator conditioned on frozen GPT-2 (124M) article states, evaluated on 256 test articles via ROUGE across seeds 0--2.
+    \item \textbf{Conditional CNN/DailyMail}~\cite{see2017get}: 191k news articles (50k vocabulary, $K{=}9$, $L{=}64$ multi-sentence highlights) under the same frozen-GPT-2 conditioning protocol, evaluated on 256 test articles.
+    \item \textbf{Conditional WMT14 De--En (8k raw prefix)}: 200k disjoint translation pairs (from-scratch 8k joint BPE vocabulary, $K{=}11$ production levels, $L{=}64$), where a raw 96-token German prefix is embedded without a pretrained encoder ($22.6$M Stage~2) and evaluated on all 3,003 \texttt{newstest2014} pairs via BLEU and chrF++.
+    \item \textbf{Unconditional Large TinyStories}: 200k stories (8k vocabulary, $K{=}12$, $L{=}128$), combining $14.5$--$16.0$M Stage~1 and $17.9$--$20.2$M Stage~2 models evaluated on 256 samples with both GPT-2 (124M) and GPT-2-Medium (355M).
+\end{itemize}
+
+\paragraph{Decoupling the straight-through estimator (STE).}
+Because discrete codebook lookup has zero derivative, VQ-VAEs~\cite{vandenoord2017vqvae} rely on a \emph{straight-through estimator} (STE) that passes the quantized vector $\hat{z}$ to the decoder while copying gradients directly back to the encoder $z$ ($\hat{z}_{\text{out}} = z + \text{sg}[\hat{z} - z]$, where $\text{sg}[\cdot]$ stops gradients). Scaling our hybrid tokenizer to 50k-vocabulary XSum uncovered a subtle gradient interference bug. Since OMP dictionaries require gradients, our initial hybrid could not detach $\hat{z}$ globally and instead applied per-level EMA STEs inside the quantizer loop. That design left encoder gradients live inside $\hat{z}$, allowing the codebook MSE loss to exert an unintended shrinking force on the encoder that triggered an early loss spike and dropped Stage~1 accuracy to $79.2\%$. Fortunately, the fix is clean: we execute the quantizer loop on detached inputs $\text{sg}[z]$ and apply a single outer pass-through, $\hat{z}_{\text{out}} = z + (\hat{z} - \text{sg}[z])$. As a result, the encoder receives clean straight-through gradients free of codebook-loss leakage, while cross-entropy gradients still update the OMP dictionaries and residual projections. This decoupled STE eliminates the spike and boosts Stage~1 accuracy across both 50k-vocabulary benchmarks ($+2.14$ percentage points on 3-seed XSum and $+2.42$ on CNN/DailyMail), achieving lower flip rates than EMA at all 9 levels (Table~\ref{tab:scale}).
+
+\begin{table}[!ht]
+\centering
+\caption{Scaled-up comparison across four benchmarks ($23$--$52$M parameters). Top two blocks test 50k-vocabulary news summarization with a frozen GPT-2 prefix ($N{=}256$); bottom two test 8k-vocabulary translation ($N{=}3{,}003$) and unconditional stories ($N{=}256$) without a pretrained encoder.}
+\label{tab:scale}
+\scriptsize
+\setlength{\tabcolsep}{1.2pt}
+\begin{tabular}{llrrrrr}
+\toprule
+Task & Model & S1 Acc.\ $\uparrow$ & S1 MSE $\downarrow$ & TF MSE $\downarrow$ & Primary Metric & W-Rep $\downarrow$ \\
+\midrule
+XSum 3s ($T{=}0.0$) & EMA baseline            & 90.84$\pm$.09\% & 0.288 & 0.622 & R1/L: 11.52$\pm$.43 / 9.71$\pm$.22 & 36.8\% \\
+XSum 3s ($T{=}0.0$) & Signed Hybrid ($s{=}1$) & \textbf{92.98}$\pm$.14\% & 0.474 & 0.754 & R1/L: \textbf{13.85}$\pm$.52 / \textbf{11.28}$\pm$.53 & \textbf{22.3\%} \\
+XSum 3s ($T{=}0.7$) & EMA baseline            & 90.84$\pm$.09\% & 0.288 & 0.622 & R1/L: 13.51$\pm$.35 / 10.65$\pm$.09 & 20.9\% \\
+XSum 3s ($T{=}0.7$) & Signed Hybrid ($s{=}1$) & \textbf{92.98}$\pm$.14\% & 0.474 & 0.754 & R1/L: \textbf{14.04}$\pm$.39 / \textbf{11.00}$\pm$.22 & \textbf{9.3\%} \\
+\midrule
+CNN/DM ($T{=}0.0$) & EMA baseline             & 92.41\% & 0.387 & 0.704 & R1/L: 8.80 / 6.95 & 39.8\% \\
+CNN/DM ($T{=}0.0$) & Signed Hybrid ($s{=}1$)  & \textbf{94.83\%} & 0.590 & 0.869 & R1/L: \textbf{11.82} / \textbf{8.98} & \textbf{25.7\%} \\
+CNN/DM ($T{=}0.7$) & EMA baseline             & 92.41\% & 0.387 & 0.704 & R1/L: 12.11 / 8.58 & 20.1\% \\
+CNN/DM ($T{=}0.7$) & Signed Hybrid ($s{=}1$)  & \textbf{94.83\%} & 0.590 & 0.869 & R1/L: \textbf{13.61} / \textbf{9.17} & \textbf{9.4\%} \\
+\midrule
+WMT14c ($T{=}0.0$) & EMA baseline (8k)        & 97.68\% & 0.144 & --    & BLEU/chrF: \textbf{0.25} / \textbf{15.29} & \textbf{38.3\%} \\
+WMT14c ($T{=}0.0$) & Signed Hybrid (8k)       & \textbf{99.33\%} & \textbf{0.066} & -- & BLEU/chrF: 0.11 / 12.72 & 46.5\% \\
+\midrule
+TS-L ($T{=}1.0$) & EMA baseline               & 99.68\% & 0.173 & 0.333 & PPL (124M/M): \textbf{258.6} / \textbf{225.7} & 9.7\% \\
+TS-L ($T{=}1.0$) & Hybrid ($V{=}2048$)        & \textbf{99.93\%} & \textbf{0.038} & \textbf{0.080} & PPL (124M/M): 343.0 / 300.3 & 9.2\% \\
+TS-L ($T{=}1.0$) & Hybrid ($V{=}1024$)        & 99.87\% & 0.195 & 0.258 & PPL (124M/M): 355.7 / 310.4 & 8.4\% \\
+TS-L ($T{=}1.0$) & Hybrid ($V{=}512$)         & 99.81\% & 0.272 & 0.330 & PPL (124M/M): 345.8 / 301.3 & 7.8\% \\
+TS-L ($T{=}1.0$) & Hybrid ($V{=}512$, depth)  & 98.99\% & 0.341 & 0.408 & PPL (124M/M): 369.4 / 319.5 & \textbf{6.2\%} \\
+TS-L ($T{=}0.85^\dagger$) & EMA baseline      & 99.68\% & 0.173 & 0.333 & PPL (124M/M): \textbf{124.9} / \textbf{110.1} & 11.0\% \\
+TS-L ($T{=}0.85^\dagger$) & Hybrid ($V{=}2048$) & \textbf{99.93\%} & \textbf{0.038} & \textbf{0.080} & PPL (124M/M): 200.0 / 174.0 & 11.7\% \\
+TS-L ($T{=}0.85^\dagger$) & Hybrid ($V{=}1024$) & 99.87\% & 0.195 & 0.258 & PPL (124M/M): 178.9 / 156.9 & 10.8\% \\
+TS-L ($T{=}0.85^\dagger$) & Hybrid ($V{=}512$)  & 99.81\% & 0.272 & 0.330 & PPL (124M/M): 152.1 / 132.6 & 9.3\% \\
+TS-L ($T{=}0.85^\dagger$) & Hybrid ($V{=}512$, depth) & 98.99\% & 0.341 & 0.408 & PPL (124M/M): 260.6 / 229.6 & \textbf{7.7\%} \\
+\bottomrule
+\end{tabular}
+
+\footnotesize Columns: Stage~1 token accuracy (S1 Acc.) and MSE (S1 MSE), Stage~2 teacher-forced MSE (TF MSE), task metric (ROUGE-1/L, BLEU/chrF++, or GPT-2 124M/Medium perplexity), and consecutive word repetition (W-Rep). ``3s'' = 3-seed mean $\pm$ SD; $^\dagger$nucleus sampling (top-$p{=}0.9$); ``depth'' = uniform dead-code revival + fine-level dropout. Bold marks the best score in each block.
+\end{table}
+\clearpage
+\section{Codebook controls and prediction errors}\label{sec:ema-ablations}
+\paragraph{Why EMA stays ahead on Large TinyStories.}
+Two diagnostic probes explain why OMP underperforms on an already-saturated 8k-vocab task:
+\begin{enumerate}
+    \item \textbf{Codebook crowding:} At $V{=}2048$, the four OMP levels (8--11) flip $2$--$3\times$ more often than EMA under noise, lifting the overall mean flip rate from $4.15\%$ to $8.61\%$ because packing more candidates onto the sphere narrows the margin between top-1 and top-2 atoms. Shrinking only the OMP codebooks to $V{=}512$ removes those extra flips ($4.06\%$) and closes $64\%$ of the nucleus-sampling perplexity gap (lowering perplexity from $200.0$ to $152.1$, versus $124.9$ for EMA), albeit at the cost of OMP's MSE edge. Tellingly, the intermediate $V{=}1024$ model achieves the \emph{best} training-time metrics (lowest flip rate $3.64\%$ and highest teacher-forced accuracy $62.7\%$) yet worse free-running perplexity than $V{=}512$ ($178.9$ vs.\ $152.1$), showing that low flip rate is a necessary guardrail rather than a sufficient proxy for generation quality.
+    \item \textbf{Coarse-level collapse:} Across all three Large TinyStories hybrids, coarse levels 2--4 remain severely under-used ($1$--$28\%$ codebook utilization vs.\ EMA's $25$--$84\%$), shifting up to half of all token resolution onto the final level. Introducing uniform dead-code revival (resetting unused codes during training) together with fine-level dropout restores utilization on levels 2--4 to $70$--$95\%$ and yields the lowest word repetition; nevertheless, it worsens perplexity (Table~\ref{tab:scale}) because uniform revival also activates too many codes on the two coarsest root levels, making early Stage~2 predictions harder.
+\end{enumerate}
+\subsection*{Alternatives to sparse coding on XSum}
+Gain-shape EMA~\cite{sabin1984gainshape,kim2026gsrq} reached 60.56\% teacher-forced accuracy. In that evaluation, each prediction uses the true preceding codes. During generation, the model must use its own predictions. Table~\ref{tab:phase3} shows how the ranking changes.
+
+An XSum rollout-drift probe ($N{=}512$) clarifies why these alternatives break down. Collapsed codebooks appear deceptively stable under self-conditioning only because Stage~2 emits near-constant codes (\emph{dead-code inertia}, $67$--$89\%$ retention); once plain cosine backpropagation activates those levels, rollout drift becomes severe ($15.7\%$ retention at level 8 and cumulative MSE $1.541$). By contrast, live $s{=}1$ OMP stays active while retaining $86.3\%$ of level-6 accuracy, even though three EMA variants surpass it on one-step teacher-forced accuracy ($59.6$--$60.6\%$ vs.\ $48.2\%$) while still trailing in free-running generation.
+
+\paragraph{One pure-EMA improvement.}
+Applying our TinyStories finding selectively does yield one genuine pure-EMA gain: pairing \textbf{tapered codebook sizing} ($V{=}512$ on levels 0--1, $1024$ on levels 2--3, $2048$ on levels 4--5, and $4096$ on levels 6--8) with \textbf{root-sparing revival} (reviving dead codes on levels 2--8 while exempting root levels 0--1). This combination halves Stage~1 MSE ($0.213$) and is the only pure-EMA variant to outperform the baseline under both greedy and sampled decoding, achieving the highest sampled ROUGE-2 ($1.41$). Combining it with $s{=}1$ OMP further helps greedy decoding ($9.0\%$ repeat), though it trails under $T{=}0.7$ sampling.
+\subsection*{Predicting a second atom}
+At a cosine cap of 0.60, we observed no negative weights in the two-atom experiment. Conditioning the second atom on the first also reduced weight mean squared error by 12.3\%.
+\clearpage
+\section{Depth and sparsity on news summaries}
+\begin{table}[!ht]
+\centering
+\caption{EMA ablations (top) and multi-atom OMP ($s{=}2$--$8$) on XSum ($L{=}48$, middle) and CNN/DailyMail ($L{=}64$, bottom), evaluated on $N{=}256$ test articles. Latency (\emph{ms}) is NCM rollout time per summary on Apple Metal GPU (excluding the frozen GPT-2 prefix encoder).}
+\label{tab:phase3}
+\scriptsize
+\setlength{\tabcolsep}{1.4pt}
+\begin{tabular}{lcrrrrrrr}
+\toprule
+Model & $K$ & Params & S1 Acc & TF Acc & Greedy R1/R2/RL & G-Rep & Sampled R1/R2/RL & ms \\
+\midrule
+EMA baseline (3 seeds)        & 9 & 52.0M & 90.84\% & --      & 11.52/1.60/9.71  & 36.8\% & 13.51/1.28/10.65 & 12.2 \\
+Spherical cosine EMA          & 9 & 52.0M & 90.40\% & 60.46\% & 11.44/1.79/9.61  & 35.9\% & 12.65/0.98/10.00 & -- \\
+Grad Euclidean 1-NN (L6--8)   & 9 & 52.0M & 83.12\% & 59.58\% &  9.54/1.53/8.44  & 53.6\% & 11.58/1.23/9.58  & -- \\
+Tapered-$V$ EMA (root-sparing)& 9 & $\sim$52M & 91.33\% & 52.04\% & 12.08/1.50/10.20 & 36.3\% & 13.88/\textbf{1.41}/10.98 & -- \\
+Gain-shape EMA (cos + $\alpha$)& 9 & 52.0M & 91.58\% & \textbf{60.56\%} & 10.35/1.57/8.85 & 41.3\% & 12.88/1.11/10.02 & -- \\
+Grad cosine 1-NN (L6--8)      & 9 & 52.0M & 88.72\% & 42.18\% &  7.84/1.27/7.12  & 60.2\% & 10.99/1.17/8.94  & -- \\
+Tapered-$V$ + OMP ($s{=}1$)   & 9 & $\sim$52M & --      & 50.80\% & 14.31/1.45/11.78 &  \textbf{9.0\%} & 13.07/1.06/10.35 & -- \\
+\midrule
+Signed Hybrid ($s{=}1$, 3s)   & 9 & 52.0M & 92.98\% & 48.17\% & 13.85/1.42/11.28 & 22.3\% & 14.04/1.12/11.00 & 12.0 \\
+OMP ($s{=}2$, indep., s0)     & 9 & 54.4M & 94.77\% & 37.72\% & 14.56/1.39/12.07 & 13.6\% & 14.21/0.73/10.91 & 12.6 \\
+OMP ($s{=}2$, coupled, s0)    & 9 & 56.1M & 94.77\% & 38.73\% & 15.48/1.34/12.50 & 14.4\% & 14.58/0.73/10.90 & 12.5 \\
+EMA ($K{=}6$, s0)             & 6 & 47.5M & 88.46\% & 60.04\% & 10.77/1.34/9.08  & 42.0\% & 12.38/1.22/9.99  &  8.2 \\
+OMP ($s{=}2$, coupled, 3s)    & 6 & 51.5M & 94.53\% & 47.22\% & 15.90/1.48/12.77 & 12.7\% & 14.52/0.80/11.31 &  8.4 \\
+OMP ($s{=}4$, coupled, s0)    & 6 & 59.8M & 95.33\% & 34.00\% & 17.20/1.26/13.67 & 13.6\% & 15.13/0.68/11.81 &  8.7 \\
+\textbf{OMP ($s{=}4$, coupled, 3s)}& \textbf{5} & 54.2M & 95.31\% & 39.89\% & \textbf{16.83}/\textbf{1.82}/13.57 & 12.8\% & 15.77/0.82/12.03 & 7.2 \\
+OMP ($s{=}4$, shared, s0)     & 5 & 47.8M & 95.33\% & 41.53\% & 16.49/1.66/13.55 & 13.3\% & 15.65/0.84/12.27 &  7.2 \\
+OMP ($s{=}6$, shared, s0)     & 5 & 48.0M & 95.67\% & 30.85\% & 15.67/1.19/12.71 & 22.5\% & \textbf{16.21}/0.88/12.18 & 7.7$^*$ \\
+OMP ($s{=}8$, shared, s0)     & 5 & 48.2M & \textbf{95.70\%} & 23.92\% & 17.15/1.64/\textbf{14.15} & 16.4\% & 16.05/0.85/\textbf{12.56} & 7.8$^*$ \\
+OMP ($s{=}4$, coupled, s0)    & \textbf{4} & 52.7M & 95.33\% & 45.32\% & 17.07/1.30/13.43 &  9.8\% & 15.54/0.65/11.95 & \textbf{5.8} \\
+OMP ($s{=}4$, shared, s0)     & \textbf{4} & \textbf{46.3M} & 95.33\% & 45.22\% & 16.85/1.37/13.60 & 11.4\% & 15.21/0.68/11.45 & \textbf{5.8} \\
+\midrule
+CNN/DM EMA ($K{=}9$)          & 9 & 52.0M & 92.41\% & 50.94\% &  8.80/0.51/6.95  & 39.8\% & 12.11/0.48/8.58  & -- \\
+CNN/DM Hybrid ($s{=}1, K{=}9$)& 9 & 52.0M & 94.83\% & 38.13\% & 11.82/0.51/8.98  & 25.7\% & 13.61/0.41/9.17  & -- \\
+CNN/DM OMP ($s{=}2, K{=}6$ 3+3) & 6 & \textbf{51.5M} & 96.30\% & 38.36\% & \textbf{15.21}/0.79/11.01 & 14.6\% & 14.78/\textbf{0.50}/10.00 & -- \\
+CNN/DM OMP ($s{=}4, K{=}5$)   & \textbf{5} & 54.2M & \textbf{97.05\%} & 36.57\% & 13.35/\textbf{0.83}/10.51 & 13.7\% & 15.52/0.45/10.45 & -- \\
+\textbf{CNN/DM OMP ($s{=}4, K{=}6$ 4+2)}& 6 & 55.7M & 97.04\% & 33.88\% & 15.19/0.74/\textbf{11.25} & \textbf{13.2\%} & \textbf{15.93}/0.47/\textbf{10.88} & -- \\
+\bottomrule
+\end{tabular}
+
+\footnotesize Columns: hierarchy depth $K$, total parameters, Stage~1 accuracy (S1 Acc), Stage~2 teacher-forced accuracy (TF Acc), greedy and sampled ($T{=}0.7$) ROUGE-1/2/L, greedy word repetition (G-Rep), and rollout latency (ms). ``3s'' = 3-seed mean; ``s0'' = seed~0; ``3+3'' / ``4+2'' = EMA + OMP level split; $^*$paired warmed-GPU check ($K{=}9$ EMA $13.13$~ms, $K{=}5, s{=}4$ shared $7.51$~ms). End-to-end latency (incl.\ GPT-2): $17.48$~ms ($K{=}9$ EMA) vs.\ $12.51$~ms ($K{=}5, s{=}4$) and $11.09$~ms ($K{=}4, s{=}4$).
+\end{table}
+\clearpage
+\section{Sampling and memory}\label{sec:tails}
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=\textwidth]{figures/figure2.png}
+\caption{\textbf{(a)} XSum depth-vs.-sparsity Pareto frontier (uncontended AC-power MPS NCM rollout latency vs.\ greedy ROUGE-1): cutting depth degrades EMA (reducing $K$ from $9$ to $6$), whereas concentrating $s{=}4$ OMP onto two fine levels ($K{=}5$ or $4$) delivers both faster rollouts ($1.7$--$2.1\times$) and higher quality, with shared-classifier heads keeping total parameters below EMA. \textbf{(b)} Zero-training greedy tail-slot refinement ($T_{\text{tail}}{=}0.0$) during $T{=}0.7$ sampling raises ROUGE-2 by $66$--$74\%$ and lowers external GPT-2-Medium PPL below sampled $K{=}9$ EMA on both XSum and CNN/DailyMail.}
+\label{fig:pareto}
+\end{figure}
+
+At batch size 32, shorter hierarchies with a shared prediction head reduced the fp32 weight and buffer footprint by 13--17\%. Peak training memory fell by 21--27\% because training processes the concatenated levels. At inference, final decoder logits dominate memory use, and peak usage fell by 3--4\%.
+
+\paragraph{Greedy tail-slot refinement during sampling.}
+We sampled coarse levels and the first atom at $T=0.7$, then chose the most probable atom at each remaining slot. Compared with sampling every slot, this reduced GPT-2 Medium perplexity on all 12 checkpoints in Figure~\ref{fig:pareto}(b). For $K=5$, $s=4$, sampled ROUGE-2 rose by 66--74\% on XSum and CNN/DailyMail (Table~\ref{tab:audit}).
+
+\paragraph{Higher sparsity ($s{=}6, 8$) and $L{=}64$ coarse levels.}
+On XSum, each additional pair of slots added 0.21M parameters and less than 0.3 ms of latency. At eight atoms and $\tau=0.60$, we observed no negative weights. The 95th percentile of pairwise coherence was at most 0.168. Reconstruction gains leveled off beyond four atoms, while final-level flip rates nearly quadrupled. For longer CNN/DailyMail targets, adding a fourth coarse level improved greedy scores (Table~\ref{tab:phase3}).
+\clearpage
+\section{Quality metrics and larger models}
+\begin{table}[!ht]
+\centering
+\caption{Independent quality audit on greedy XSum (seed~0) and CNN/DailyMail summaries ($N{=}256$). Semantic similarity (\emph{Sem.\ Cos}) and external perplexity (\emph{PPL}) are scored with a frozen GPT-2-Medium ($355$M) model.}
+\label{tab:audit}
+\scriptsize
+\setlength{\tabcolsep}{2.2pt}
+\begin{tabular}{llrrrrrr}
+\toprule
+Dataset & Model & S1 Acc & R1/RL & Sem.\ Cos $\uparrow$ & Dist-3 $\uparrow$ & Bigram/Word Rep.\ $\downarrow$ & PPL \\
+\midrule
+XSum   & EMA ($K{=}9$)               & 90.9\% & 11.79/9.80  & 0.9881 & 0.644 & 21.9/38.7\% & \textbf{486.5} \\
+XSum   & Hybrid ($s{=}1, K{=}9$)     & 93.1\% & 13.37/10.95 & 0.9913 & 0.757 &  9.6/22.9\% & 863.4 \\
+XSum   & OMP ($s{=}2, K{=}6$)        & 94.6\% & 16.00/12.84 & 0.9920 & \textbf{0.772} & \textbf{3.1}/11.9\% & 956.4 \\
+XSum   & \textbf{OMP ($s{=}4, K{=}5$)} & 95.3\% & \textbf{17.22}/13.85 & \textbf{0.9923} & 0.654 & 6.1/11.0\% & 596.7 \\
+XSum   & OMP ($s{=}4, K{=}5$ shared) & 95.3\% & 16.49/13.55 & 0.9914 & 0.649 & 7.8/13.3\% & 559.6 \\
+XSum   & OMP ($s{=}8, K{=}5$ shared) & \textbf{95.7\%} & 17.15/\textbf{14.15} & 0.9902 & 0.562 & 8.2/16.4\% & 620.3 \\
+XSum   & OMP ($s{=}4, K{=}4$)        & 95.3\% & 17.07/13.43 & 0.9915 & 0.650 & 5.6/\textbf{9.8\%} & 733.6 \\
+\midrule
+CNN/DM & EMA ($K{=}9$)               & 92.4\% &  8.80/6.95  & 0.9776 & 0.624 & 28.0/39.8\% & \textbf{268.7} \\
+CNN/DM & Hybrid ($s{=}1, K{=}9$)     & 94.8\% & 11.82/8.98  & 0.9882 & \textbf{0.749} & 14.7/25.7\% & 553.6 \\
+CNN/DM & OMP ($s{=}2, K{=}6$ 3+3)  & 96.3\% & \textbf{15.21}/11.01 & \textbf{0.9893} & 0.647 & \textbf{8.6}/14.6\% & 412.6 \\
+CNN/DM & OMP ($s{=}4, K{=}5$)        & \textbf{97.1\%} & 13.35/10.51 & 0.9892 & 0.434 & 15.9/13.7\% & 348.4 \\
+CNN/DM & \textbf{OMP ($s{=}4, K{=}6$ 4+2)} & 97.0\% & 15.19/\textbf{11.25} & 0.9886 & 0.555 & 9.6/\textbf{13.2\%} & 422.3 \\
+\bottomrule
+\end{tabular}
+
+\footnotesize Dist-3 is the share of unique 3-word phrases; Bigram/Word Rep.\ reports within-summary bigram and consecutive-word repetition. Under $T{=}0.7$ sampling, keeping tail slots greedy (tail $T{=}0$) lowers external PPL below EMA on both tasks: XSum reaches $1{,}039$ ($K{=}5, s{=}4$) and $997$ ($K{=}5, s{=}8$) vs.\ $1{,}251$ for EMA; CNN/DM reaches $665$ ($K{=}5, s{=}4$) and $724$ ($K{=}6$ 4+2) vs.\ $1{,}131$ for EMA.
+\end{table}
+
+\begin{table}[!ht]
+\centering
+\caption{$100$M-scale ($12$L, $d{=}768$) training on L40S GPUs for conditional XSum ($N{=}256$, matched $7{,}500$ steps at batch size $128$) and unconditional $L{=}128$ TinyStories (TS, $4.8$ epochs). Times measure end-to-end XSum inference on Apple MPS at batch size one and generator rollout for TinyStories.}
+\label{tab:scale100m}
+\scriptsize
+\setlength{\tabcolsep}{2pt}
+\begin{tabular}{llrrrrrr}
+\toprule
+Task & Model & $K$ & Params & Quality / Stage~1 & Rep.\ $\downarrow$ & Train & Time (ms) \\
+\midrule
+XSum ($L{=}48$) & EMA baseline & 9 & 100.0M & R1/2/L \textbf{23.51/5.79/18.87} & 7.5\% & 136m & 111.1 \\
+XSum ($L{=}48$) & SNCM ($s{=}4$, shared) & \textbf{5} & \textbf{99.5M} & R1/2/L 22.27/4.35/17.62 & \textbf{4.2\%} & \textbf{112m} & \textbf{68.6} \\
+\midrule
+TS ($L{=}128$) & Official EMA & 12 & -- & More grammatical (8k) & -- & -- & 104.7 \\
+TS ($L{=}128$) & SNCM ($s{=}4$) & \textbf{6} & 100.4M & S1 99.97\% (MSE 0.062) & 2.6\% & -- & \textbf{69.6} \\
+\bottomrule
+\end{tabular}
+
+\footnotesize On XSum, greedy external PPL is $263$ (EMA) vs.\ $442$ (SNCM), while tail-greedy decoding cuts SNCM sampled PPL by $33.6\%$ (from $1{,}164$ down to $772$). On $L{=}128$ TinyStories (TS), $K{=}6, s{=}4$ compresses Stage~2 context from $641$ down to $273$ concept positions ($1.50\times$ faster rollout); MSE is relative Stage~1 MSE.
+\end{table}
+\clearpage
+\section{Translation and code generation}
+Outside news, we evaluate \texttt{CodeSearchNet} Python~\cite{husain2019codesearchnet} ($32$k docstring prompts to $10$--$63$-token functions, tested on $1{,}000$ unseen-repository functions) with frozen \texttt{Qwen3-0.6B} prefixes.
+
+\begin{table}[!ht]
+\centering
+\caption{Generalization beyond news: WMT14 German-to-English translation (\texttt{newstest2014}, $N{=}3{,}003$) and unseen-repository Python code generation (\texttt{CodeSearchNet}, $N{=}1{,}000$). Paired values show greedy / sampled ($T{=}0.7$) scores.}
+\label{tab:transfer}
+\scriptsize
+\setlength{\tabcolsep}{1.5pt}
+\begin{tabular}{llrrrrrr}
+\toprule
+Task & Model & S1 Acc & TF MSE & Primary & Secondary & Rep.\ (G/S) & ms \\
+\midrule
+WMT14 (8k)  & EMA ($K{=}11$)             & 97.68\% & --    & chrF++ \textbf{15.29} & BLEU \textbf{0.25} & \textbf{38.3\%} & -- \\
+WMT14 (8k)  & Hybrid ($s{=}1, K{=}11$)   & \textbf{99.33\%} & -- & chrF++ 12.72 & BLEU 0.11 & 46.5\% & -- \\
+WMT14 (50k) & EMA ($K{=}9$)              & 80.09\% & 0.436 & chrF++ 13.04/14.21 & BLEU \textbf{0.19}/\textbf{0.22} & 32.6/19.5\% & 14.7 \\
+WMT14 (50k) & OMP ($s{=}2, K{=}6$)       & 85.54\% & 0.289 & chrF++ 13.37/14.80 & BLEU 0.15/0.16 & 9.2/4.5\% & 12.8$^\dagger$ \\
+WMT14 (50k) & \textbf{OMP ($s{=}4, K{=}5$)} & \textbf{86.70\%} & \textbf{0.163} & chrF++ \textbf{14.30}/\textbf{15.20} & BLEU 0.15/0.15 (0.19$^*$) & \textbf{5.9/2.4\%} & \textbf{12.6} \\
+\midrule
+Python (50k)& EMA ($K{=}9$)              & 96.55\% & 0.432 & BLEU 9.82/9.67 & \texttt{def} 93.3\%, AST \textbf{1.5\%} & 18.4/11.3\% & 16.4 \\
+Python (50k)& \textbf{OMP ($s{=}2, K{=}6$)} & 97.71\% & 0.198 & BLEU \textbf{10.84}/\textbf{9.93} & \texttt{def} \textbf{98.5\%}, AST 1.0\% & \textbf{4.9/3.0\%} & \textbf{13.5} \\
+Python (50k)& OMP ($s{=}4, K{=}5$)       & \textbf{97.99\%} & \textbf{0.136} & BLEU 6.97/7.59 & \texttt{def} 97.8\%, AST 0.3\% & 8.4/3.4\% & -- \\
+\bottomrule
+\end{tabular}
+
+\footnotesize WMT14 compares the 8k raw-prefix setup against a 50k vocabulary with a frozen \texttt{Qwen3-0.6B} encoder; Python uses the same 50k + \texttt{Qwen3-0.6B} setup. Rep.\ (G/S) is greedy / sampled word repetition; \texttt{def} and \texttt{AST} report valid function headers and \texttt{ast.parse} pass rates. $^\dagger$Measured on step-2000 checkpoint; $^*$tail-greedy sampling (tail $T{=}0$) lifts WMT14 $K{=}5, s{=}4$ BLEU to $0.19$ (chrF++ $15.15$, rep.\ $3.4\%$).
+\end{table}
+\subsection*{Standalone French-to-English models}
+To test whether SNCM can surpass deeper EMA baselines at full production scale without an external frozen language model, we train standalone $12$-layer ($d_{\text{model}}{=}768$, $12$ heads) Option-A translators on $4.5$M deduplicated WMT14 French-to-English pairs~\cite{bojar2014wmt} using the shared $151{,}680$-token Qwen3 BPE vocabulary~\cite{qwen2025qwen3}. Each model ingests up to $96$ French prefix tokens via a trainable embedding table initialized from PCA-$384$ projections of Qwen3 embeddings and generates $L{=}64$ English target tokens in parallel. Stage~1 English tokenizers ($d{=}384$, six encoder layers, one decoder layer, $V{=}4096$ on EMA levels) are trained for $25{,}000$ steps at effective batch size $256$ with NCM's translation regularizers: fine-level dropout (probability $0.5$, minimum one level kept), pre-quantization dropout ($0.25$), and a learned $1$-position global anchor at Level~0. Stage~2 generators train for $50{,}000$ steps (and $60{,}000$ for \texttt{k7\_s4}) at effective batch size $256$ on L40S GPUs with $10\%$ French prefix dropout to enable Classifier-Free Guidance (CFG)~\cite{ho2022cfg}, and are evaluated on all $3{,}003$ canonical \texttt{newstest2014} pairs via cased and lowercase SacreBLEU~\cite{post2018sacrebleu}, chrF++~\cite{popovic2017chrf}, word repetition, and matched GPT-2-Medium perplexity (Table~\ref{tab:fren} and Figure~\ref{fig:fren}).
+\clearpage
+\section{French-to-English diagnostics}
+\begin{table}[!ht]
+\centering
+\caption{Production-scale standalone WMT14 French-to-English results on full \texttt{newstest2014} ($N{=}3{,}003$, L40S training and inference; $+{\text{CFG}}$ and GPT-2-Medium corpus PPL from matched Apple MPS \texttt{bfloat16} sweep). The guided scores precede duplicate removal. The seven-level timing uses soft decisions throughout. Human reference GPT-2-Medium corpus PPL is $35.4$ ($H{=}7.34$).}
+\label{tab:fren}
+\scriptsize
+\setlength{\tabcolsep}{1.6pt}
+\begin{tabular}{lrrrrrrrrr}
+\toprule
+Model ($T$ pos, non-emb params) & $K$ & S1 Acc & Hard & Soft Best & $+{\text{CFG}}$ (lc) & chrF++ & Rep & PPL$^\dagger$ & L40S Inf / Train \\
+\midrule
+\texttt{k7\_s4} ($165$, $139.0$M, 60k) & \textbf{7} & \textbf{97.26\%} & 14.84 & 17.37$^*$ & 17.38 (17.97) & 44.90 & 5.3\% & -- & \textbf{2.83 ms} / \textbf{1.07 s} \\
+\texttt{k11\_ema} ($313$, $120.3$M, 50k) & 11 & 93.90\% & 17.72 & 20.96$^*$ & 21.12 (21.79) & 47.78 & \textbf{1.8\%} & \textbf{220.9} & 4.23 ms / 1.66 s \\
+\textbf{\texttt{k8\_s2\_v2k} ($193$, $115.0$M, 50k)} & 8 & 96.80\% & \textbf{17.81} & \textbf{21.25} & \textbf{21.79 (22.51)} & \textbf{49.19} & 2.3\% & 234.8 & \textbf{3.14 ms} / \textbf{1.15 s} \\
+\bottomrule
+\end{tabular}
+
+\footnotesize Total parameters (including $58.2$M PCA-$384$ prefix embeddings): $197.3$M (\texttt{k7\_s4}, $5$ EMA + $2$ $s{=}4$ OMP, $V{=}4096$), $178.6$M (\texttt{k11\_ema}, $11$ EMA), and $173.3$M (\texttt{k8\_s2\_v2k}, $6$ EMA + $2$ $s{=}2$ OMP, $V_{\text{OMP}}{=}2048$, position-weighted CE). $^*$Best $\text{CFG}{=}0$ mode is \texttt{hardL0+soft} for \texttt{k7\_s4} ($16.48$ under \texttt{soft\_all}) and \texttt{k11\_ema} ($20.35$ under \texttt{soft\_ema}), and \texttt{soft\_all} for \texttt{k8\_s2\_v2k} ($21.11$ BLEU, $2.1\%$ rep under \texttt{hardL0+soft}). CFG sweep peaks at $w{=}0.50$ for \texttt{k7\_s4} and $w{=}0.25$ for \texttt{k11\_ema} and \texttt{k8\_s2\_v2k}. $^\dagger$Corpus GPT-2-Medium PPL at $w{=}0.25$; at $w{=}0$, PPL is $229.8$ (\texttt{k11\_ema}) vs.\ $253.7$ (\texttt{k8\_s2\_v2k}).
+\end{table}
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=\textwidth]{figures/figure3_wmt14_fren.png}
+\caption{\textbf{(a)} Forensic oracle-swap audit on \texttt{k7\_s4} (step $60{,}000$, $N{=}256$ MPS) isolating two cliffs -- overloaded Level~5 ($-32.24$ BLEU) and steep coarse EMA drift ($-28.23$ BLEU) -- while confirming that continuous weight regression $\hat{\alpha}$ ($-0.17$ BLEU) and Level~6 are healthy and that slot~4 adds only $+0.10$ BLEU. \textbf{(b)} Matched WMT14 Fr$\to$En learning curves ($N{=}512$ dev slice through step $45{,}000$) and full \texttt{newstest2014} ($N{=}3{,}003$) showdown at step $50{,}000$: \texttt{k8\_s2\_v2k} overtakes \texttt{k11\_ema} on both cased BLEU and chrF++ at $1.35\times$ faster inference and $1.44\times$ faster training.}
+\label{fig:fren}
+\end{figure}
+The seven-level model scored 89.72 BLEU with target codes and 89.55 with predicted weights and target atoms. The largest losses came from predicting the first sparse level and the coarse codes. This diagnostic uses target information unavailable at inference.
+
+\clearpage
+\section{Held-out comparisons}\label{sec:intervals}
+Differences are SNCM minus EMA. We resampled paired examples 1,000 times. The translation intervals describe mean sentence differences. Corpus scores aggregate matches across the test set and can give a different result.
+
+\begin{table}[!ht]
+\caption{Translation without guidance after duplicate removal.}\label{tab:controls}
+\begin{center}\small
+\setlength{\tabcolsep}{5pt}\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{@{}lrrrr@{}}\toprule
+Dataset & Metric & Corpus & Sentence mean & 95\% interval \\\midrule
+FLORES-200 & BLEU & $+1.27$ & $+0.95$ & $[+0.48, +1.41]$ \\
+FLORES-200 & chrF++ & $+1.66$ & $+1.50$ & $[+1.13, +1.87]$ \\
+WMT15 & BLEU & $+0.69$ & $+0.19$ & $[-0.43, +0.87]$ \\
+WMT15 & chrF++ & $+1.21$ & $+0.98$ & $[+0.41, +1.61]$ \\
+OPUS-100 & BLEU & $-0.05$ & $+0.05$ & $[-0.44, +0.52]$ \\
+OPUS-100 & chrF++ & $+0.60$ & $+0.62$ & $[+0.18, +1.06]$ \\
+\bottomrule\end{tabular}\end{center}
+\end{table}
+
+\subsection*{Summarization}
+Each comparison uses 1,000 held-out articles and duplicate removal. Soft decoding uses temperatures 0.70 and 0.50 for coarse and sparse levels. The guided CNN/DailyMail run uses 0.60 and 0.50 with guidance weight 0.25. Brackets give paired 95\% intervals.
+
+\begin{center}\small
+\setlength{\tabcolsep}{5pt}\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{@{}lrrr@{}}\toprule
+Dataset & Decoding & ROUGE-1 & ROUGE-2 \\\midrule
+XSum, initial & Hard & $-4.93\ [-5.67, -4.15]$ & $-1.28\ [-1.79, -0.83]$ \\
+XSum, initial & Soft & $-3.28\ [-3.90, -2.68]$ & $-1.34\ [-1.75, -0.94]$ \\
+XSum, revised & Hard & $-2.77\ [-3.47, -2.02]$ & $-0.69\ [-1.18, -0.18]$ \\
+XSum, revised & Soft & $-1.52\ [-2.17, -0.88]$ & $-0.39\ [-0.88, +0.04]$ \\
+CNN/DailyMail & Hard & $-0.35\ [-0.83, +0.11]$ & $-0.18\ [-0.36, +0.01]$ \\
+CNN/DailyMail & Soft & $-0.90\ [-1.29, -0.46]$ & $-0.35\ [-0.52, -0.18]$ \\
+CNN/DailyMail & Guided & $-0.85\ [-1.23, -0.42]$ & $-0.40\ [-0.57, -0.24]$ \\
+\bottomrule\end{tabular}\end{center}
+\subsection*{Latency}
+We measured speed separately on Apple MPS. On XSum, the revised model achieved end-to-end speedups of $1.43\times$ at batch size one and $1.42\times$ at batch size 16. At batch size 16 on CNN/DailyMail, generation took 40.5 ms per summary for SNCM and 59.6 ms for EMA. Including the encoder increased those times to 47.7 and 65.8 ms.
