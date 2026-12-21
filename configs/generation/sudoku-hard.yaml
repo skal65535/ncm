@@ -1,5 +1,5 @@
 # Reuse the released model configuration. No metrics are computed.
-model_config: ../../config/eval/sudoku-hard.yaml
+model_config: ../eval/sudoku-hard.yaml
 checkpoint_dir: artifacts/sudoku/hard
 data_dir: data/sudoku/hard
 split: test

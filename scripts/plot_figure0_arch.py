@@ -157,7 +157,7 @@ def main():
     el.append("</svg>")
 
     svg_path = os.path.join(ROOT, "artifacts", "track_a_omp_s2", "figure0_arch.svg")
-    png_path = os.path.join(ROOT, "figure0_arch.png")
+    png_path = os.path.join(ROOT, "paper", "figures", "figure0_arch.png")
     os.makedirs(os.path.dirname(svg_path), exist_ok=True)
     with open(svg_path, "w") as f:
         f.write("\n".join(el))

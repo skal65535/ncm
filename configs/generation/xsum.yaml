@@ -1,5 +1,5 @@
 # Reuse the released model configuration. No metrics are computed.
-model_config: ../../config/eval/xsum.yaml
+model_config: ../eval/xsum.yaml
 checkpoint_dir: artifacts/xsum
 data_dir: data/xsum
 split: test

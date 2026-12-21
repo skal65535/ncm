@@ -1,8 +1,9 @@
 # SNCM: Sparse Next-Concept Modeling
+[Project handoff](docs/STATUS.md) · [Architecture](docs/architecture.md) · [Reproduction](docs/reproduction.md)
 
 > **Branch `sncm`** — Sparse Next-Concept Modeling extension of [Next-Concept Modeling (NCM)](#next-concept-modeling) using coherence-bounded dictionaries and batched Cholesky Orthogonal Matching Pursuit (OMP).
 
-- **Paper (PDF):** [sncm.pdf](https://huggingface.co/skal65535/ncm-omp-xsum/resolve/main/sncm.pdf) (v3; source: [`main.tex`](main.tex) / [`sncm.pdf`](sncm.pdf))
+- **Paper (PDF):** [sncm.pdf](https://huggingface.co/skal65535/ncm-omp-xsum/resolve/main/sncm.pdf) (v3; source: [`main.tex`](paper/main.tex) / [`sncm.pdf`](paper/sncm.pdf))
 - **Live Interactive Demo:** [huggingface.co/spaces/skal65535/sncm-demo](https://huggingface.co/spaces/skal65535/sncm-demo) (direct links: [#fr-en-demo](https://huggingface.co/spaces/skal65535/sncm-demo#fr-en-demo) · [#bbc-race](https://huggingface.co/spaces/skal65535/sncm-demo#bbc-race) · [#benchmarks](https://huggingface.co/spaces/skal65535/sncm-demo#benchmarks))
 - **Checkpoints:** [huggingface.co/skal65535/ncm-omp-xsum](https://huggingface.co/skal65535/ncm-omp-xsum)
 
@@ -13,11 +14,12 @@
 
 ### Local Interactive Demo & Tests
 ```bash
+# Install development dependencies and run the test suite
+python -m pip install -r requirements-dev.txt
+python -m pytest -q tests/
+
 # Run the interactive SNCM playground (BBC Summarization, WMT14 De→En & Fr→En K=8 vs K=11, TinyStories 12L, Sudoku 40M, Neural X-Ray)
 python demo/app.py --host 127.0.0.1 --port 8765
-
-# Run the unit test suite (158 tests)
-pytest -q tests/
 ```
 
 ---
@@ -82,12 +84,12 @@ Weights and tokenized datasets are hosted in the [NCM Hugging Face collection](h
 ## Installation
 
 ```bash
-git clone https://github.com/HazyResearch/ncm.git
+git clone --branch sncm https://github.com/skal65535/ncm.git
 cd ncm
 pip install -r requirements.txt
 ```
 
-Python 3.10 or newer and a CUDA-capable PyTorch installation are recommended.
+The development suite is tested with Python 3.12. The released NCM inference CLI uses CUDA. See [reproduction notes](docs/reproduction.md) for the SNCM experiments.
 
 ## Generation
 
@@ -111,6 +113,8 @@ Inference uses BF16 by default; add `--precision fp32` to use FP32.
 
 ## Evaluation
 
+The launcher passes an explicit list of shard files and a run identifier. Sudoku cell accuracy uses 81 cells as its denominator. Missing cells count as errors and overlong predictions receive zero cell credit.
+
 Download all released checkpoints and evaluation inputs:
 
 ```bash
@@ -122,16 +126,16 @@ Then run:
 
 ```bash
 # XSum or WMT14: <task> is xsum or wmt14
-python evaluate.py --config config/eval/<task>.yaml --checkpoint-dir artifacts/<task> --data-dir data/<task>
+python evaluate.py --config configs/eval/<task>.yaml --checkpoint-dir artifacts/<task> --data-dir data/<task>
 
 # Sudoku: <difficulty> is easy, medium or hard
-python evaluate.py --config config/eval/sudoku-<difficulty>.yaml --checkpoint-dir artifacts/sudoku/<difficulty> --data-dir data/sudoku/<difficulty>
+python evaluate.py --config configs/eval/sudoku-<difficulty>.yaml --checkpoint-dir artifacts/sudoku/<difficulty> --data-dir data/sudoku/<difficulty>
 
 # Unconditional text: <dataset> is tinystories or owt
-python evaluate.py --config config/eval/<dataset>.yaml --checkpoint-dir artifacts/<dataset>
+python evaluate.py --config configs/eval/<dataset>.yaml --checkpoint-dir artifacts/<dataset>
 
 # LM1B: <size> is small, medium or large
-python evaluate.py --config config/eval/lm1b-<size>.yaml --checkpoint-dir artifacts/lm1b/<size>
+python evaluate.py --config configs/eval/lm1b-<size>.yaml --checkpoint-dir artifacts/lm1b/<size>
 ```
 
 Evaluation runs one shard per visible GPU, merges the predictions, and prints task-specific scores. Add `--gpus 0` to use one GPU, or `--cfg <scale>` for classifier-free guidance on XSum and WMT14.
@@ -165,10 +169,10 @@ Results below use BF16, no guidance, and one H100 80GB. XSum/WMT14 use `--bs 16`
 ## Benchmarking
 
 ```bash
-python benchmark.py --config config/benchmark/<task>.yaml
+python benchmark.py --config configs/benchmark/<task>.yaml
 ```
 
-Use the same task names as in `config/eval/`. Defaults are 1,024 samples, batch size 16, BF16, and three timed repetitions after warmup. Timing includes input preparation through decoded text; model loading, compilation and warmup are excluded. Add `--precision fp32` to use FP32, or set `benchmark.samples: null` to time a full conditional test split. Results and settings are saved under `outputs/benchmark/`.
+Use the same task names as in `configs/eval/`. Defaults are 1,024 samples, batch size 16, BF16, and three timed repetitions after warmup. Timing includes input preparation through decoded text; model loading, compilation and warmup are excluded. Add `--precision fp32` to use FP32, or set `benchmark.samples: null` to time a full conditional test split. Results and settings are saved under `outputs/benchmark/`.
 
 Measured on one NVIDIA H100 80GB with BF16, PyTorch 2.11, CUDA 12.8, and the default inference optimizations. Results are median total wall-clock times after 25 warmup requests; `B` is batch size and `N` is the total number of generated samples.
 
@@ -195,11 +199,17 @@ Reproduce each column with the command above, adding `--batch-size B --samples N
 
 ## Repository layout
 
+- [Current project state](docs/STATUS.md) and [fork history](docs/upstream.md)
+- [Experiment inventory](docs/experiments.md) and [reproduction commands](docs/reproduction.md)
+- `sncm/` contains shared builders, generators, sampling and training inputs.
+- `demo/runtimes/` and `demo/variants/` contain runtime code and display metadata.
+- `paper/` contains the manuscript, figures and PDF.
+
 - `generate.py`, `configs/generation/`: terminal examples and optional generation trajectories
 - `evaluate.py`: evaluation entry point
-- `benchmark.py`, `config/benchmark/`: generation speed benchmarks
-- `scripts/`: per-GPU generation shard and the merge that scores it
-- `config/eval/`: one config per released checkpoint, identical to the `config.yaml` shipped with it
+- `benchmark.py`, `configs/benchmark/`: generation speed benchmarks
+- `scripts/` contains experiment entrypoints and released-model evaluation workers.
+- `configs/eval/`: one config per released checkpoint, identical to the `config.yaml` shipped with it
 - `models/`, `tokenization/`: generator and tokenizer implementations
 
 ## Citation

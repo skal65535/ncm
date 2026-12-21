@@ -1,5 +1,5 @@
 # Reuse the released model configuration. No metrics are computed.
-model_config: ../../config/eval/wmt14.yaml
+model_config: ../eval/wmt14.yaml
 checkpoint_dir: artifacts/wmt14
 data_dir: data/wmt14
 split: test

@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from train_wmt14_fren_v2 import (
+from sncm.generators.translation import (
     PREFIX_LEN,
     WMT14OptionAGenerator,
     _sample_omp_with_cfg,

@@ -20,446 +20,48 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
-import os
 import sys
 import time
 from pathlib import Path
 
-import numpy as np
 import torch
-import torch.nn.functional as F
 from huggingface_hub import hf_hub_download
-from rouge_score import rouge_scorer
-from transformers import AutoModelForCausalLM, AutoTokenizer, GPT2Model, GPT2TokenizerFast
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    GPT2Model,
+    GPT2TokenizerFast,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.train_xsum import (
-    EOS_ID,
-    PAD_ID,
-    SUMMARY_LEN,
-    XSumNextConceptGenerator,
-    decode_summary_ids,
-    encode_prefix_with_gpt2,
-    load_stage1_checkpoint as load_s1_ema,
+from evaluation.summarization import paired_bootstrap_delta, score_predictions
+from evaluation.xsum import (
+    decode_refs_from_tokens as decode_refs_from_tokens,
 )
-from scripts.train_xsum_omp_s2 import (
-    get_normalized_dicts,
+from evaluation.xsum import (
+    generate_ema_k9,
+    generate_v2,
+    load_control_split,
+    load_ema_k9_baseline,
+    load_v2_models,
+)
+from sncm.generators.multi_atom import (
     pick_device,
-    text_health_metrics,
-    vq_encode_targets,
     vq_step_z_hat,
 )
-from scripts.train_xsum_v2_12l import (
+from sncm.generators.xsum import (
+    SUMMARY_LEN,
+    encode_prefix_with_gpt2,
+)
+from sncm.generators.xsum_v2 import (
     HUB_PREFIX,
-    XSumV2Generator,
-    _collapse_ctc_xsum,
     _sample_omp_v2,
     _vq_step_from_emb,
-    build_stage1_model,
-    ensure_xsum_data,
-    load_stage1_v2,
     sync_device,
 )
-
-
-def decode_refs_from_tokens(tok, sum_tokens: torch.Tensor) -> list[str]:
-    """Decode ground-truth reference summaries directly from token tensor (any split)."""
-    return [decode_summary_ids(tok, row) for row in sum_tokens]
-
-
-def load_control_split(
-    split: str,
-    n_eval: int,
-    seed: int,
-    tok,
-    data_repo: str = "skal65535/ncm-omp-xsum",
-) -> tuple[torch.Tensor, torch.Tensor, list[str], dict]:
-    """Load (docs, sums, refs, meta) for the requested control-group split."""
-    if split == "cnndm_zero_shot":
-        cnndm_path = ROOT / "artifacts" / "cnndm_exp" / "cnndm_tokens.pt"
-        if not cnndm_path.exists():
-            raise FileNotFoundError(f"CNN/DM tokens not found at {cnndm_path}")
-        d = torch.load(cnndm_path, map_location="cpu", weights_only=True)
-        pool_docs, pool_sums = d["test_docs"], d["test_sums"]
-        pool_len = pool_docs.shape[0]
-        rng = np.random.default_rng(seed)
-        k = min(n_eval, pool_len) if n_eval > 0 else pool_len
-        idx = rng.permutation(pool_len)[:k] if k < pool_len else np.arange(pool_len)
-        docs = pool_docs[idx]
-        sums = pool_sums[idx]
-        # Truncate CNN/DM L=64 summary tokens to XSum SUMMARY_LEN=48 for oracle targets if needed,
-        # while scoring ROUGE against the full decoded ground-truth summary.
-        refs = decode_refs_from_tokens(tok, sums)
-        sums_48 = sums[:, :SUMMARY_LEN].clone()
-        return docs, sums_48, refs, {"split": split, "pool_size": int(pool_len), "n_eval": int(k), "seed": seed}
-
-    tok_path, samples_path = ensure_xsum_data(data_repo)
-    d = torch.load(tok_path, map_location="cpu", weights_only=True)
-
-    if split == "test256":
-        pool_docs, pool_sums = d["test_docs"][:256], d["test_sums"][:256]
-        with open(samples_path) as f:
-            j = json.load(f)
-        k = min(n_eval, 256) if n_eval > 0 else 256
-        docs, sums = pool_docs[:k], pool_sums[:k]
-        refs = [s["summary"] for s in j[:k]]
-        return docs, sums, refs, {"split": split, "pool_size": 256, "n_eval": int(k), "seed": seed}
-
-    if split == "val":
-        pool_docs, pool_sums = d["val_docs"], d["val_sums"]
-    elif split == "test_fresh":
-        # Strictly exclude test[0:500] (test_samples_500.json) — 10,834 100% untouched BBC test articles!
-        pool_docs, pool_sums = d["test_docs"][500:], d["test_sums"][500:]
-    elif split == "test_full":
-        pool_docs, pool_sums = d["test_docs"], d["test_sums"]
-    else:
-        raise ValueError(f"Unknown split: {split}")
-
-    pool_len = pool_docs.shape[0]
-    k = min(n_eval, pool_len) if n_eval > 0 else pool_len
-    if k < pool_len:
-        rng = np.random.default_rng(seed)
-        idx = np.sort(rng.choice(pool_len, size=k, replace=False))
-        docs = pool_docs[idx]
-        sums = pool_sums[idx]
-    else:
-        docs, sums = pool_docs, pool_sums
-
-    refs = decode_refs_from_tokens(tok, sums)
-    return docs, sums, refs, {"split": split, "pool_size": int(pool_len), "n_eval": int(k), "seed": seed}
-
-
-def load_v2_models(s1_path: Path, s2_path: Path, device: torch.device):
-    """Load Stage 1 + Stage 2 v2 (`k6_s2_v1k`) checkpoints cleanly."""
-    s1, ck1 = load_stage1_v2(str(s1_path), device)
-    variant = ck1.get("variant", "k6_s2_v1k")
-    coh = float(ck1.get("coherence_thresh", 0.60))
-    for p in s1.parameters():
-        p.requires_grad_(False)
-
-    ck2 = torch.load(s2_path, map_location="cpu", weights_only=False)
-    gen = XSumV2Generator(
-        vqvae_embed_dim=s1.embed_dim,
-        levels=ck2["levels"],
-        level_kinds=ck2["level_kinds"],
-        codebook_vs=ck2["codebook_vs"],
-        sparsity=ck2["sparsity"],
-        head_mode=ck2.get("head_mode", "shared_coupled"),
-        prefix_len=ck2.get("prefix_len", 256),
-        n_embd=ck2["n_embd"],
-        n_layer=ck2["n_layer"],
-        n_head=ck2["n_head"],
-        dropout=0.0,
-        ctx_dim=768,
-    )
-    gen.load_state_dict(ck2["state_dict"])
-    gen = gen.to(device).eval()
-    dicts_norm = get_normalized_dicts(s1.vq)
-    meta = {
-        "variant": variant,
-        "steps": ck2.get("steps"),
-        "n_layer": ck2["n_layer"],
-        "n_embd": ck2["n_embd"],
-        "levels": ck2["levels"],
-        "level_kinds": ck2["level_kinds"],
-        "codebook_vs": ck2["codebook_vs"],
-        "sparsity": ck2["sparsity"],
-        "coherence_thresh": coh,
-        "s2_params_m": round(sum(p.numel() for p in gen.parameters()) / 1e6, 2),
-    }
-    return s1, gen, dicts_norm, meta
-
-
-def load_ema_k9_baseline(device: torch.device):
-    """Load the 100M 12L K=9 EMA showcase baseline for paired comparison."""
-    s1_path = ROOT / "artifacts" / "xsum_exp" / "stage1_baseline.pt"
-    s2_path = ROOT / "artifacts" / "showcase_12l" / "stage2_showcase12l_ema_k9.pt"
-    s1, _ = load_s1_ema(str(s1_path), device)
-    ck = torch.load(s2_path, map_location="cpu", weights_only=False)
-    gen = XSumNextConceptGenerator(
-        vqvae_embed_dim=s1.embed_dim,
-        levels=ck["levels"],
-        level_kinds=ck["level_kinds"],
-        codebook_v=ck["codebook_v"],
-        prefix_len=ck.get("prefix_len", 256),
-        n_embd=ck["n_embd"],
-        n_layer=ck["n_layer"],
-        n_head=ck["n_head"],
-        dropout=0.0,
-        ctx_dim=768,
-    )
-    gen.load_state_dict(ck["state_dict"])
-    gen = gen.to(device).eval()
-    meta = {
-        "variant": "ema_k9_12l",
-        "steps": ck.get("steps", 7500),
-        "n_layer": ck["n_layer"],
-        "n_embd": ck["n_embd"],
-        "levels": ck["levels"],
-        "s2_params_m": round(sum(p.numel() for p in gen.parameters()) / 1e6, 2),
-    }
-    return s1, gen, meta
-
-
-@torch.inference_mode()
-def generate_v2(
-    gen: XSumV2Generator,
-    s1,
-    gpt2,
-    tok,
-    docs: torch.Tensor,
-    device: torch.device,
-    dicts_norm,
-    coherence_thresh: float = 0.60,
-    soft_ema: bool = False,
-    soft_ema_temp: float = 1.0,
-    soft_omp: bool = False,
-    soft_omp_temp: float = 0.5,
-    cfg_scale: float = 0.0,
-    batch_size: int = 32,
-    sums_for_oracle: torch.Tensor | None = None,
-    oracle_until: int = -1,
-    use_gt_support_pred_alpha: bool = False,
-    max_slots: int | None = None,
-) -> tuple[list[str], list[str], float]:
-    """Generate (raw_preds, ctc_preds, elapsed_s) for XSumV2Generator."""
-    n = docs.shape[0]
-    raw_preds, ctc_preds = [], []
-    use_amp = device.type in ("cuda", "mps")
-    sync_device(device)
-    t0 = time.perf_counter()
-
-    for start in range(0, n, batch_size):
-        end = min(start + batch_size, n)
-        d = docs[start:end].long().to(device)
-        B = d.shape[0]
-        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
-            prefix_ctx, pad_mask = encode_prefix_with_gpt2(gpt2, d, device)
-            h_pref = gen.encode_prefix(prefix_ctx)
-            h_u_pref = gen.null_ctx.expand_as(h_pref) if cfg_scale > 0.0 else None
-
-        gt_targets = None
-        if (oracle_until >= 0 or use_gt_support_pred_alpha) and sums_for_oracle is not None:
-            s_b = sums_for_oracle[start:end].long().to(device)
-            z_gt = s1.encode_z(s_b)
-            gt_targets = vq_encode_targets(s1.vq, z_gt.float())
-
-        z_hat = torch.zeros(B, SUMMARY_LEN, s1.embed_dim, device=device)
-        cur_in = gen.l0_query.expand(B, -1, -1)
-
-        for li in range(len(gen.levels)):
-            if li <= oracle_until and gt_targets is not None:
-                z_hat, next_in = vq_step_z_hat(s1.vq, z_hat, li, gt_targets[li])
-            else:
-                with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
-                    h_out = gen.forward_single_level_hidden(h_pref, cur_in, li, prefix_pad_mask=pad_mask)
-                    h_u = (
-                        gen.forward_single_level_hidden(h_u_pref, cur_in, li, prefix_pad_mask=None)
-                        if h_u_pref is not None
-                        else None
-                    )
-                h_out = h_out.float()
-                h_u = h_u.float() if h_u is not None else None
-                if gen.level_kinds[li] == "omp":
-                    if use_gt_support_pred_alpha and gt_targets is not None:
-                        gt_sup, _ = gt_targets[li]
-                        _, alp_pred = gen.level_heads[li].forward_teacher_forced(
-                            h_out, gt_sup, dicts_norm[li], coherence_thresh=coherence_thresh
-                        )
-                        z_hat, next_in = vq_step_z_hat(
-                            s1.vq, z_hat, li, (gt_sup, alp_pred.float().clamp_min(0.0))
-                        )
-                    elif max_slots is not None and not soft_omp:
-                        sup, alp = gen.level_heads[li].sample_level(
-                            h_out, dicts_norm[li], temperature=0.0, coherence_thresh=coherence_thresh, clamp_nonneg=True
-                        )
-                        if max_slots < alp.shape[-1]:
-                            alp = alp.clone()
-                            alp[..., max_slots:] = 0.0
-                        z_hat, next_in = vq_step_z_hat(s1.vq, z_hat, li, (sup, alp))
-                    else:
-                        res, is_emb = _sample_omp_v2(
-                            gen.level_heads[li],
-                            h_out,
-                            h_u,
-                            dicts_norm[li],
-                            soft_omp=soft_omp,
-                            soft_temp=soft_omp_temp,
-                            coherence_thresh=coherence_thresh,
-                            cfg_scale=cfg_scale,
-                        )
-                        if is_emb:
-                            z_hat, next_in = _vq_step_from_emb(s1.vq, z_hat, li, res)
-                        else:
-                            z_hat, next_in = vq_step_z_hat(s1.vq, z_hat, li, res)
-                else:
-                    logits = gen.level_heads[li](h_out).float()
-                    if h_u is not None and cfg_scale > 0.0:
-                        logits_u = gen.level_heads[li](h_u).float()
-                        logits = logits + cfg_scale * (logits - logits_u)
-                    if soft_ema:
-                        probs = (logits / soft_ema_temp).softmax(dim=-1)
-                        q_BLC = probs @ s1.vq.units[li].embedding.weight.float()
-                        z_hat, next_in = _vq_step_from_emb(s1.vq, z_hat, li, q_BLC)
-                    else:
-                        idx = logits.argmax(dim=-1)
-                        z_hat, next_in = vq_step_z_hat(s1.vq, z_hat, li, idx)
-            if next_in is not None:
-                cur_in = next_in
-
-        ids = s1.decoder(z_hat).argmax(dim=-1).cpu()
-        for row in ids:
-            raw_preds.append(decode_summary_ids(tok, row))
-            ctc_preds.append(_collapse_ctc_xsum(tok, row))
-
-    sync_device(device)
-    return raw_preds, ctc_preds, time.perf_counter() - t0
-
-
-@torch.inference_mode()
-def generate_ema_k9(
-    gen: XSumNextConceptGenerator,
-    s1,
-    gpt2,
-    tok,
-    docs: torch.Tensor,
-    device: torch.device,
-    soft_ema: bool = False,
-    soft_ema_temp: float = 1.0,
-    batch_size: int = 32,
-) -> tuple[list[str], list[str], float]:
-    """Generate (raw_preds, ctc_preds, elapsed_s) for 12L K=9 EMA baseline."""
-    n = docs.shape[0]
-    raw_preds, ctc_preds = [], []
-    use_amp = device.type in ("cuda", "mps")
-    sync_device(device)
-    t0 = time.perf_counter()
-
-    for start in range(0, n, batch_size):
-        end = min(start + batch_size, n)
-        d = docs[start:end].long().to(device)
-        B = d.shape[0]
-        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
-            prefix_ctx, pad_mask = encode_prefix_with_gpt2(gpt2, d, device)
-            h_pref = gen.ctx_ln(gen.ctx_proj(prefix_ctx))
-
-        z_hat = torch.zeros(B, SUMMARY_LEN, s1.embed_dim, device=device)
-        cur_in = gen.l0_query.expand(B, -1, -1)
-
-        for li in range(len(gen.levels)):
-            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
-                logits = gen.forward_single_level(h_pref, cur_in, li, prefix_pad_mask=pad_mask)
-            logits = logits.float()
-            if soft_ema:
-                probs = (logits / soft_ema_temp).softmax(dim=-1)
-                emb_w = s1.vq.units[li].embedding.weight.float() if hasattr(s1.vq, "units") else s1.vq.embeddings[li].weight.float()
-                q_BLC = probs @ emb_w
-                L = s1.vq.levels[-1]
-                quantized = (
-                    (s1.vq._upsample(q_BLC, L) if hasattr(s1.vq, "units") else s1.vq._up_to_full(q_BLC, li, L))
-                    if li != len(s1.vq.levels) - 1
-                    else q_BLC
-                )
-                quantized = s1.vq._apply_quant_resi(quantized, li)
-                z_hat = z_hat + quantized
-                next_in = s1.vq._downsample(z_hat, s1.vq.levels[li + 1]) if li < len(s1.vq.levels) - 1 else None
-            else:
-                idx = logits.argmax(dim=-1)
-                z_hat, next_in = vq_step_z_hat(s1.vq, z_hat, li, idx)
-            if next_in is not None:
-                cur_in = next_in
-
-        ids = s1.decoder(z_hat).argmax(dim=-1).cpu()
-        for row in ids:
-            raw_preds.append(decode_summary_ids(tok, row))
-            ctc_preds.append(_collapse_ctc_xsum(tok, row))
-
-    sync_device(device)
-    return raw_preds, ctc_preds, time.perf_counter() - t0
-
-
-@torch.inference_mode()
-def score_predictions(
-    preds: list[str],
-    refs: list[str],
-    gpt_lm,
-    gpt_tok,
-    device: torch.device,
-) -> tuple[dict, dict[str, np.ndarray]]:
-    """Compute corpus metrics AND per-example ROUGE arrays (for paired bootstrap)."""
-    scorer = rouge_scorer.RougeScorer(["rouge1", "rouge2", "rougeL"], use_stemmer=True)
-    r1, r2, rl = [], [], []
-    for p, r in zip(preds, refs):
-        sc = scorer.score(r, p)
-        r1.append(sc["rouge1"].fmeasure * 100.0)
-        r2.append(sc["rouge2"].fmeasure * 100.0)
-        rl.append(sc["rougeL"].fmeasure * 100.0)
-    arrs = {"rouge1": np.array(r1), "rouge2": np.array(r2), "rougeL": np.array(rl)}
-    m = {
-        "rouge1": round(float(arrs["rouge1"].mean()), 2),
-        "rouge2": round(float(arrs["rouge2"].mean()), 2),
-        "rougeL": round(float(arrs["rougeL"].mean()), 2),
-        **text_health_metrics(preds),
-    }
-
-    if gpt_lm is not None and gpt_tok is not None:
-        use_amp = device.type in ("cuda", "mps")
-        tot_nll, tot_tok = 0.0, 0
-        sent_ppls = []
-        for s_i in range(0, len(preds), 32):
-            chunk = [t if t.strip() else "." for t in preds[s_i : s_i + 32]]
-            enc = gpt_tok(chunk, return_tensors="pt", padding=True, truncation=True, max_length=96)
-            g_ids = enc["input_ids"].to(device)
-            g_m = enc["attention_mask"].to(device)
-            if g_ids.shape[1] < 2:
-                continue
-            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
-                g_lg = gpt_lm(input_ids=g_ids, attention_mask=g_m).logits[:, :-1, :]
-            loss_t = F.cross_entropy(
-                g_lg.float().reshape(-1, g_lg.size(-1)),
-                g_ids[:, 1:].reshape(-1),
-                reduction="none",
-            ).view_as(g_ids[:, 1:])
-            tm = g_m[:, 1:].float()
-            tot_nll += float((loss_t * tm).sum().item())
-            tot_tok += int(tm.sum().item())
-            per_s = (loss_t * tm).sum(dim=1) / tm.sum(dim=1).clamp_min(1.0)
-            sent_ppls.extend(torch.exp(per_s.clamp_max(20.0)).cpu().tolist())
-        m["ppl_gpt2_med"] = round(math.exp(tot_nll / max(tot_tok, 1)), 2)
-        m["median_ppl_gpt2_med"] = round(float(np.median(sent_ppls)), 2) if sent_ppls else None
-    return m, arrs
-
-
-def paired_bootstrap_delta(
-    cand: dict[str, np.ndarray],
-    base: dict[str, np.ndarray],
-    n_resamples: int = 1000,
-    seed: int = 42,
-) -> dict:
-    """Compute paired bootstrap mean delta, 95% CI, and two-sided p-value for ROUGE-1/2/L."""
-    rng = np.random.default_rng(seed)
-    n = len(cand["rouge1"])
-    out = {}
-    idx = rng.integers(0, n, size=(n_resamples, n))
-    for k in ("rouge1", "rouge2", "rougeL"):
-        diff = cand[k] - base[k]
-        obs = float(diff.mean())
-        boot = diff[idx].mean(axis=1)
-        lo, hi = np.percentile(boot, [2.5, 97.5])
-        p_le = float((boot <= 0.0).mean())
-        p_ge = float((boot >= 0.0).mean())
-        p_two = min(1.0, 2.0 * min(p_le, p_ge))
-        out[k] = {
-            "delta": round(obs, 3),
-            "ci95_lo": round(float(lo), 3),
-            "ci95_hi": round(float(hi), 3),
-            "p_two_sided": round(p_two, 4),
-        }
-    return out
 
 
 @torch.inference_mode()

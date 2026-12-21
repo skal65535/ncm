@@ -3,14 +3,22 @@ import numpy as np
 from omegaconf import OmegaConf
 sys.path.insert(0, os.environ.get("NCM_ROOT", os.getcwd()))
 
+from evaluation.shards import validate_shards
+
 ap = argparse.ArgumentParser()
 ap.add_argument("--config", required=True)
-ap.add_argument("--glob", required=True)
+ap.add_argument("--run-id")
+inputs = ap.add_mutually_exclusive_group(required=True)
+inputs.add_argument("--glob", help="Legacy shard pattern")
+inputs.add_argument("--files", nargs="+")
 a = ap.parse_args()
 
 CFG = OmegaConf.load(a.config)
-parts = [pickle.load(open(f, "rb")) for f in sorted(glob.glob(a.glob))]
-assert parts, "no shard files"
+parts = []
+for path in a.files or sorted(glob.glob(a.glob)):
+    with open(path, "rb") as stream:
+        parts.append(pickle.load(stream))
+validate_shards(parts, a.run_id, seeds=CFG.eval.get("seeds") if CFG.eval.metric in ("genppl", "genppl_flm") else None)
 rows = sorted((i, h, r) for p in parts for i, h, r in zip(p["idxs"], p["hyps"], p["refs"]))
 seeds = [s for p in parts for s in p.get("seeds", [])]
 toks = [t for p in parts for t in p.get("toks", [])]
@@ -70,7 +78,16 @@ def exact():
 
     n = len(hyps)
     exact_n = sum(h == r for h, r in zip(hyps, refs))
-    cell = np.mean([np.mean([a == b for a, b in zip(cells(h), cells(r))]) for h, r in zip(hyps, refs)])
+    def cell_score(h, r):
+        prediction, reference = cells(h), cells(r)
+        if len(reference) != 81:
+            raise ValueError("invalid Sudoku reference length")
+        if len(prediction) > len(reference):
+            return 0.0
+        # Missing cells count as errors, even for an empty prediction.
+        return sum(a == b for a, b in zip(prediction, reference)) / len(reference)
+
+    cell = np.mean([cell_score(h, r) for h, r in zip(hyps, refs)])
     valid_n = sum(valid(h) for h in hyps)
     print(f"{'solved %':>9} {'solved':>7} {'cell %':>7} {'valid %':>8}")
     print(f"{100 * exact_n / n:9.2f} {exact_n:4d}/{n} {100 * cell:7.2f} {100 * valid_n / n:8.2f}")

@@ -8,6 +8,7 @@ from transformers import AutoTokenizer
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--config", required=True)
+ap.add_argument("--run-id")
 ap.add_argument("--checkpoint-dir", default="")
 ap.add_argument("--data-dir", default="")
 ap.add_argument("--split", default="")
@@ -108,8 +109,13 @@ def run(x, l0=None):
 
 
 if a.benchmark_config:
-    from utils.benchmarking import benchmark_inference
-    benchmark_inference(globals())
+    from utils.benchmarking import BenchmarkContext, benchmark_inference
+    benchmark_inference(BenchmarkContext(
+        args=a, config=CFG, unconditional=UNCOND, items=items, refs=refs,
+        raw_ids=RAW, generate=run, prepare_prefix=prefix, graph_runner=generate_tokens,
+        eos_token_id=EOS, cut_at_eos=CUT_AT_EOS, checkpoint_dir=ck, data_dir=dd,
+        levels=tk.vqvae.vq.levels, initial_probabilities=L0_P,
+    ))
     sys.exit(0)
 
 
@@ -138,6 +144,16 @@ else:
             print(f"  shard0 {s}/{len(idxs)}", flush=True)
     out = {"idxs": idxs, "hyps": hyps, "refs": [r if isinstance(r, str) else dec(r) for r in (refs[i] for i in idxs)]}
 
+out["run"] = {
+    "run_id": a.run_id,
+    "config": OmegaConf.to_container(CFG, resolve=True),
+    "checkpoint": os.path.realpath(ck),
+    "split": split,
+    "count": n * len(CFG.eval.seeds) if UNCOND else len(items),
+    "nshards": a.nshards,
+    "options": {k: v for k, v in vars(a).items() if k not in ("out", "shard")},
+}
+out["shard"] = a.shard
 out["generation"] = {"soft_decisions": soft_decisions, "soft_temperature": soft_temperature,
                      "cfg_scale": cfg, "use_kv_cache": a.kv_cache,
                      "compile": a.compile, "resize_matmul": a.resize_matmul,

@@ -2,8 +2,9 @@ torch
 numpy
 omegaconf
 hydra-core
-transformers>=4.51
-huggingface_hub[cli]
+transformers>=4.51,<5
+huggingface_hub
 regex
 rouge_score
 sacrebleu
+pyarrow

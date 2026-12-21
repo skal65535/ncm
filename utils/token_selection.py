@@ -3,7 +3,7 @@
 import torch
 import triton
 
-from kernels.penalized_argmax import _penalize_tiles, _select_token
+from ncm_kernels.penalized_argmax import _penalize_tiles, _select_token
 
 
 class FusedTokenPicker:

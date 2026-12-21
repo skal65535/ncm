@@ -242,7 +242,7 @@ def main():
 
     el.append("</svg>")
     svg_path = os.path.join(ROOT, "artifacts", "wmt14_fren_v2", "figure3_wmt14_fren.svg")
-    png_path = os.path.join(ROOT, "figure3_wmt14_fren.png")
+    png_path = os.path.join(ROOT, "paper", "figures", "figure3_wmt14_fren.png")
     with open(svg_path, "w") as f:
         f.write("\n".join(el))
     subprocess.run(["/opt/homebrew/bin/rsvg-convert", "-z", "2.2", "-o", png_path, svg_path], check=True)

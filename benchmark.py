@@ -1,4 +1,4 @@
-"""Benchmark the released inference path using a config from config/benchmark."""
+"""Benchmark the released inference path using a config from configs/benchmark."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ def positive_int(value: str) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", required=True, help="e.g. config/benchmark/<task>.yaml")
+    parser.add_argument("--config", required=True, help="e.g. configs/benchmark/<task>.yaml")
     parser.add_argument("--checkpoint-dir", help="override the checkpoint directory")
     parser.add_argument("--data-dir", help="override the conditional test data directory")
     parser.add_argument("--out", help="output directory; defaults to outputs/benchmark/<task>/<timestamp>")

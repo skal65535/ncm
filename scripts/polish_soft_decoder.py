@@ -43,18 +43,18 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.eval_xsum_stage3 import (
+from evaluation.summarization import score_predictions
+from evaluation.xsum import (
     load_ema_k9_baseline,
     load_v2_models,
-    score_predictions,
 )
-from scripts.train_cnndm_v2_12l import (
+from sncm.generators.cnndm import (
     CNNDM_SUMMARY_LEN,
     build_stage1_cnndm,
     ensure_cnndm_data,
     generate_cnndm_v2,
 )
-from scripts.train_xsum import (
+from sncm.generators.xsum import (
     EOS_ID as XSUM_EOS_ID,
     PAD_ID as XSUM_PAD_ID,
     SUMMARY_LEN as XSUM_SUMMARY_LEN,
@@ -62,14 +62,14 @@ from scripts.train_xsum import (
     encode_prefix_with_gpt2,
     vq_level_kinds,
 )
-from scripts.train_xsum_omp_s2 import (
+from sncm.generators.multi_atom import (
     get_normalized_dicts,
     pick_device,
     vq_encode_targets,
     vq_step_z_hat,
     vq_targets_to_ncm_input,
 )
-from scripts.train_xsum_v2_12l import (
+from sncm.generators.xsum_v2 import (
     XSumV2Generator,
     _collapse_ctc_xsum,
     ensure_xsum_data,
@@ -91,7 +91,7 @@ def _add_level_emb(vq, z_hat: torch.Tensor, li: int, q_blc: torch.Tensor) -> tor
 def _step_gt_target(vq, z_hat: torch.Tensor, li: int, target) -> torch.Tensor:
     """Exact GT step supporting both standard VQ and learned_l1_cascade (_up_to_full)."""
     if hasattr(vq, "_up_to_full"):
-        from scripts.train_wmt14_fren_v2 import vq_step_z_hat_v2
+        from sncm.generators.translation import vq_step_z_hat_v2
         z_next, _ = vq_step_z_hat_v2(vq, z_hat, li, target)
         return z_next
     z_next, _ = vq_step_z_hat(vq, z_hat, li, target)
@@ -275,7 +275,7 @@ def load_task_bundle(task: str, variant: str, data_repo: str, device: torch.devi
         raise ValueError(f"Unsupported xsum variant: {variant}")
 
     if task == "wmt14_fren":
-        from scripts.train_wmt14_fren_v2 import (
+        from sncm.generators.translation import (
             WMT14OptionAGenerator,
             get_qwen_tokenizer,
             load_stage1_checkpoint as load_fren_s1,
@@ -403,7 +403,7 @@ def evaluate_val_ce_and_quality(
         res["val_rougeL"] = m["rougeL"]
         res["val_avg_words"] = m["avg_words"]
     elif meta["task"] == "xsum" and meta["gen_kind"] == "ema_k9":
-        from scripts.eval_xsum_stage3 import generate_ema_k9
+        from evaluation.xsum import generate_ema_k9
         refs = [decode_summary_ids(tok, row) for row in val_tgt[:n]]
         _, ctc_p, _ = generate_ema_k9(gen, s1, gpt2, tok, val_src[:n], device, soft_ema=True, soft_ema_temp=0.70, batch_size=batch_size)
         m, _ = score_predictions(ctc_p, refs, None, None, device)
@@ -413,7 +413,7 @@ def evaluate_val_ce_and_quality(
         res["val_avg_words"] = m["avg_words"]
     elif meta["task"] == "wmt14_fren":
         import sacrebleu
-        from scripts.train_wmt14_fren_v2 import decode_qwen_ids, generate_v2_batch
+        from sncm.generators.translation import decode_qwen_ids, generate_v2_batch
         eos_id = meta["eos_id"]
         is_k8 = meta["variant"] == "k8_s2_v2k"
         preds = []
@@ -441,7 +441,7 @@ def evaluate_val_ce_and_quality(
 
 
 def _gen_xsum_v2_val(gen, s1, gpt2, tok, docs, device, dicts_norm, coh, meta, batch_size):
-    from scripts.eval_xsum_stage3 import generate_v2
+    from evaluation.xsum import generate_v2
     return generate_v2(
         gen, s1, gpt2, tok, docs, device, dicts_norm, coherence_thresh=coh,
         soft_ema=True, soft_ema_temp=meta["default_te"],

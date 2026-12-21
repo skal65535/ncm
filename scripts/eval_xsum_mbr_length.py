@@ -29,16 +29,15 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.eval_xsum_stage3 import (
+from evaluation.summarization import paired_bootstrap_delta, score_predictions
+from evaluation.xsum import (
     load_control_split,
     load_ema_k9_baseline,
     load_v2_models,
-    paired_bootstrap_delta,
-    score_predictions,
 )
-from scripts.train_xsum import EOS_ID, PAD_ID, SUMMARY_LEN, encode_prefix_with_gpt2
-from scripts.train_xsum_omp_s2 import pick_device, vq_step_z_hat
-from scripts.train_xsum_v2_12l import _collapse_ctc_xsum, _sample_omp_v2, _vq_step_from_emb, sync_device
+from sncm.generators.xsum import EOS_ID, PAD_ID, SUMMARY_LEN, encode_prefix_with_gpt2
+from sncm.generators.multi_atom import pick_device, vq_step_z_hat
+from sncm.generators.xsum_v2 import _collapse_ctc_xsum, _sample_omp_v2, _vq_step_from_emb, sync_device
 
 
 def sample_top_p(logits: torch.Tensor, temp: float = 0.80, top_p: float = 0.90) -> torch.Tensor:

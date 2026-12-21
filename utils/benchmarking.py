@@ -6,15 +6,17 @@ import gc
 import hashlib
 import json
 import os
-from pathlib import Path
 import pickle
 import statistics
 import subprocess
 import time
-from typing import Any, Mapping
+from argparse import Namespace
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
 
-from omegaconf import OmegaConf
 import torch
+from omegaconf import DictConfig, OmegaConf
 
 
 def write_json(path: Path, value: Any) -> None:
@@ -50,32 +52,51 @@ def gpu_telemetry() -> str:
         return str(error)
 
 
+@dataclass(frozen=True)
+class BenchmarkContext:
+    args: Namespace
+    config: DictConfig
+    unconditional: bool
+    items: list
+    refs: list
+    raw_ids: list
+    generate: Callable
+    prepare_prefix: Callable
+    graph_runner: Callable
+    eos_token_id: int
+    cut_at_eos: bool
+    checkpoint_dir: str
+    data_dir: str
+    levels: list
+    initial_probabilities: torch.Tensor | None
+
+
 class InferenceBenchmark:
     """Own a benchmark's inputs, warmup, measurements and saved artifacts."""
 
-    def __init__(self, namespace: Mapping[str, Any]):
+    def __init__(self, context: BenchmarkContext):
         # Adapt the existing evaluation worker once; keep generation on its own path.
-        self.args = namespace["a"]
-        self.model_config = namespace["CFG"]
+        self.args = context.args
+        self.model_config = context.config
         self.config = OmegaConf.load(self.args.benchmark_config)
         self.settings = self.config.benchmark
         self.out = Path(self.args.out).parent
         self.device = torch.device("cuda", torch.cuda.current_device())
 
-        self.unconditional = namespace["UNCOND"]
-        self.items = namespace["items"]
-        self.refs = namespace["refs"]
-        self.raw_ids = namespace["RAW"]
-        self.generate = namespace["run"]
-        self.prepare_prefix = namespace["prefix"]
-        self.graph_runner = namespace["generate_tokens"]
-        self.eos_token_id = namespace["EOS"]
-        self.cut_at_eos = namespace["CUT_AT_EOS"]
-        self.checkpoint_dir = Path(namespace["ck"])
-        self.data_dir = Path(namespace["dd"])
-        levels = namespace["tk"].vqvae.vq.levels
+        self.unconditional = context.unconditional
+        self.items = context.items
+        self.refs = context.refs
+        self.raw_ids = context.raw_ids
+        self.generate = context.generate
+        self.prepare_prefix = context.prepare_prefix
+        self.graph_runner = context.graph_runner
+        self.eos_token_id = context.eos_token_id
+        self.cut_at_eos = context.cut_at_eos
+        self.checkpoint_dir = Path(context.checkpoint_dir)
+        self.data_dir = Path(context.data_dir)
+        levels = context.levels
         self.initial_length, self.output_length = int(levels[0]), int(levels[-1])
-        probabilities = namespace["L0_P"]
+        probabilities = context.initial_probabilities
         self.initial_probabilities = None if probabilities is None else probabilities.cpu()
 
         self.available = None if self.unconditional else len(self.items)
@@ -294,6 +315,6 @@ class InferenceBenchmark:
 
 
 @torch.inference_mode()
-def benchmark_inference(namespace: Mapping[str, Any]) -> None:
+def benchmark_inference(context: BenchmarkContext) -> None:
     """Benchmark the worker without changing its inference or preprocessing functions."""
-    InferenceBenchmark(namespace).run()
+    InferenceBenchmark(context).run()

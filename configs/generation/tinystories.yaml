@@ -1,5 +1,5 @@
 # Reuse the released model configuration. No metrics are computed.
-model_config: ../../config/eval/tinystories.yaml
+model_config: ../eval/tinystories.yaml
 checkpoint_dir: artifacts/tinystories
 
 samples: 1

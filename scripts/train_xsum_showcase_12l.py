@@ -29,6 +29,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+from sncm.artifacts import (
+    maybe_push as maybe_push,
+)
+
 from scripts.train_xsum import (
     LEVELS as EMA_LEVELS,
     PREFIX_LEN,
@@ -78,25 +82,6 @@ def ensure_data_and_stage1(repo_id: str) -> tuple[str, str, str, str]:
         os.path.join(xsum_dir, "stage1_baseline.pt"),
         os.path.join(ta_dir, "stage1_s4_k5_coh60_s0.pt"),
     )
-
-
-def maybe_push(files: list[tuple[str, str]], push_repo: str | None, msg: str) -> None:
-    if not push_repo:
-        return
-    token = os.environ.get("HF_TOKEN")
-    if not token:
-        print("[push] HF_TOKEN not set; skipping Hub upload.", flush=True)
-        return
-    api = HfApi(token=token)
-    for local_path, remote_path in files:
-        print(f"[push] {local_path} -> {push_repo}/{remote_path}", flush=True)
-        api.upload_file(
-            path_or_fileobj=local_path,
-            path_in_repo=remote_path,
-            repo_id=push_repo,
-            repo_type="model",
-            commit_message=msg,
-        )
 
 
 @torch.no_grad()
@@ -300,7 +285,9 @@ def train_ema_12l(args, data, test_refs, s1_path, gpt2, tok, device, out_dir):
         flush=True,
     )
     save_ckpt(args.steps, ev_sampled=ev_sampled)
-    del gen, frozen_s1, optimizer, cached_targets
+    # Release the models captured by save_ckpt before clearing the CUDA cache.
+    gen = frozen_s1 = None
+    del optimizer, cached_targets
     if device.type == "cuda":
         torch.cuda.empty_cache()
 

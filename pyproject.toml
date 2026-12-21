@@ -1,0 +1,7 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+    "artifacts: integration with local trusted model weights",
+    "hardware: requires a specific accelerator",
+]

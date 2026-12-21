@@ -15,12 +15,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from scripts.train_xsum import (
+from sncm.generators.xsum import (
     PREFIX_LEN, SUMMARY_LEN, S2_N_EMBD, S2_N_LAYER, S2_N_HEAD, S2_DROPOUT,
     XSumNextConceptGenerator, encode_prefix_with_gpt2,
     load_stage1_checkpoint as load_stage1, vq_step_z_hat,
 )
-from scripts.train_xsum_omp_s2 import (
+from sncm.generators.multi_atom import (
     MultiAtomXSumGenerator, load_stage1_checkpoint as load_s1_track_a, get_normalized_dicts,
 )
 

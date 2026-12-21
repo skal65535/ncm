@@ -234,7 +234,7 @@ def main():
 
     el.append("</svg>")
     svg_path = os.path.join(ROOT, "artifacts", "track_a_omp_s2", "figure2.svg")
-    png_path = os.path.join(ROOT, "figure2.png")
+    png_path = os.path.join(ROOT, "paper", "figures", "figure2.png")
     with open(svg_path, "w") as f:
         f.write("\n".join(el))
     subprocess.run(["/opt/homebrew/bin/rsvg-convert", "-z", "2.2", "-o", png_path, svg_path], check=True)
