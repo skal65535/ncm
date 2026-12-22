@@ -131,3 +131,25 @@ show unchanged translations on nine samples per model and backend against
 the preceding build. Four generator tests, seven Node tests, the four-panel
 Chrome check and the backend comparison passed. The served directory matched
 the packaged build. Next validate on a larger corpus before publication.
+
+## GitHub Pages deployment · 2026-12-22
+
+[Live demo](https://skal65535.github.io/ncm/) published from the root of
+[gh-pages at 0e7d4ad](https://github.com/skal65535/ncm/commit/0e7d4ad57b762627c4e420f9e1942facd79a5eff).
+The build from sncm da882de matched web/dist before adding .nojekyll,
+credits and license notices. The deployment branch contains the model files.
+Changes to sncm require a separate deployment. For subsequent releases,
+preserve the notices and update the existing gh-pages history.
+
+GitHub reported built. The Chrome comparison passed against the public URL
+with other origins blocked and a longer timeout for the initial download.
+Covered all three models, edits, the 1789 example, 10,000 repeated characters
+and Clear. Monitor Pages bandwidth given the roughly 741 MB package.
+
+## 2026-12-22 · Local French to English pilot
+
+[Results and commands](../benchmarks/fren/PILOT.md). Distillation and a
+32,768-row English output layer reached 22.93 WMT14 BLEU versus 21.87
+frozen. The browser graph dropped to 236.9 MB. The 1789 preamble still
+has repeated words. No deployment. Next check multiple seeds, longer
+passages and browser latency before replacing the demo model.

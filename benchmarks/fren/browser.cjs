@@ -7,6 +7,14 @@ async function run() {
   const browser = await chromium.launch({channel:'chrome'});
   try {
     const page = await browser.newPage();
+    if (process.argv.includes('--compact') || process.argv.includes('--distilled')) {
+      const dir = require('node:path').resolve(__dirname, '../../artifacts/fren_pilot',
+        process.argv.includes('--distilled') ? 'distilled_compact' : 'compact');
+      await page.route(/\/model\/(manifest\.json|part-\d+\.bin)$/, route => {
+        const name = new URL(route.request().url()).pathname.split('/').pop();
+        return route.fulfill({path:dir+'/'+name});
+      });
+    }
     await page.goto('http://127.0.0.1:18648/');
     const results = await page.evaluate(async sources => {
       const {chunks,tokenizer} = await import('./text.mjs');

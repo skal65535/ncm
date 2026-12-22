@@ -128,3 +128,9 @@ also precomputes the second atom exclusion mask. On a warm greeting,
 instrumenting WebGPU dispatchWorkgroups and mapAsync yielded 5969 to 4665
 dispatches and 12 to 2 mappings for SNCM. The vocabulary projection remains
 intact. The timings do not isolate the effect of each change.
+
+## French to English pilot · 2026-12-22
+
+[Output pruning, bilingual BPE and OPUS-MT distillation](../benchmarks/fren/PILOT.md)
+includes matched training controls, length slices and paired intervals.
+The new BPE candidates have sequence length measurements only.

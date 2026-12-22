@@ -70,10 +70,17 @@ class Translator(torch.nn.Module):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--variant", choices=VARIANTS, default="sncm")
-    variant = parser.parse_args().variant
-    out = ROOT / ("web/ncm" if variant == "ncm" else "web/model")
-    out.mkdir(exist_ok=True)
+    parser.add_argument("--generator", type=Path, help="Local Stage 2 state dictionary")
+    parser.add_argument("--out", type=Path, help="Separate graph directory for experiments")
+    args = parser.parse_args()
+    if args.generator and not args.out:
+        parser.error("--generator requires --out")
+    variant = args.variant
+    out = args.out or ROOT / ("web/ncm" if variant == "ncm" else "web/model")
+    out.mkdir(parents=True, exist_ok=not args.generator)
     model = Translator(variant, browser=True).eval()
+    if args.generator:
+        model.gen.load_state_dict(torch.load(args.generator, map_location="cpu", weights_only=True))
     tok, eos, pad = get_qwen_tokenizer()
     ids = tok("Bonjour, comment allez-vous ?", add_special_tokens=False)["input_ids"]
     tokens = torch.tensor([ids + [pad] * (model.gen.prefix_len - len(ids))], dtype=torch.int32)
