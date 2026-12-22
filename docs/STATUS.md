@@ -153,3 +153,20 @@ and Clear. Monitor Pages bandwidth given the roughly 741 MB package.
 frozen. The browser graph dropped to 236.9 MB. The 1789 preamble still
 has repeated words. No deployment. Next check multiple seeds, longer
 passages and browser latency before replacing the demo model.
+
+## Scaling follow-up after 2aa08fd
+
+[Two-seed validation and WASM timing](../benchmarks/fren/SCALE.md).
+The 4,072-pair runs finished. The BLEU gain over 1,016 pairs remains
+uncertain. Compact SNCM saved about 10% warm worker time under load.
+All 100,000 teacher translations matched the ordered training sources
+and saved shards, with no empty outputs. Both MPS runs completed with 99,536 retained pairs.
+Validation BLEU reached 22.37 and 22.59 for seeds 42 and 43.
+[Seed 43 test results](../benchmarks/fren/SCALE.md#seed-43-test-evaluation)
+reached 24.07 BLEU full and 24.06 compact. Both browser graphs made
+the same literary errors. Next compare against PyTorch on matching
+chunks. No new deployment.
+
+On `experiment/fren-distillation`, `python -m pytest -q benchmarks/fren/test_pilot.py`
+passed six tests and `node --test web/serve.test.mjs web/text.test.mjs`
+passed seven. The experimental checkpoints remain local.

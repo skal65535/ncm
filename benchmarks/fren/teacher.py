@@ -28,7 +28,11 @@ def scores(hyp, ref):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("split", choices=["test", "train", "val"])
+    parser.add_argument("--scale", action="store_true")
     args = parser.parse_args()
+    if args.scale and args.split != "train":
+        parser.error("--scale requires train")
+    dest = OUT / "scale" if args.scale else OUT
     OUT.mkdir(exist_ok=True)
     converted = OUT / "opus_int8"
     if not converted.exists():
@@ -44,7 +48,7 @@ def main():
         intra_threads=4,
     )
     if args.split == "train":
-        pairs = json.loads((OUT / "train.json").read_text())
+        pairs = json.loads((dest / "train.json").read_text())
         src, ref = pairs["sources"], pairs["references"]
     else:
         data = json.loads((DATA / "newstest2014_fren_refs.json").read_text())
@@ -52,6 +56,15 @@ def main():
     start = time.perf_counter()
     hyp = []
     for i in range(0, len(src), 128):
+        shard = dest / f"part-{i:06}.json"
+        if args.scale and shard.exists():
+            cached = json.loads(shard.read_text())
+            if cached["sources"] != src[i : i + 128] or len(
+                cached["predictions"]
+            ) != len(cached["sources"]):
+                raise ValueError(f"Stale teacher shard {shard}")
+            hyp.extend(cached["predictions"])
+            continue
         encoded = [tok.tokenize(s) + [tok.eos_token] for s in src[i : i + 128]]
         if max(map(len, encoded)) > 512:
             raise ValueError("teacher prefix too long")
@@ -65,6 +78,15 @@ def main():
         hyp.extend(
             tok.convert_tokens_to_string(row.hypotheses[0]).strip() for row in rows
         )
+        if args.scale:
+            tmp = shard.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps(
+                    dict(sources=src[i : i + 128], predictions=hyp[i:]),
+                    ensure_ascii=False,
+                )
+            )
+            tmp.replace(shard)
         if i % 512 == 0:
             print(
                 len(hyp),
@@ -74,7 +96,7 @@ def main():
             )
     metrics = scores(hyp, ref)
     print(metrics, flush=True)
-    (OUT / f"opus_{args.split}.json").write_text(
+    (dest / f"opus_{args.split}.json").write_text(
         json.dumps(
             dict(split=args.split, sources=src, predictions=hyp, metrics=metrics),
             ensure_ascii=False,

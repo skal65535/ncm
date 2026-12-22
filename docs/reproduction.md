@@ -110,3 +110,6 @@ benchmark messages bypass that reuse.
 Follow the [pilot commands](../benchmarks/fren/PILOT.md#reproduce) for
 offline teacher generation, matched training, evaluation and local browser
 overrides. Experimental checkpoints stay under `artifacts/fren_pilot/`.
+
+For resumable teacher generation and multi-seed validation, follow the
+[scaling instructions](../benchmarks/fren/SCALE.md).

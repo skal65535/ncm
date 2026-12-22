@@ -39,10 +39,15 @@ def restrict(model, ids):
 def main():
     root = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--distilled", action="store_true")
-    distilled = parser.parse_args().distilled
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--distilled", action="store_true")
+    group.add_argument("--scaled-seed", type=int)
+    args = parser.parse_args()
+    distilled = args.distilled
     out = root / "artifacts/fren_pilot"
     base = out / "distilled" if distilled else root / "web/model"
+    if args.scaled_seed is not None:
+        base = out / "scale" / f"export-{args.scaled_seed}"
     ids = np.load(out / "ids_32768.npy")
     info = json.loads((base / "manifest.json").read_text())
     if not {info["pad"], info["eos"]}.issubset(ids):
@@ -54,6 +59,8 @@ def main():
     data = model.SerializeToString()
     block = 32 * 1024**2
     dest = out / ("distilled_compact" if distilled else "compact")
+    if args.scaled_seed is not None:
+        dest = out / "scale" / f"compact-{args.scaled_seed}"
     dest.mkdir(exist_ok=True)
     files = []
     for i in range(0, len(data), block):

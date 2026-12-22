@@ -16,10 +16,13 @@ from sncm.generators.translation import (
 )
 
 
-def prepare(ctx):
+def prepare(ctx, pairs=None):
     _, data, refs, tok, _ = ctx
-    train = json.loads((OUT / "train.json").read_text())
-    labels = json.loads((OUT / "opus_train.json").read_text())
+    if pairs is None:
+        train = json.loads((OUT / "train.json").read_text())
+        labels = json.loads((OUT / "opus_train.json").read_text())
+    else:
+        train, labels = pairs
     if labels["split"] != "train" or train["sources"] != labels["sources"]:
         raise ValueError("Teacher labels do not match training sources")
     held = set(refs["val_sources"] + refs["test_sources"])
@@ -69,9 +72,9 @@ def objective(gen, outputs, targets):
     return loss
 
 
-def fit(ctx, src, targets, name):
+def fit(ctx, src, targets, name, seed=42):
     device, data, _, _, (codec, gen, dictionaries, threshold) = ctx
-    torch.manual_seed(42)
+    torch.manual_seed(seed)
     gen.train()
     gen.prefix_wte.requires_grad_(False)
     opt = torch.optim.AdamW(

@@ -64,3 +64,29 @@ def test_paired_interval():
     assert interval(sentences, sentences, sentences) == [0.0, 0.0]
     with pytest.raises(ValueError):
         interval(sentences, sentences[:1], sentences)
+
+
+def test_scale_partial_shard_and_alignment(tmp_path):
+    import json
+    from scale import pairs_from_shards
+
+    (tmp_path / "train.json").write_text(
+        json.dumps({"sources": ["a", "b"], "indices": [0, 1]})
+    )
+    shard = tmp_path / "part-000000.json"
+    shard.write_text(json.dumps({"sources": ["a", "b"], "predictions": ["A", "B"]}))
+    train, labels = pairs_from_shards(tmp_path, 1)
+    assert train["indices"] == [0] and labels["predictions"] == ["A"]
+    shard.write_text(json.dumps({"sources": ["b", "a"], "predictions": ["B", "A"]}))
+    with pytest.raises(ValueError, match="Unpaired"):
+        pairs_from_shards(tmp_path, 2)
+
+
+def test_diagnostics_count_per_sentence():
+    from retention import diagnostics
+
+    assert diagnostics(["1 2 2 3"], ["1 2 2"], ["1 1 3 the the"]) == {
+        "digits_kept": 1,
+        "digits_total": 2,
+        "adjacent_repeat_sentences": 1,
+    }

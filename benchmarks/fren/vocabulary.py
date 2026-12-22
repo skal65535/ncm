@@ -31,7 +31,7 @@ def budgets(encode, refs):
     return results
 
 
-def main():
+def main(*, export_pairs=False):
     OUT.mkdir(exist_ok=True)
     data = torch.load(
         DATA / "wmt14_fren_tokens.pt", weights_only=True, mmap=True, map_location="cpu"
@@ -77,6 +77,16 @@ def main():
             break
     if len(indices) < 100000:
         raise ValueError("too few distinct training sources")
+    if export_pairs:
+        path = OUT / "scale"
+        path.mkdir(exist_ok=True)
+        pairs = dict(
+            indices=indices[:100000],
+            sources=sources[:100000],
+            references=targets[:100000],
+        )
+        (path / "train.json").write_text(json.dumps(pairs, ensure_ascii=False))
+        return
     result = {
         "qwen": budgets(
             lambda texts: tok(texts, add_special_tokens=False).input_ids, refs
@@ -104,4 +114,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--export-pairs", action="store_true")
+    main(export_pairs=parser.parse_args().export_pairs)

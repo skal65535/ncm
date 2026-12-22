@@ -134,3 +134,6 @@ intact. The timings do not isolate the effect of each change.
 [Output pruning, bilingual BPE and OPUS-MT distillation](../benchmarks/fren/PILOT.md)
 includes matched training controls, length slices and paired intervals.
 The new BPE candidates have sequence length measurements only.
+
+The [scaling follow-up](../benchmarks/fren/SCALE.md) records two training
+orders, digit and repetition checks and paired WASM latency under load.

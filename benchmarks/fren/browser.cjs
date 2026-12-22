@@ -7,8 +7,12 @@ async function run() {
   const browser = await chromium.launch({channel:'chrome'});
   try {
     const page = await browser.newPage();
-    if (process.argv.includes('--compact') || process.argv.includes('--distilled')) {
+    const seed = process.argv.find(arg => arg.startsWith('--scaled-seed='));
+    if (seed && !/^--scaled-seed=\d+$/.test(seed)) throw Error('Invalid seed');
+    const prefix = process.argv.includes('--full') ? 'export-' : 'compact-';
+    if (seed || process.argv.includes('--compact') || process.argv.includes('--distilled')) {
       const dir = require('node:path').resolve(__dirname, '../../artifacts/fren_pilot',
+        seed ? 'scale/' + prefix + seed.split('=')[1] :
         process.argv.includes('--distilled') ? 'distilled_compact' : 'compact');
       await page.route(/\/model\/(manifest\.json|part-\d+\.bin)$/, route => {
         const name = new URL(route.request().url()).pathname.split('/').pop();
