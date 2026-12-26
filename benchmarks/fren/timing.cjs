@@ -12,10 +12,19 @@ async function main() {
   try {
     console.log('Chrome', browser.version());
     const page = await browser.newPage();
+    const compare = process.argv.includes('--compact');
+    if (compare) {
+      const dir = require('node:path').resolve(__dirname, '../../artifacts/fren_pilot/compact');
+      await page.route(/\/ncm\/(manifest\.json|part-\d+\.bin)$/, route =>
+        route.fulfill({path:dir+'/'+new URL(route.request().url()).pathname.split('/').pop()}));
+      console.log('WASM paired solo runs in order [full SNCM, compact SNCM]');
+    }
     await page.goto('http://127.0.0.1:18648/');
     page.on('console', m => { if (m.type() === 'log') console.log(m.text()); });
-    await page.evaluate(async samples => {
-      const paths = ['./worker.mjs','./worker.mjs?model=ncm','./opus.mjs'];
+    await page.evaluate(async ({samples, compare}) => {
+      const paths = compare
+        ? ['./worker.mjs?backend=wasm','./worker.mjs?model=ncm&backend=wasm']
+        : ['./worker.mjs','./worker.mjs?model=ncm','./opus.mjs'];
       const workers = paths.map(p => new Worker(p, {type:'module'}));
       let id = 0;
       function run(worker, text) {
@@ -36,19 +45,22 @@ async function main() {
       await Promise.all(workers.map(w => run(w, samples.preamble)));
       for (const [name,text] of Object.entries(samples)) {
         const solo = [], together = [];
-        for (let r=0; r<3; r++) {
+        for (let r=0; r<(compare ? 10 : 3); r++) {
           const row = [];
-          for (let j=0; j<3; j++) {
-            const i = (j+r)%3;
+          for (let j=0; j<workers.length; j++) {
+            const i = (j+r)%workers.length;
             row[i] = await run(workers[i], text);
           }
           solo.push(row);
-          together.push(await Promise.all(workers.map(w => run(w, text))));
+          if (!compare) together.push(await Promise.all(workers.map(w => run(w, text))));
         }
-        const median = rows => workers.map((_,i) => rows.map(row=>row[i]).sort((a,b)=>a-b)[1]);
+        const median = rows => !rows.length ? [] : workers.map((_,i) => {
+          const values = rows.map(row=>row[i]).sort((a,b)=>a-b);
+          return (values[Math.floor((values.length-1)/2)] + values[Math.floor(values.length/2)]) / 2;
+        });
         console.log(JSON.stringify({name,solo,together,medianSolo:median(solo),medianTogether:median(together)}));
       }
-    },inputs);
+    },{samples:inputs, compare});
   } finally { await browser.close(); }
 }
 main().catch(e => { console.error(e); process.exitCode = 1; });

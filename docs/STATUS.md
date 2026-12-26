@@ -131,3 +131,42 @@ show unchanged translations on nine samples per model and backend against
 the preceding build. Four generator tests, seven Node tests, the four-panel
 Chrome check and the backend comparison passed. The served directory matched
 the packaged build. Next validate on a larger corpus before publication.
+
+## GitHub Pages deployment · 2026-12-22
+
+[Live demo](https://skal65535.github.io/ncm/) published from the root of
+[gh-pages at 0e7d4ad](https://github.com/skal65535/ncm/commit/0e7d4ad57b762627c4e420f9e1942facd79a5eff).
+The build from sncm da882de matched web/dist before adding .nojekyll,
+credits and license notices. The deployment branch contains the model files.
+Changes to sncm require a separate deployment. For subsequent releases,
+preserve the notices and update the existing gh-pages history.
+
+GitHub reported built. The Chrome comparison passed against the public URL
+with other origins blocked and a longer timeout for the initial download.
+Covered all three models, edits, the 1789 example, 10,000 repeated characters
+and Clear. Monitor Pages bandwidth given the roughly 741 MB package.
+
+## 2026-12-22 · Local French to English pilot
+
+[Results and commands](../benchmarks/fren/PILOT.md). Distillation and a
+32,768-row English output layer reached 22.93 WMT14 BLEU versus 21.87
+frozen. The browser graph dropped to 236.9 MB. The 1789 preamble still
+has repeated words. No deployment. Next check multiple seeds, longer
+passages and browser latency before replacing the demo model.
+
+## Scaling follow-up after 2aa08fd
+
+[Two-seed validation and WASM timing](../benchmarks/fren/SCALE.md).
+The 4,072-pair runs finished. The BLEU gain over 1,016 pairs remains
+uncertain. Compact SNCM saved about 10% warm worker time under load.
+All 100,000 teacher translations matched the ordered training sources
+and saved shards, with no empty outputs. Both MPS runs completed with 99,536 retained pairs.
+Validation BLEU reached 22.37 and 22.59 for seeds 42 and 43.
+[Seed 43 test results](../benchmarks/fren/SCALE.md#seed-43-test-evaluation)
+reached 24.07 BLEU full and 24.06 compact. Both browser graphs made
+the same literary errors. Next compare against PyTorch on matching
+chunks. No new deployment.
+
+On `experiment/fren-distillation`, `python -m pytest -q benchmarks/fren/test_pilot.py`
+passed six tests and `node --test web/serve.test.mjs web/text.test.mjs`
+passed seven. The experimental checkpoints remain local.

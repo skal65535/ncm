@@ -104,3 +104,12 @@ permits WASM operators within the session. WASM mode uses one thread.
 The worker backend flag is for benchmarks. Normal UI edits reuse unchanged
 pieces from the preceding completed request. Clear discards them. Direct
 benchmark messages bypass that reuse.
+
+## French to English distillation and output pruning
+
+Follow the [pilot commands](../benchmarks/fren/PILOT.md#reproduce) for
+offline teacher generation, matched training, evaluation and local browser
+overrides. Experimental checkpoints stay under `artifacts/fren_pilot/`.
+
+For resumable teacher generation and multi-seed validation, follow the
+[scaling instructions](../benchmarks/fren/SCALE.md).
