@@ -4,6 +4,29 @@
 
 [Architecture](architecture.md) · [Experiment inventory](experiments.md) · [Reproduction](reproduction.md) · [Paper](../paper/main.tex)
 
+## 2026-12-26 · Constitution demo sample
+
+The French panel loads [the Conseil constitutionnel text](https://www.conseil-constitutionnel.fr/le-bloc-de-constitutionnalite/texte-integral-de-la-constitution-du-4-octobre-1958-en-vigueur)
+from a local snapshot in `web/constitution.txt` when the picker opens. The snapshot
+covers PRÉAMBULE through ARTICLE 89, with HTML removed and entities decoded.
+The selector offers the preamble and 108 articles. Title headings accompany the
+first article under each title. The 10,000-character limit stays in place.
+
+`node --test web/*.test.mjs` passed 8 tests, including reconstruction and passage
+lengths. `python3 web/package.py "$(mktemp -d)/site"` succeeded. Chrome passed
+`node web/compare.test.cjs` with the local port changed to 18649. All three
+models produced output for Article 89. This checks execution, not accuracy.
+
+The local, ignored upload directory `artifacts/hf-update/` targets the Docker
+Space [skal65535/sncm-demo](https://huggingface.co/spaces/skal65535/sncm-demo)
+at revision `caa9ad198ea8075c72b41f52f1e9ff96df1eb879`. It uses that revision's
+`demo/app.py` and `demo/static/index.html` with a WMT14 link and explicit static
+routes for the packaged browser demo under `/translate/`. The server compiled
+and the packaged files matched the Chrome build byte for byte. The Docker
+deployment is untested. Before publishing, recheck the Space revision and
+redistribution notices. Upload the staged files without deleting unrelated
+Space files, then check both translation pages.
+
 ## Verification at this handoff
 
 From the repository root, using Python 3.12 on macOS and the development dependencies:

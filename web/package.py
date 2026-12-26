@@ -9,7 +9,7 @@ out = Path(sys.argv[1])
 out.mkdir()
 if (root / "model/tokens.json").read_bytes() != (root / "ncm/tokens.json").read_bytes():
     raise ValueError("SNCM and NCM need the same tokenizer")
-files = ["index.html", "worker.mjs", "text.mjs", "app.mjs", "serve.mjs", "opus.mjs"]
+files = ["index.html", "constitution.mjs", "constitution.txt", "worker.mjs", "text.mjs", "app.mjs", "serve.mjs", "opus.mjs"]
 files += ["runtime/" + name for name in ("ort.webgpu.min.mjs", "transformers.min.js",
           "ort-wasm-simd-threaded.jsep.mjs", "ort-wasm-simd-threaded.jsep.wasm",
           "ort-wasm-simd-threaded.asyncify.mjs", "ort-wasm-simd-threaded.asyncify.wasm")]

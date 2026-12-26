@@ -1,3 +1,4 @@
+import {passages} from './constitution.mjs';
 const $ = id => document.getElementById(id);
 const source = $('source');
 let id = 0, timer;
@@ -64,5 +65,30 @@ $('example').onclick = async () => {
     translate();
   } catch {
     $('example').textContent = 'Retry example';
+  }
+};
+
+const article = $('article');
+$('constitution').ontoggle = async function () {
+  if (!this.open || !article.disabled || article.dataset.loading) return;
+  article.dataset.loading = 'true';
+  article.options[0].textContent = 'Loading…';
+  try {
+    const response = await fetch('./constitution.txt');
+    if (!response.ok) throw Error('Constitution unavailable');
+    const parts = passages(await response.text());
+    parts.forEach(({label}, i) => article.add(new Option(label, String(i))));
+    article.options[0].textContent = 'Choose a passage';
+    article.disabled = false;
+    article.onchange = () => {
+      if (!article.value) return;
+      source.value = parts[article.value].text;
+      article.value = '';
+      translate();
+    };
+  } catch {
+    article.options[0].textContent = 'Reopen to retry';
+  } finally {
+    delete article.dataset.loading;
   }
 };
