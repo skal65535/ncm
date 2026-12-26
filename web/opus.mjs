@@ -2,10 +2,10 @@ import {sentences} from './text.mjs';
 import {env, pipeline} from './runtime/transformers.min.js';
 import {serve} from './serve.mjs';
 
-env.allowRemoteModels = false;
+env.allowRemoteModels = true;
 env.allowLocalModels = true;
-env.localModelPath = new URL('./', import.meta.url).href;
-env.useBrowserCache = false;
+// OPUS-MT loads from its public, browser-ready Hub repo on first use.
+env.useBrowserCache = true;
 env.backends.onnx.wasm.wasmPaths = new URL('./runtime/', import.meta.url).href;
 env.backends.onnx.wasm.numThreads = 1;
 
@@ -22,7 +22,7 @@ function* split(text, tokenizer) {
 
 async function load() {
   postMessage({status:'Loading OPUS-MT…'});
-  const model = await pipeline('translation', 'opus', {device:'wasm', dtype:'q8'});
+  const model = await pipeline('translation', 'onnx-community/opus-mt-fr-en', {device:'wasm', dtype:'q8'});
   return {
     *pieces(text) {
       for (const sentence of sentences(text)) {

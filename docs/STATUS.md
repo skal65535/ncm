@@ -4,6 +4,19 @@
 
 [Architecture](architecture.md) · [Experiment inventory](experiments.md) · [Reproduction](reproduction.md) · [Paper](../paper/main.tex)
 
+## 2026-12-27 · OPUS-MT hosted from the Hub
+
+The browser demo now loads the Transformers.js ONNX export from
+[onnx-community/opus-mt-fr-en](https://huggingface.co/onnx-community/opus-mt-fr-en)
+on first use and enables browser caching. The package excludes the local OPUS
+copy and is 627,754,772 bytes. This keeps the browser comparison on Pages within
+the published package size and avoids adding OPUS weights to the existing HF
+Space. The OPUS model request needs network access to Hugging Face.
+
+`node --test web/*.test.mjs` passed 8 tests and `python3 -m py_compile
+web/package.py` passed. Live Pages deployment and Chrome inference against the
+remote OPUS repo are pending.
+
 ## 2026-12-26 · Constitution demo sample
 
 The French panel loads [the Conseil constitutionnel text](https://www.conseil-constitutionnel.fr/le-bloc-de-constitutionnalite/texte-integral-de-la-constitution-du-4-octobre-1958-en-vigueur)

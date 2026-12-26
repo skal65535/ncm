@@ -17,13 +17,9 @@ files.append("model/tokens.json")
 for directory in ("model", "ncm"):
     manifest = json.loads((root / directory / "manifest.json").read_text())
     files += [directory + "/" + name for name in ["manifest.json", *manifest["files"]]]
-reference = root.parent / "artifacts/opus_web"
-files += ["opus/" + name for name in (
-    "config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json",
-    "onnx/encoder_model_quantized.onnx", "onnx/decoder_model_merged_quantized.onnx")]
 for name in files:
     (out / name).parent.mkdir(exist_ok=True)
-    src = reference / name[5:] if name.startswith("opus/") else root / name
+    src = root / name
     shutil.copyfile(src, out / name)
 shutil.copyfile(root.parent / "benchmarks/fren/declaration.txt", out / "declaration.txt")
 files.append("declaration.txt")

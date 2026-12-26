@@ -10,6 +10,7 @@ const assert = require('node:assert/strict');
     const external = [];
     await page.route('**/*', route => {
       if (new URL(route.request().url()).origin === origin) return route.continue();
+      if (new URL(route.request().url()).hostname.endsWith('huggingface.co')) return route.continue();
       external.push(route.request().url());
       return route.abort();
     });
