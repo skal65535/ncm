@@ -69,8 +69,8 @@ $('example').onclick = async () => {
 };
 
 const article = $('article');
-$('constitution').ontoggle = async function () {
-  if (!this.open || !article.disabled || article.dataset.loading) return;
+async function loadConstitution() {
+  if (!article.disabled || article.dataset.loading) return;
   article.dataset.loading = 'true';
   article.options[0].textContent = 'Loading…';
   try {
@@ -86,9 +86,19 @@ $('constitution').ontoggle = async function () {
       article.value = '';
       translate();
     };
+    const index = parts.findIndex(({label}) => label === 'ARTICLE 2.');
+    if (index >= 0) {
+      article.value = String(index);
+      source.value = parts[index].text;
+      translate();
+    }
   } catch {
     article.options[0].textContent = 'Reopen to retry';
   } finally {
     delete article.dataset.loading;
   }
+}
+$('constitution').ontoggle = function () {
+  if (this.open) loadConstitution();
 };
+loadConstitution();

@@ -4,6 +4,15 @@
 
 [Architecture](architecture.md) · [Experiment inventory](experiments.md) · [Reproduction](reproduction.md) · [Paper](../paper/main.tex)
 
+## 2026-12-27 · Article 2 landing state
+
+The browser demo now loads the Constitution at startup, selects ARTICLE 2. and
+starts translation. Clear has a filled, higher-contrast style. The Pages
+publication is at commit
+[8a9da20](https://github.com/skal65535/ncm/commit/8a9da2065bd9d215e29beb7212a1e2e91d815bd7).
+Chrome verified the selected article and computed button background locally.
+Pages was still building at the last status check.
+
 ## 2026-12-27 · OPUS-MT hosted from the Hub
 
 The browser demo now loads the Transformers.js ONNX export from
