@@ -4,6 +4,14 @@
 
 [Architecture](architecture.md) · [Experiment inventory](experiments.md) · [Reproduction](reproduction.md) · [Paper](../paper/main.tex)
 
+## 2026-12-27 · Translation pilot added to manuscript sources
+
+Added the seed-43 99,536-pair distillation and 32,768-row pruning results as a
+separate follow-up in `paper/main.tex` and the Markdown reading copy. The text
+states the existing-test-set caveat and distinguishes this pilot from the
+4.5M-pair main comparison. The 25-page `paper/sncm.pdf` was rebuilt with Tectonic. Extracted PDF text
+contains the new follow-up and Appendix guide. The revised PDF is ready for HF upload.
+
 ## 2026-12-27 · Article 2 landing state
 
 The browser demo now loads the Constitution at startup, selects ARTICLE 2. and

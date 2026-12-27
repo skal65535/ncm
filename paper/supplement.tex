@@ -1,4 +1,12 @@
 \appendix
+\section*{Appendix guide}
+The appendices keep the measurements and controls behind the main claims. For a quick route through them:
+\begin{itemize}
+    \item \textbf{Scaling and tokenizer behavior (Appendices A--D):} The sparse tokenizer improves reconstruction, but free-running quality depends on whether the generator can predict the added detail. The controls identify when more atoms help and when they make prediction harder.
+    \item \textbf{Translation and transfer (Appendices E--G):} The French-to-English diagnostics locate the main error sources. Held-out comparisons show that gains vary by domain, and paired intervals make that uncertainty visible.
+    \item \textbf{Uncertainty and speed (Appendix H):} Paired resampling and end-to-end timings put the quality differences in context. Several small score gaps remain uncertain even when the point estimates favor one model.
+\end{itemize}
+
 \section{Single-atom benchmarks}\label{sec:regime}
 \begin{itemize}
     \item \textbf{Conditional XSum (3 seeds)}~\cite{narayan2018xsum}: 204k BBC news articles (50k GPT-2 BPE vocabulary, $K{=}9$, target length $L{=}48$), pairing a $33.8$M Stage~1 tokenizer with an $18.1$M Stage~2 generator conditioned on frozen GPT-2 (124M) article states, evaluated on 256 test articles via ROUGE across seeds 0--2.

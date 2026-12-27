@@ -105,7 +105,15 @@ Under single-output decoding, EMA had lower perplexity on all three sets. The di
 
 Candidate selection changed the comparison on a 512-sentence FLORES-200 subset. With eight SNCM candidates and six EMA candidates, SNCM achieved higher BLEU (25.39 versus 24.21) and lower perplexity (171.5 versus 181.6). These results compare the two systems on that subset. They cannot establish the effect of reranking on the full 2,009 sentences.
 
-# 4.8 Summarization changes the trade-off
+# 4.8 A smaller-scale distillation follow-up
+
+After the experiments above, we tested whether OPUS-MT teacher translations could improve a smaller SNCM student. This pilot used 99,536 retained WMT14 French-to-English training pairs, rather than the 4.5 million pairs used in the standalone comparison. We also reduced the English output layer from 151,680 rows to 32,768. The seed 43 student was selected by validation BLEU from two seeds.
+
+On the same 3,003-sentence *newstest2014* set used by the earlier experiments, the full seed 43 model scored 24.067 BLEU and 50.069 chrF++; the compact output-layer model scored 24.057 BLEU and 50.079 chrF++. The reported original baseline scored 21.872 BLEU and 48.632 chrF++. The full student therefore gained 2.195 BLEU over that baseline, with a paired-bootstrap 95% interval of +1.830 to +2.533. Pruning changed 172 predictions, with nearly unchanged aggregate scores. The compact ONNX graph occupied 236.9 MB.
+
+These results are a follow-up pilot, not a replacement for the 4.5-million-pair comparison. They use a much smaller training set and teacher-generated targets, and *newstest2014* had already been used in earlier experiments. They therefore do not establish an independent test-set gain or isolate the effects of distillation and output-layer pruning. See [the experiment record](../benchmarks/fren/SCALE.md#seed-43-test-evaluation) for commands and further diagnostics.
+
+# 4.9 Summarization changes the trade-off
 
 The smaller XSum experiments favored a five-level sparse model. When we scaled the generators to approximately 100 million parameters, the nine-level EMA model pulled ahead on reference overlap. On 256 articles, it scored 18.87 ROUGE-L against 17.62 for five-level SNCM. SNCM still generated summaries 1.62 times as fast end to end.
 
@@ -130,7 +138,7 @@ In a separate Apple MPS benchmark, SNCM generated summaries 1.43 times as fast e
 
 We trained both models from scratch on CNN/DailyMail using the revised settings. SNCM reconstructed more tokens correctly (98.21% versus 96.37%) and generated summaries 1.38 times as fast end to end at batch size 16. Here EMA achieved both higher ROUGE and lower perplexity. Better reconstruction again failed to predict the quality of generated text.
 
-# 4.9 Where additional atoms stop helping
+# 4.10 Where additional atoms stop helping
 
 The remaining experiments help distinguish two reasons a shorter hierarchy can fail. The baseline may already reconstruct almost every token, leaving little room for a richer code. Alternatively, the generator may struggle to predict the extra detail that the tokenizer can represent.
 
